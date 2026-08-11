@@ -145,6 +145,39 @@ def test_www_dot_is_only_stripped_when_remainder_looks_like_a_domain():
     assert strips_www_multi_label_tld.value == "https://co.uk/a"
 
 
+def test_repeated_www_labels_are_all_stripped():
+    """Ревью правки §3.7: снятие только одного уровня ``www.`` ломает
+    идемпотентность — ``www.www.example.com`` схлопывался в
+    ``www.example.com``, а повторная нормализация схлопывала его дальше в
+    ``example.com``. Два ключа на одну страницу. Снимать нужно все ведущие
+    ``www.``, сохраняя условие про точку в остатке на каждом шаге."""
+    single = normalize_url("https://www.www.example.com/a")
+    assert single is not None
+    assert single.host == "example.com"
+    assert single.value == "https://example.com/a"
+
+    triple = normalize_url("https://www.www.www.example.com/a")
+    assert triple is not None
+    assert triple.host == "example.com"
+    assert triple.value == "https://example.com/a"
+
+    # Случаи из первой правки не должны были пострадать от расширения на цикл.
+    kept = normalize_url("https://www.com/a")
+    assert kept is not None
+    assert kept.host == "www.com"
+
+    multi_label_tld = normalize_url("https://www.co.uk/a")
+    assert multi_label_tld is not None
+    assert multi_label_tld.host == "co.uk"
+
+
+def test_bare_www_dot_host_is_rejected():
+    """До первой правки остаток после снятия ``www.`` был пустым, и адрес
+    отбраковывался (``if not host: return None``). Условие про точку в
+    остатке не должно превращать мусорный адрес ``www.`` в валидный хост."""
+    assert normalize_url("https://www./a") is None
+
+
 def test_percent_encoded_non_ascii_collapses_with_literal_form():
     """§3.7: два ключа дедупликации на одну кириллическую статью — прямо
     против цели нормализации (русские источники в объёме по §10.2)."""
@@ -210,6 +243,8 @@ ALL_NORMALIZABLE_URLS_IN_THIS_MODULE = [
     "https://www.com/a",
     "https://www.example.com/a",
     "https://www.co.uk/a",
+    "https://www.www.example.com/a",
+    "https://www.www.www.example.com/a",
     "https://example.ru/статья",
     "https://example.ru/%D1%81%D1%82%D0%B0%D1%82%D1%8C%D1%8F",
     "https://example.com/a%2F%D1%81b",
