@@ -32,6 +32,19 @@ brief, §Context, пункт D1): воркер падал МЕЖДУ скачи�
 поведение, которое требуется здесь (проверено эмпирически при подготовке
 задачи: релиз одного savepoint'а не откатывается более поздним rollback'ом
 к другому savepoint'у).
+
+Ревью задачи 9 (Finding 2): `queue` принимается как абстрактный
+`queue.protocol.TaskQueue`, а не как конкретный `PostgresTaskQueue`, —
+`Pipeline` не импортирует и не конструирует конкретную реализацию нигде.
+Коммит остаётся полностью в руках `Pipeline` (см. выше) — он держит
+`session` и вызывает `session.commit()`/`session.rollback()` сам; `queue`
+лишь исполняет SQL НА ЭТОЙ ЖЕ сессии, что и остальные записи задачи, и не
+обязан уметь коммитить сам себя. Вызывающий код (в тестах —
+`tests/pipeline/conftest.py`) обязан связать `queue` и `session_factory`
+с ОДНОЙ и той же сессией — иначе `queue.complete()` окажется в другой
+транзакции, чем записи задачи, и решение 7 задачи (комментарий выше)
+нарушится. `Pipeline` этого не проверяет и не может: `TaskQueue` — Protocol,
+у него физически нет метода, которым можно было бы сверить сессию.
 """
 
 from __future__ import annotations
@@ -54,8 +67,7 @@ from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import PublicationRepository
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
-from orion_aggregator.queue.postgres import PostgresTaskQueue
-from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskSpec
+from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskQueue, TaskSpec
 from orion_aggregator.storage.protocol import BlobStore
 
 _CLAIM_KINDS: list[TaskKind] = [TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE]
@@ -92,15 +104,21 @@ class Pipeline:
     def __init__(
         self,
         session_factory: Callable[[], SessionContext],
+        queue: TaskQueue,
         blobs: BlobStore,
         downloader: Downloader,
         config_snapshot_id: int,
         settings: Settings,
     ) -> None:
         self._session_factory = session_factory
+        self._queue = queue
         self._blobs = blobs
         self._downloader = downloader
         self._config_snapshot_id = config_snapshot_id
+        # Используется только для длительности аренды claim() (task_lease_s)
+        # — сам `queue` уже сконструирован вызывающим кодом со своими
+        # настройками (в т.ч. default_host_interval_ms), Pipeline их не
+        # видит и не обязан видеть.
         self._settings = settings
 
     async def enqueue_source(self, source: Source) -> uuid.UUID:
@@ -116,8 +134,7 @@ class Pipeline:
         entry_point = source.entry_point_url
         normalized_entry = normalize_url(entry_point)
         async with self._session_factory() as session:
-            queue = PostgresTaskQueue(session, self._settings)
-            task_id = await queue.enqueue(
+            task_id = await self._queue.enqueue(
                 TaskSpec(
                     kind=TaskKind.COLLECT_LIST,
                     source_id=source.id,
@@ -137,8 +154,7 @@ class Pipeline:
         этапа 0).
         """
         async with self._session_factory() as session:
-            queue = PostgresTaskQueue(session, self._settings)
-            claimed = await queue.claim(
+            claimed = await self._queue.claim(
                 worker_id,
                 _CLAIM_KINDS,
                 limit=_CLAIM_BATCH_SIZE,
@@ -156,7 +172,7 @@ class Pipeline:
                         await self._process_collect_list(session, journal, task)
                     else:
                         await self._process_fetch_page(session, journal, task)
-                    await queue.complete(task.id)
+                    await self._queue.complete(task.id)
                     # complete() — В ТОЙ ЖЕ транзакции, что и записи этой
                     # задачи (см. докстринг модуля, п.2): один
                     # `session.commit()` на весь блок.
@@ -175,7 +191,7 @@ class Pipeline:
         await journal.record(
             stage=PipelineStage.COLLECT,
             outcome=result.outcome,
-            reason=_collect_reason(result),
+            reason=_fetch_reason(result, subject="точка входа источника"),
             source_id=task.source_id,
             url_normalized=entry_point_normalized.value if entry_point_normalized else None,
             url_raw=entry_point_url,
@@ -185,23 +201,25 @@ class Pipeline:
             return
 
         content = await self._blobs.get(result.blob.sha256)
-        entries, skipped = collect_feed(content, result.final_url)
-        if skipped:
+        collected = collect_feed(content, result.final_url)
+        if collected.skipped:
             # Решение 4 задачи: вызывающий узнаёт, сколько ссылок не
             # нормализовалось, и обязан это зажурналировать, а не молча
             # потерять — ровно так терялись ошибки разбора у предшественника.
             await journal.record(
                 stage=PipelineStage.COLLECT,
                 outcome=Outcome.NOT_AN_ARTICLE,
-                reason=f"{skipped} ссылок(и) записей ленты не нормализовались и пропущены",
+                reason=(
+                    f"{collected.skipped} ссылок(и) записей ленты "
+                    "не нормализовались и пропущены"
+                ),
                 source_id=task.source_id,
                 url_normalized=None,
                 url_raw=entry_point_url,
                 source_rules_version=_SOURCE_RULES_VERSION,
             )
 
-        queue = PostgresTaskQueue(session, self._settings)
-        for entry in entries:
+        for entry in collected.entries:
             already_known = await session.execute(
                 select(RawItem.id).where(RawItem.url_normalized == entry.url_normalized).limit(1)
             )
@@ -237,7 +255,7 @@ class Pipeline:
                 continue
 
             entry_host = normalize_url(entry.url_normalized)
-            await queue.enqueue(
+            await self._queue.enqueue(
                 TaskSpec(
                     kind=TaskKind.FETCH_PAGE,
                     source_id=task.source_id,
@@ -279,7 +297,7 @@ class Pipeline:
         await journal.record(
             stage=PipelineStage.FETCH,
             outcome=result.outcome,
-            reason=_fetch_reason(result),
+            reason=_fetch_reason(result, subject="страница"),
             source_id=task.source_id,
             url_normalized=url,
             url_raw=url_raw,
@@ -297,13 +315,10 @@ class Pipeline:
         )
 
 
-def _collect_reason(result: FetchResult) -> str:
+def _fetch_reason(result: FetchResult, *, subject: str) -> str:
+    """Общая формулировка причины для стадий COLLECT и FETCH — обе просто
+    докладывают исход `Downloader.fetch`, различаясь только тем, ЧТО
+    именно было загружено (`subject`: «точка входа источника» / «страница»)."""
     if result.outcome is Outcome.ACCEPTED:
-        return "точка входа источника получена и принята"
-    return f"точка входа источника не принята, исход: {result.outcome.value}"
-
-
-def _fetch_reason(result: FetchResult) -> str:
-    if result.outcome is Outcome.ACCEPTED:
-        return "страница получена и принята по содержанию"
-    return f"страница не принята, исход: {result.outcome.value}"
+        return f"{subject} получен(а) и принят(а) по содержанию"
+    return f"{subject} не принят(а), исход: {result.outcome.value}"

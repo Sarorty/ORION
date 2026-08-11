@@ -39,6 +39,7 @@ class Outcome(StrEnum):
     ROBOTS_DISALLOWED = "robots_disallowed"
     RATE_LIMITED = "rate_limited"
     TIMEOUT = "timeout"
+    RESPONSE_TOO_LARGE = "response_too_large"
     # Группа 4 — извлечь не удалось (сломались мы)
     TEXT_NOT_EXTRACTED = "text_not_extracted"
     DATE_NOT_PARSED = "date_not_parsed"
@@ -67,6 +68,10 @@ _GROUPS: dict[Outcome, OutcomeGroup] = {
     Outcome.ROBOTS_DISALLOWED: OutcomeGroup.FETCH_FAILED,
     Outcome.RATE_LIMITED: OutcomeGroup.FETCH_FAILED,
     Outcome.TIMEOUT: OutcomeGroup.FETCH_FAILED,
+    # Тело ответа больше settings.max_response_bytes — внешний мир оказался
+    # больше, чем мы согласны принять, а не то, что мы сами сломались при
+    # разборе уже полученного содержимого (см. Task 9, ревью Finding 1).
+    Outcome.RESPONSE_TOO_LARGE: OutcomeGroup.FETCH_FAILED,
     Outcome.TEXT_NOT_EXTRACTED: OutcomeGroup.EXTRACT_FAILED,
     Outcome.DATE_NOT_PARSED: OutcomeGroup.EXTRACT_FAILED,
     Outcome.SOURCE_RULES_FAILED: OutcomeGroup.EXTRACT_FAILED,

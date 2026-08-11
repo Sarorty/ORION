@@ -80,6 +80,30 @@ def huge_body_stream() -> _TrackingByteStream:
     return _TrackingByteStream([b"x" * 1024 for _ in range(20)])
 
 
+_OVERSIZED_ENTRY_FEED = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<feed xmlns="http://www.w3.org/2005/Atom">'
+    "<title>Лента с одной огромной статьёй</title>"
+    "<id>https://a.example/oversized-feed/</id>"
+    "<updated>2026-08-01T00:00:00Z</updated>"
+    "<entry>"
+    "<title>Огромная статья</title>"
+    '<link href="https://a.example/huge" rel="alternate"/>'
+    "<id>https://a.example/huge</id>"
+    "<published>2026-08-01T00:00:00Z</published>"
+    "</entry>"
+    "</feed>"
+).encode()
+"""Лента с ЕДИНСТВЕННОЙ записью, указывающей на `/huge` (см. `_Route` ниже,
+маршрут отдаёт тело через `huge_body_stream`, больше тестового потолка
+размера). Существует для проверки, что превышение потолка размера,
+случившееся при обработке `FETCH_PAGE`, доходит до строк `fetch`/
+`publication`/`decision` как `RESPONSE_TOO_LARGE`, а не `UNKNOWN_FAILURE`
+(ревью задачи 9, Finding 1) — изолированного теста `Downloader` для этого
+недостаточно: нарушение жило именно в том, как `Pipeline` прокидывает
+`result.outcome` дальше."""
+
+
 @pytest.fixture
 def http_routes(huge_body_stream: _TrackingByteStream) -> dict[str, _Route]:
     html = "text/html; charset=utf-8"
@@ -112,6 +136,9 @@ def http_routes(huge_body_stream: _TrackingByteStream) -> dict[str, _Route]:
         ),
         "https://a.example/x": _Route(200, html, body=_load_fixture("unit42_article_1.html")),
         "https://a.example/huge": _Route(200, html, stream=huge_body_stream),
+        "https://a.example/oversized-feed/": _Route(
+            200, "application/atom+xml; charset=utf-8", body=_OVERSIZED_ENTRY_FEED
+        ),
     }
 
 
@@ -258,12 +285,17 @@ def pipeline_session_factory(session: AsyncSession) -> Callable[[], SessionConte
 @pytest.fixture
 def pipeline(
     pipeline_session_factory: Callable[[], SessionContext],
+    queue: PostgresTaskQueue,
     blob_store: _CrashOnceBlobStore,
     downloader: Downloader,
     config_snapshot_id: int,
     settings: Settings,
 ) -> Pipeline:
-    return Pipeline(pipeline_session_factory, blob_store, downloader, config_snapshot_id, settings)
+    # `queue` и `pipeline_session_factory` ОБЯЗАНЫ смотреть на одну и ту же
+    # сессию (см. докстринг `pipeline.py`, ревью Finding 2) — оба выше
+    # построены поверх той же самой фикстуры `session`, так что это
+    # гарантировано здесь же, в месте сборки, а не проверяется Pipeline'ом.
+    return Pipeline(pipeline_session_factory, queue, blob_store, downloader, config_snapshot_id, settings)
 
 
 @pytest_asyncio.fixture

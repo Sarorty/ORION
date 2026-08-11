@@ -47,6 +47,17 @@ class FeedEntry:
     payload: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class FeedCollectionResult:
+    """Итог разбора ленты. Именованный dataclass, а не голый кортеж
+    (ревью задачи 9, минорное замечание) — тот же приём, что и у
+    `FetchResult`/`TaskSpec`/`ClaimedTask`/`NormalizedUrl` в этом же
+    кодовом стиле."""
+
+    entries: list[FeedEntry]
+    skipped: int
+
+
 def _published_at(entry: Any) -> datetime | None:
     """`published_parsed` — 9-элементный `struct_time`, который feedparser
     уже приводит к UTC при разборе (см. docs/date-parsing.md проекта
@@ -89,16 +100,15 @@ def _entry_payload(entry: Any) -> dict[str, Any]:
     return payload
 
 
-def collect_feed(content: bytes, base_final_url: str) -> tuple[list[FeedEntry], int]:
+def collect_feed(content: bytes, base_final_url: str) -> FeedCollectionResult:
     """Разбирает Atom/RSS-содержимое в список записей.
 
-    Возвращает `(entries, skipped)`. `skipped` — число записей, чья ссылка
-    не нормализовалась (решение 4 задачи из брифа задачи): пустая, битая
-    или ведущая на неподдерживаемую схему. Эта функция не пишет в БД и не
-    журналирует ничего сама — `skipped` существует именно для того, чтобы
-    вызывающий код (`pipeline.Pipeline`) мог записать typed-исход в журнал
-    решений, а не молча потерять эти записи, как это происходило с
-    ошибками разбора у предшественника.
+    `skipped` — число записей, чья ссылка не нормализовалась (решение 4 из
+    брифа задачи): пустая, битая или ведущая на неподдерживаемую схему. Эта
+    функция не пишет в БД и не журналирует ничего сама — `skipped`
+    существует именно для того, чтобы вызывающий код (`pipeline.Pipeline`)
+    мог записать typed-исход в журнал решений, а не молча потерять эти
+    записи, как это происходило с ошибками разбора у предшественника.
 
     Каждая ссылка достраивается через `resolve_link(base_final_url, ...)`
     — от ФИНАЛЬНОГО адреса загрузки ленты, а не от адреса её конфигурации
@@ -126,4 +136,4 @@ def collect_feed(content: bytes, base_final_url: str) -> tuple[list[FeedEntry], 
                 payload=_entry_payload(entry),
             )
         )
-    return entries, skipped
+    return FeedCollectionResult(entries=entries, skipped=skipped)

@@ -113,16 +113,19 @@ class Downloader:
                 response_headers = dict(response.headers)
 
                 if exceeded:
+                    # Ревью задачи 9 (Finding 1): раньше здесь стоял
+                    # `UNKNOWN_FAILURE` — это НЕ то же самое, что "не смогли
+                    # классифицировать": превышение settings.max_response_bytes
+                    # это конкретное, именуемое условие (внешний мир оказался
+                    # больше, чем мы согласны принять), а `UNKNOWN_FAILURE`
+                    # существует ровно для того, чтобы НЕ прятать такие
+                    # состояния под общим ярлыком — предшественник так
+                    # потерял разницу между четырьмя разными причинами под
+                    # одним сообщением об ошибке. Это не таймаут (тело
+                    # пришло, просто его слишком много) — отсюда отдельное
+                    # значение, а не подмена TIMEOUT.
                     return FetchResult(
-                        # Единственное место этапа 0, где для причины нет
-                        # типизированного исхода: словарь `Outcome` не
-                        # содержит значения «тело больше потолка», а
-                        # решение задачи прямо запрещает и заводить новое
-                        # значение, и подменять его `TIMEOUT` (это не
-                        # таймаут — тело пришло, просто его слишком много).
-                        # `UNKNOWN_FAILURE` здесь — осознанный, а не
-                        # случайный выбор (см. отчёт по задаче).
-                        outcome=Outcome.UNKNOWN_FAILURE,
+                        outcome=Outcome.RESPONSE_TOO_LARGE,
                         final_url=final_url,
                         status_code=response.status_code,
                         headers=response_headers,
@@ -131,11 +134,11 @@ class Downloader:
                         cascade_step=_PLAIN_CASCADE_STEP,
                     )
 
-                final_host = normalize_url(final_url)
+                final_normalized = normalize_url(final_url)
                 if (
                     requested is not None
-                    and final_host is not None
-                    and final_host.host != requested.host
+                    and final_normalized is not None
+                    and final_normalized.host != requested.host
                 ):
                     # Редирект увёл на другой хост. Этап 0 трактует ЛЮБУЮ
                     # смену хоста как подозрительную и требующую внимания
