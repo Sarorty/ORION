@@ -1,0 +1,323 @@
+"""PostgreSQL-реализация `TaskQueue`: `SELECT ... FOR UPDATE SKIP LOCKED` плюс
+ограничение частоты по хосту в той же транзакции.
+
+Ключевые решения задачи 6 (см. task-6-brief.md):
+
+Р5 — «одна задача на хост за один `claim()`». Без этого один
+`claim(limit=32)` мог бы выдать одному воркеру все 32 задачи одного и того
+же хоста, и лимит по хосту ничего бы не значил (обход листинга рождает
+десятки запросов подряд к одному хосту — §3 контекста). Реализовано через
+`DISTINCT ON (host)` во ВНУТРЕННЕМ выборе кандидатов — не там, где стоит
+`FOR UPDATE`: PostgreSQL прямо запрещает `SELECT ... FOR UPDATE` вместе с
+`DISTINCT`/`DISTINCT ON` («FOR UPDATE is not allowed with DISTINCT clause»,
+проверено эмпирически на реальном движке при подготовке этой задачи).
+Поэтому кандидаты выбираются БЕЗ блокировки (обычный `SELECT DISTINCT ON`),
+а блокировка и пропуск занятых строк (`FOR UPDATE SKIP LOCKED`) происходят
+ВТОРЫМ, отдельным шагом — уже по конкретным id кандидатов, без DISTINCT.
+
+ВАЖНО (нагрузочный прогон задачи 11 поймал это как Critical, юнит-тесты и
+два ревью — нет): промежуток между двумя шагами — классическое
+time-of-check-to-time-of-use окно. Кандидаты выбираются БЕЗ лока; если этот
+шаг замедляется (что и происходит с ростом объёма готовых задач — см. ниже
+про `DISTINCT ON`, спиллящий на диск), окно расширяется, и два воркера
+успевают увидеть одну и ту же задачу как `ready`, оба берут её в шаг
+блокировки, и `SKIP LOCKED` тут не спасает: если конкурент к моменту нашей
+блокировки уже закоммитил свой `UPDATE`, строка физически СВОБОДНА — мы её
+благополучно заблокируем заново и обновим повторно (задача выдана дважды,
+`attempts` натикивает 2 за один раунд). Эмпирически на `orion_load`:
+100–300 повторных выдач на 500–600 задач при 16 конкурентных воркерах —
+до 75% дублей на некоторых прогонах. Поэтому шаг блокировки (`locked`)
+обязан ПЕРЕПРОВЕРИТЬ `status = 'ready'` в своём `WHERE` — тогда
+PostgreSQL (EvalPlanQual) при повторной проверке строки, изменённой и
+закоммиченной конкурентом с момента нашего снапшота, увидит `status`
+уже НЕ `'ready'` и исключит строку из `locked`, а не заблокирует её
+заново. Финальный `UPDATE` дублирует ту же проверку (`AND status =
+'ready'`) — не для дополнительной защиты внутри этого же запроса (лок уже
+держит строку неизменной), а потому что именно `UPDATE` — канонический
+владелец инварианта «задача покидает `ready` ровно один раз»: если этот
+шаг когда-нибудь отделится от `locked` при рефакторинге, инвариант не
+должен зависеть от того, что где-то раньше стояла проверка. Проигравший
+гонку воркер теперь просто получает на одну задачу меньше в этом раунде —
+не задокументированное ранее «слабее в лучшем случае» (то была неверная
+формулировка, относившаяся к другому свойству — к одной задаче на хост,
+которое здесь не нарушено), а корректное поведение конкурентной очереди.
+
+Р-host_gate-deadlock — тот же нагрузочный прогон поймал `SQLSTATE 40P01`
+(deadlock detected) до 14.5% вызовов на глубине 10⁶ при 16 воркерах.
+Причина классическая: `gate_upsert` апсертит НЕСКОЛЬКО строк `host_gate` за
+один `claim()` (по одной на хост из выданных задач) в том порядке, в
+котором их вернул `updated`, а этот порядок не гарантирован и различается
+между воркерами — воркер 1 держит лок хоста A и ждёт хост B, воркер 2
+держит B и ждёт A, циклическое ожидание. Лечится наложением тотального
+порядка: `SELECT DISTINCT host, ... ORDER BY host` — теперь ВСЕ
+транзакции берут блокировки строк `host_gate` в одном и том же
+(алфавитном) порядке, а циклическое ожидание при таком порядке
+структурно невозможно. Использована именно эта форма (сортировка
+существующего источника строк), а не `unnest()` по внешнему
+отсортированному массиву: `gate_upsert` и так строит список хостов из
+`updated`, а не из значения, переданного вызывающим, — сортировать то,
+что уже есть, проще, чем вводить промежуточный массив.
+
+Р-reap — `reap_expired` НЕ трогает `host_gate`. Соблазн был обратный:
+воркер, чья аренда истекла, мог упасть ДО реального запроса к хосту — мы
+не знаем, ушёл ли он. Ранняя версия на этом основании откатывала
+`next_allowed_at` реанимированных хостов назад (`LEAST(..., now)`), считая
+невыполненное обещание отменённым. Это неверно, и вот почему: ничто не
+связывает переданный вызывающим `lease` с `host_gate.min_interval_ms`, а
+схема нарочно допускает, что `min_interval_ms` конкретного хоста разойдётся
+с дефолтом (`gate_upsert` в `_CLAIM_SQL` читает именно
+`host_gate.min_interval_ms`, а не настройку — это ровно тот рычаг, которым
+более поздняя задача будет поднимать интервал в ответ на `RATE_LIMITED`/
+`BOT_PROTECTION`). Хост, которому подняли интервал до пяти минут после
+реального рейт-лимита, получает воркера с более короткой арендой, воркер
+падает по-настоящему — и `reap_expired` при каждом таком таймауте сбрасывает
+ворота обратно в «сейчас можно», обнуляя именно ту защиту, которая нужнее
+всего именно этому хосту. К тому же откат срабатывал и для задач, ушедших в
+DEAD при реанимации, — ослабляя ворота ради задачи, которая больше никогда
+не выполнится. Неотличимый от повисшего запроса упавший воркер обязан
+трактоваться так же, как явный `fail()`: без скидки по воротам хоста. Мы не
+можем отличить упавшего воркера от запроса, который действительно ушёл и
+завис, поэтому считаем, что он ушёл.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from orion_aggregator.config import Settings, get_settings
+from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.models.task import Task
+from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskSpec, TaskStatus
+
+_BACKOFF_BASE_S = 60
+_BACKOFF_CAP_S = 3600
+
+
+def backoff_for_attempt(attempts: int) -> timedelta:
+    """Экспоненциальная задержка перед повтором: 60с, 120с, 240с, ... до часа
+    (решение 6 задачи). `attempts` — число попыток задачи НА МОМЕНТ вызова:
+    инкремент попыток происходит в `claim()`, а не здесь, поэтому первый
+    провал видит `attempts == 1`, а не `0`."""
+    exponent = max(attempts - 1, 0)
+    seconds = _BACKOFF_BASE_S * (2**exponent)
+    return timedelta(seconds=min(seconds, _BACKOFF_CAP_S))
+
+
+def _attempts_exhausted(attempts: int, max_attempts: int) -> bool:
+    """Порог, которым `fail()` решает READY или DEAD — читает одну строку,
+    поэтому решение принимается в Python и передаётся в SQL готовым булем.
+
+    `reap_expired()` уважает тот же порог (решение 7 задачи: «так же, как
+    fail»), но обрабатывает пакет строк ОДНИМ `UPDATE` — вызвать эту функцию
+    на каждую строку до применения апдейта означало бы читать их по одной
+    отдельным круговоротом, что противоречит идее пакетной операции.
+    Сравнение `attempts >= max_attempts` поэтому продублировано в SQL как
+    `_ATTEMPTS_EXHAUSTED_SQL` ниже — единая именованная константа вместо
+    инлайна, чтобы при изменении оператора было понятно, что менять оба
+    места."""
+    return attempts >= max_attempts
+
+
+# Общий с _attempts_exhausted() порог (settings.task_max_attempts передаётся
+# как :max_attempts в обоих случаях), но не общий код: reap_expired не может
+# вызвать Python-функцию построчно внутри одного пакетного UPDATE. Меняя
+# оператор здесь, поменяйте и в _attempts_exhausted().
+_ATTEMPTS_EXHAUSTED_SQL = "attempts >= :max_attempts"
+
+
+# Кандидаты — без FOR UPDATE (DISTINCT ON несовместим с FOR UPDATE в PostgreSQL).
+# Блокировка — вторым шагом, уже по конкретным id, без DISTINCT (см. докстринг
+# модуля, Р5).
+_CLAIM_SQL = sa.text(
+    """
+    WITH candidates AS (
+        SELECT DISTINCT ON (t.host) t.id
+        FROM task t
+        LEFT JOIN host_gate hg ON hg.host = t.host
+        WHERE t.status = 'ready'
+          AND t.run_after <= clock_timestamp()
+          AND t.kind IN :kinds
+          AND t.host IS NOT NULL
+          AND (hg.next_allowed_at IS NULL OR hg.next_allowed_at <= clock_timestamp())
+        ORDER BY t.host, t.priority DESC, t.run_after ASC
+    ),
+    null_host_candidates AS (
+        SELECT t.id
+        FROM task t
+        WHERE t.status = 'ready'
+          AND t.run_after <= clock_timestamp()
+          AND t.kind IN :kinds
+          AND t.host IS NULL
+    ),
+    all_candidates AS (
+        SELECT id FROM candidates
+        UNION ALL
+        SELECT id FROM null_host_candidates
+    ),
+    locked AS (
+        SELECT t.id
+        FROM task t
+        JOIN all_candidates c ON c.id = t.id
+        WHERE t.status = 'ready'
+        ORDER BY t.priority DESC, t.run_after ASC
+        LIMIT :limit
+        FOR UPDATE SKIP LOCKED
+    ),
+    updated AS (
+        UPDATE task
+        SET status = 'running',
+            worker_id = :worker_id,
+            claimed_at = clock_timestamp(),
+            lease_until = clock_timestamp() + :lease,
+            attempts = task.attempts + 1,
+            updated_at = clock_timestamp()
+        FROM locked
+        WHERE task.id = locked.id AND task.status = 'ready'
+        RETURNING task.id, task.kind, task.source_id, task.url_normalized, task.host,
+                  task.payload, task.attempts, task.lease_until, task.priority, task.run_after
+    ),
+    gate_upsert AS (
+        INSERT INTO host_gate (host, next_allowed_at, min_interval_ms)
+        SELECT DISTINCT host, clock_timestamp() + (:default_interval_ms * interval '1 millisecond'),
+               :default_interval_ms
+        FROM updated
+        WHERE host IS NOT NULL
+        ORDER BY host
+        ON CONFLICT (host) DO UPDATE
+        SET next_allowed_at = GREATEST(host_gate.next_allowed_at, clock_timestamp())
+                               + (host_gate.min_interval_ms * interval '1 millisecond'),
+            updated_at = clock_timestamp()
+        RETURNING host
+    )
+    SELECT id, kind, source_id, url_normalized, host, payload, attempts, lease_until
+    FROM updated
+    ORDER BY priority DESC, run_after ASC
+    """
+).bindparams(sa.bindparam("kinds", expanding=True))
+
+_REAP_SQL = sa.text(
+    f"""
+    UPDATE task
+    SET status = CASE WHEN {_ATTEMPTS_EXHAUSTED_SQL} THEN 'dead' ELSE 'ready' END,
+        worker_id = NULL,
+        claimed_at = NULL,
+        lease_until = NULL,
+        updated_at = clock_timestamp()
+    WHERE status = 'running' AND lease_until < :now
+    RETURNING id
+    """
+)
+
+_FAIL_READ_ATTEMPTS_SQL = sa.text("SELECT attempts FROM task WHERE id = :id FOR UPDATE")
+
+_FAIL_UPDATE_SQL = sa.text(
+    """
+    UPDATE task
+    SET status = :status,
+        run_after = CASE WHEN :dead THEN run_after ELSE clock_timestamp() + :delay END,
+        last_outcome = :outcome,
+        worker_id = NULL,
+        claimed_at = NULL,
+        lease_until = NULL,
+        updated_at = clock_timestamp()
+    WHERE id = :id
+    """
+)
+
+_EXTEND_LEASE_SQL = sa.text(
+    "UPDATE task SET lease_until = clock_timestamp() + :lease, updated_at = clock_timestamp() "
+    "WHERE id = :id AND status = 'running'"
+)
+
+_COMPLETE_SQL = sa.text(
+    "UPDATE task SET status = 'done', lease_until = NULL, updated_at = clock_timestamp() WHERE id = :id"
+)
+
+
+class PostgresTaskQueue:
+    """`TaskQueue` поверх PostgreSQL. `claim` — одна атомарная операция: захват
+    задач и продвижение ворот хоста происходят в одном SQL-выражении внутри
+    транзакции текущей сессии (решение 5 задачи)."""
+
+    def __init__(self, session: AsyncSession, settings: Settings | None = None) -> None:
+        self._session = session
+        self._settings = settings if settings is not None else get_settings()
+
+    async def enqueue(self, spec: TaskSpec) -> uuid.UUID:
+        task = Task(
+            kind=spec.kind,
+            source_id=spec.source_id,
+            url_normalized=spec.url_normalized,
+            host=spec.host,
+            payload=spec.payload,
+            priority=spec.priority,
+        )
+        if spec.run_after is not None:
+            task.run_after = spec.run_after
+        self._session.add(task)
+        await self._session.flush()
+        return task.id
+
+    async def claim(
+        self, worker_id: str, kinds: list[TaskKind], limit: int, lease: timedelta
+    ) -> list[ClaimedTask]:
+        result = await self._session.execute(
+            _CLAIM_SQL,
+            {
+                "worker_id": worker_id,
+                "kinds": [k.value for k in kinds],
+                "limit": limit,
+                "lease": lease,
+                "default_interval_ms": self._settings.default_host_interval_ms,
+            },
+        )
+        claimed: list[ClaimedTask] = []
+        for row in result.mappings():
+            claimed.append(
+                ClaimedTask(
+                    id=row["id"],
+                    kind=TaskKind(row["kind"]),
+                    source_id=row["source_id"],
+                    url_normalized=row["url_normalized"],
+                    host=row["host"],
+                    payload=row["payload"],
+                    attempts=row["attempts"],
+                    lease_until=row["lease_until"],
+                )
+            )
+        return claimed
+
+    async def complete(self, task_id: uuid.UUID) -> None:
+        await self._session.execute(_COMPLETE_SQL, {"id": task_id})
+
+    async def fail(
+        self, task_id: uuid.UUID, outcome: Outcome, retry_after: timedelta | None
+    ) -> None:
+        current = await self._session.execute(_FAIL_READ_ATTEMPTS_SQL, {"id": task_id})
+        attempts: int = current.scalar_one()
+        dead = _attempts_exhausted(attempts, self._settings.task_max_attempts)
+        delay = retry_after if retry_after is not None else backoff_for_attempt(attempts)
+        await self._session.execute(
+            _FAIL_UPDATE_SQL,
+            {
+                "status": TaskStatus.DEAD.value if dead else TaskStatus.READY.value,
+                "dead": dead,
+                "delay": delay,
+                "outcome": outcome.value,
+                "id": task_id,
+            },
+        )
+
+    async def extend_lease(self, task_id: uuid.UUID, lease: timedelta) -> None:
+        await self._session.execute(_EXTEND_LEASE_SQL, {"id": task_id, "lease": lease})
+
+    async def reap_expired(self, now: datetime) -> int:
+        result = await self._session.execute(
+            _REAP_SQL,
+            {"now": now, "max_attempts": self._settings.task_max_attempts},
+        )
+        return len(result.fetchall())

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>ORION Test Feed — разборы угроз</title>
+  <subtitle>Тестовая фикстура задачи 9: реальная структура Atom, вымышленные записи.</subtitle>
+  <link href="https://a.example/feed/" rel="self"/>
+  <link href="https://a.example/"/>
+  <id>https://a.example/feed/</id>
+  <updated>2026-08-01T12:00:00Z</updated>
+
+  <entry>
+    <title>Первая кампания: разбор новой угрозы</title>
+    <link href="https://a.example/blog/campaign-one/" rel="alternate"/>
+    <id>https://a.example/blog/campaign-one/</id>
+    <published>2026-08-01T09:00:00Z</published>
+    <updated>2026-08-01T09:00:00Z</updated>
+    <summary>Описание первой кампании для тестовой фикстуры ORION.</summary>
+  </entry>
+
+  <entry>
+    <title>Вторая запись: индикаторы компрометации</title>
+    <link href="https://a.example/blog/campaign-two/" rel="alternate"/>
+    <id>https://a.example/blog/campaign-two/</id>
+    <published>2026-07-30T09:00:00Z</published>
+    <updated>2026-07-30T09:00:00Z</updated>
+    <summary>Описание второй кампании для тестовой фикстуры ORION.</summary>
+  </entry>
+
+  <entry>
+    <title>Третья запись: атрибуция группировки</title>
+    <link href="https://a.example/blog/campaign-three/" rel="alternate"/>
+    <id>https://a.example/blog/campaign-three/</id>
+    <published>2026-07-28T09:00:00Z</published>
+    <updated>2026-07-28T09:00:00Z</updated>
+    <summary>Описание третьей кампании для тестовой фикстуры ORION.</summary>
+  </entry>
+</feed>

@@ -1,0 +1,314 @@
+"""Общие фикстуры вертикального среза (задача 9): смоделированный HTTP,
+загрузчик, хранилище с возможностью симулировать падение, и сам `Pipeline`.
+
+Ни один тест этого пакета не обращается к сети — весь HTTP замощен
+`httpx.MockTransport` поверх файлов из `tests/fixtures/http/`, прочитанных
+с диска (решение 9 задачи).
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from orion_aggregator.config import Settings, get_settings
+from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.fetching.downloader import Downloader
+from orion_aggregator.journal import ConfigSnapshotRegistry
+from orion_aggregator.models.source import Source
+from orion_aggregator.pipeline import Pipeline, SessionContext
+from orion_aggregator.queue.postgres import PostgresTaskQueue
+from orion_aggregator.storage.filesystem import FilesystemBlobStore
+from orion_aggregator.storage.protocol import BlobRef, BlobStore
+
+pytestmark = pytest.mark.asyncio
+
+_FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
+
+
+def _load_fixture(name: str) -> bytes:
+    return (_FIXTURES_DIR / name).read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# HTTP-транспорт: маршруты по точному URL, отданные из файлов на диске.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Route:
+    status_code: int
+    content_type: str
+    body: bytes | None = None
+    stream: httpx.AsyncByteStream | None = None
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+
+class _TrackingByteStream(httpx.AsyncByteStream):
+    """Отдаёт содержимое несколькими чанками и запоминает, сколько из них
+    реально было потреблено, — единственный способ ДОКАЗАТЬ (а не
+    предположить), что `Downloader` прерывает чтение потока ПОСРЕДИ него,
+    не дочитывая тело до конца, когда превышен потолок размера."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.consumed_chunks = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.consumed_chunks += 1
+            yield chunk
+
+    @property
+    def total_chunks(self) -> int:
+        return len(self._chunks)
+
+
+@pytest.fixture
+def huge_body_stream() -> _TrackingByteStream:
+    # 20 чанков по 1024 байта = 20 КиБ — заведомо больше тестового потолка
+    # (см. фикстуру `settings`: max_response_bytes=4096), но достаточно
+    # маленько, чтобы тест оставался быстрым.
+    return _TrackingByteStream([b"x" * 1024 for _ in range(20)])
+
+
+_OVERSIZED_ENTRY_FEED = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<feed xmlns="http://www.w3.org/2005/Atom">'
+    "<title>Лента с одной огромной статьёй</title>"
+    "<id>https://a.example/oversized-feed/</id>"
+    "<updated>2026-08-01T00:00:00Z</updated>"
+    "<entry>"
+    "<title>Огромная статья</title>"
+    '<link href="https://a.example/huge" rel="alternate"/>'
+    "<id>https://a.example/huge</id>"
+    "<published>2026-08-01T00:00:00Z</published>"
+    "</entry>"
+    "</feed>"
+).encode()
+"""Лента с ЕДИНСТВЕННОЙ записью, указывающей на `/huge` (см. `_Route` ниже,
+маршрут отдаёт тело через `huge_body_stream`, больше тестового потолка
+размера). Существует для проверки, что превышение потолка размера,
+случившееся при обработке `FETCH_PAGE`, доходит до строк `fetch`/
+`publication`/`decision` как `RESPONSE_TOO_LARGE`, а не `UNKNOWN_FAILURE`
+(ревью задачи 9, Finding 1) — изолированного теста `Downloader` для этого
+недостаточно: нарушение жило именно в том, как `Pipeline` прокидывает
+`result.outcome` дальше."""
+
+
+@pytest.fixture
+def http_routes(huge_body_stream: _TrackingByteStream) -> dict[str, _Route]:
+    html = "text/html; charset=utf-8"
+    return {
+        "https://a.example/feed/": _Route(
+            200, "application/atom+xml; charset=utf-8", body=_load_fixture("unit42_feed.xml")
+        ),
+        # Без завершающего "/": FETCH_PAGE запрашивает НОРМАЛИЗОВАННЫЙ адрес
+        # (task.url_normalized), а normalize_url снимает завершающий "/"
+        # (domain/url.py, _normalize_path) — реальный запрос уходит именно
+        # на этот, а не на исходный из ленты, адрес.
+        "https://a.example/blog/campaign-one": _Route(
+            200, html, body=_load_fixture("unit42_article_1.html")
+        ),
+        "https://a.example/blog/campaign-two": _Route(
+            200, html, body=_load_fixture("unit42_article_2.html")
+        ),
+        "https://a.example/blog/campaign-three": _Route(
+            200, html, body=_load_fixture("unit42_article_3.html")
+        ),
+        # Случай предшественника (§3.7): «не найдено», отданное с кодом 200.
+        "https://a.example/gone": _Route(200, html, body=_load_fixture("not_found.html")),
+        # Интерстишиал защиты от роботов — заголовок cf-mitigated ЕСТЬ,
+        # статус необычный (403), тело — характерные маркеры.
+        "https://a.example/bot-protected": _Route(
+            403,
+            html,
+            body=_load_fixture("bot_protection.html"),
+            extra_headers={"cf-mitigated": "managed_challenge"},
+        ),
+        "https://a.example/x": _Route(200, html, body=_load_fixture("unit42_article_1.html")),
+        "https://a.example/huge": _Route(200, html, stream=huge_body_stream),
+        "https://a.example/oversized-feed/": _Route(
+            200, "application/atom+xml; charset=utf-8", body=_OVERSIZED_ENTRY_FEED
+        ),
+    }
+
+
+@pytest.fixture
+def recorded_requests() -> list[httpx.Request]:
+    return []
+
+
+def _make_handler(
+    routes: dict[str, _Route], recorded: list[httpx.Request]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(request)
+        route = routes.get(str(request.url))
+        if route is None:
+            return httpx.Response(
+                404, content=b"not mapped in test fixture", headers={"content-type": "text/plain"}
+            )
+        headers = {"content-type": route.content_type, **route.extra_headers}
+        if route.stream is not None:
+            return httpx.Response(route.status_code, stream=route.stream, headers=headers)
+        return httpx.Response(route.status_code, content=route.body or b"", headers=headers)
+
+    return handler
+
+
+@pytest_asyncio.fixture
+async def http_client(
+    http_routes: dict[str, _Route], recorded_requests: list[httpx.Request], settings: Settings
+) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.MockTransport(_make_handler(http_routes, recorded_requests))
+    async with httpx.AsyncClient(
+        transport=transport, follow_redirects=True, timeout=settings.http_timeout_s
+    ) as client:
+        yield client
+
+
+# ---------------------------------------------------------------------------
+# Настройки, хранилище (с возможностью симулировать падение), загрузчик.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def settings() -> Settings:
+    """`default_host_interval_ms=0` — единственная причина: `claim()`
+    воротами по хосту ограничивает выдачу ОДНОЙ задачей на хост за вызов, а
+    все задачи этого пакета тестов — на одном хосте (`a.example`). С
+    дефолтным интервалом (2000мс) плотный цикл
+    `while (n := await pipeline.run_once(...))` без ожидания между
+    вызовами не успевал бы обойти ворота и завершался бы преждевременно,
+    не обработав все задачи. Ноль эмпирически проверен ПРИ ПОДГОТОВКЕ
+    задачи: реальные часы `clock_timestamp()` между двумя последовательными
+    вызовами в одном тесте всегда успевают продвинуться (см. отчёт по
+    задаче) — гонки по времени здесь нет.
+
+    `max_response_bytes=4096` — тестовые фикстуры (страницы по 0.4-1.8 КБ)
+    комфортно укладываются в этот потолок; тест потолка размера
+    (`test_downloader_stops_at_the_response_size_cap`) использует тело
+    заведомо больше него, оставаясь при этом маленьким и быстрым.
+    """
+    return get_settings().model_copy(
+        update={"default_host_interval_ms": 0, "max_response_bytes": 4096}
+    )
+
+
+@dataclass
+class _CrashOnceBlobStore:
+    """Обёртка над реальным `BlobStore`: `put()` пишет содержимое
+    ПО-НАСТОЯЩЕМУ (файл физически попадает на диск), а если `armed`
+    выставлен, сразу вслед за этим бросает исключение и сам себя
+    разоружает. Это и есть «настоящее падение посреди обработки» из
+    решения 8 задачи — не заглушка без действия: содержимое к моменту
+    исключения уже лежит в хранилище, только строки БД ещё не
+    закоммичены."""
+
+    inner: BlobStore
+    armed: bool = False
+
+    async def put(self, content: bytes) -> BlobRef:
+        ref = await self.inner.put(content)
+        if self.armed:
+            self.armed = False
+            raise RuntimeError("симулированное падение воркера сразу после записи blob")
+        return ref
+
+    async def get(self, sha256: str) -> bytes:
+        return await self.inner.get(sha256)
+
+    async def exists(self, sha256: str) -> bool:
+        return await self.inner.exists(sha256)
+
+    async def delete(self, sha256: str) -> bool:
+        return await self.inner.delete(sha256)
+
+
+@pytest.fixture
+def blob_store(tmp_path: Path) -> _CrashOnceBlobStore:
+    return _CrashOnceBlobStore(FilesystemBlobStore(tmp_path))
+
+
+@pytest_asyncio.fixture
+async def downloader(
+    http_client: httpx.AsyncClient, settings: Settings, blob_store: _CrashOnceBlobStore
+) -> Downloader:
+    return Downloader(http_client, settings, blob_store)
+
+
+# ---------------------------------------------------------------------------
+# Очередь, слепок конфигурации, источник, сам Pipeline.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def queue(session: AsyncSession, settings: Settings) -> PostgresTaskQueue:
+    return PostgresTaskQueue(session, settings)
+
+
+@pytest_asyncio.fixture
+async def config_snapshot_id(session: AsyncSession) -> int:
+    registry = ConfigSnapshotRegistry(session)
+    return await registry.ensure({"pipeline_test": "task-9-walking-skeleton"})
+
+
+@pytest.fixture
+def pipeline_session_factory(session: AsyncSession) -> Callable[[], SessionContext]:
+    """`Pipeline` открывает "сессию" на каждый `run_once()`/`enqueue_source()`
+    через `session_factory()`. В проде это была бы фабрика, отдающая
+    СВЕЖЕЕ соединение на каждый вызов; здесь — ОДНА и та же сессия теста
+    (`session`, savepoint-изолированная), обёрнутая в асинхронный
+    контекстный менеджер, который НИЧЕГО не закрывает на выходе. Иначе
+    делать нельзя: `Source`, созданный тестом через `session`, и всё, что
+    `Pipeline` пишет через session_factory, обязаны жить на ОДНОМ
+    соединении — иначе внешний ключ `source_id` не разрешился бы со
+    стороны другого, ещё не увидевшего закоммиченную строку `Source`,
+    соединения (см. докстринг `pipeline.py`)."""
+
+    @asynccontextmanager
+    async def factory() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    return factory
+
+
+@pytest.fixture
+def pipeline(
+    pipeline_session_factory: Callable[[], SessionContext],
+    queue: PostgresTaskQueue,
+    blob_store: _CrashOnceBlobStore,
+    downloader: Downloader,
+    config_snapshot_id: int,
+    settings: Settings,
+) -> Pipeline:
+    # `queue` и `pipeline_session_factory` ОБЯЗАНЫ смотреть на одну и ту же
+    # сессию (см. докстринг `pipeline.py`, ревью Finding 2) — оба выше
+    # построены поверх той же самой фикстуры `session`, так что это
+    # гарантировано здесь же, в месте сборки, а не проверяется Pipeline'ом.
+    return Pipeline(
+        pipeline_session_factory, queue, blob_store, downloader, config_snapshot_id, settings
+    )
+
+
+@pytest_asyncio.fixture
+async def source(session: AsyncSession) -> Source:
+    src = Source(
+        name="ORION Test Feed",
+        home_url="https://a.example/",
+        type=SourceType.FEED,
+        entry_point_url="https://a.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(src)
+    await session.flush()
+    return src

@@ -1,0 +1,109 @@
+"""Юнит-тесты `classify_body` — чистая функция, без сети и без БД (задача 9,
+решение 3: эвристики приёмки проверяются отдельно от `Downloader`)."""
+
+from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching.classify import classify_body
+
+_HTML = {"content-type": "text/html; charset=utf-8"}
+_FEED = {"content-type": "application/atom+xml; charset=utf-8"}
+
+
+def _html(body: str) -> bytes:
+    return body.encode("utf-8")
+
+
+def test_a_normal_article_page_is_accepted() -> None:
+    body = _html(
+        "<html><head><title>Разбор атаки</title></head>"
+        "<body><h1>Разбор атаки</h1><p>Текст статьи, достаточно длинный, "
+        "чтобы не считаться пустым телом ответа.</p></body></html>"
+    )
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_status_404_is_page_not_found_regardless_of_body() -> None:
+    assert classify_body(404, _HTML, _html("<html></html>")) is Outcome.PAGE_NOT_FOUND
+
+
+def test_status_410_is_page_not_found() -> None:
+    assert classify_body(410, _HTML, _html("<html></html>")) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_not_found_page_served_with_status_200_in_english_is_detected_by_title() -> None:
+    """Ровно случай предшественника (§3.7): код ответа 200, но по
+    содержанию — страница «не найдена»."""
+    body = _html("<html><head><title>404 Page Not Found</title></head><body></body></html>")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_not_found_page_served_with_status_200_in_russian_is_detected_by_heading() -> None:
+    body = _html(
+        "<html><head><title>Ошибка</title></head><body><h1>Страница не найдена</h1></body></html>"
+    )
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_status_429_is_rate_limited() -> None:
+    assert classify_body(429, _HTML, _html("slow down")) is Outcome.RATE_LIMITED
+
+
+def test_status_403_without_markers_is_paywall() -> None:
+    """401/402/403 без узнаваемых маркеров всё равно классифицируются как
+    PAYWALL — в словаре исходов нет отдельного значения для «доступ
+    запрещён без явного маркера» (см. docstring classify_body)."""
+    body = _html("<html><body>Access denied</body></html>")
+    assert classify_body(403, _HTML, body) is Outcome.PAYWALL
+
+
+def test_status_401_with_subscription_marker_is_paywall() -> None:
+    body = _html("<html><body>Subscribe to continue reading this article</body></html>")
+    assert classify_body(401, _HTML, body) is Outcome.PAYWALL
+
+
+def test_cloudflare_style_interstitial_is_bot_protection_by_header() -> None:
+    headers = {"content-type": "text/html; charset=utf-8", "cf-mitigated": "managed_challenge"}
+    body = _html("<html><body>proceeding...</body></html>")
+    assert classify_body(403, headers, body) is Outcome.BOT_PROTECTION
+
+
+def test_bot_protection_interstitial_is_detected_by_body_text_without_the_header() -> None:
+    body = _html("<html><head><title>Just a moment...</title></head><body></body></html>")
+    assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_checking_your_browser_marker_is_bot_protection() -> None:
+    body = _html("<html><body>Checking your browser before accessing example.com</body></html>")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_non_html_content_type_is_not_an_article() -> None:
+    headers = {"content-type": "image/png"}
+    assert classify_body(200, headers, b"\x89PNG\r\n\x1a\n...") is Outcome.NOT_AN_ARTICLE
+
+
+def test_empty_body_is_not_an_article() -> None:
+    assert classify_body(200, _HTML, b"") is Outcome.NOT_AN_ARTICLE
+
+
+def test_near_empty_body_is_not_an_article() -> None:
+    assert classify_body(200, _HTML, b"<html></html>") is Outcome.NOT_AN_ARTICLE
+
+
+def test_feed_content_type_is_accepted_so_pipeline_can_fetch_the_entry_point() -> None:
+    """Downloader — общая ступень и для точки входа источника (лента), и
+    для отдельных страниц. Если бы фид отвергался как NOT_AN_ARTICLE, вся
+    задача COLLECT_LIST заваливалась бы на первом же шаге."""
+    body = b'<?xml version="1.0"?><feed><entry><title>x</title></entry></feed>'
+    assert classify_body(200, _FEED, body) is Outcome.ACCEPTED
+
+
+def test_a_5xx_status_maps_to_source_unreachable() -> None:
+    assert (
+        classify_body(503, _HTML, _html("<html>maintenance</html>")) is Outcome.SOURCE_UNREACHABLE
+    )
+
+
+def test_an_unmapped_4xx_status_maps_to_source_unreachable() -> None:
+    assert (
+        classify_body(400, _HTML, _html("<html>bad request</html>")) is Outcome.SOURCE_UNREACHABLE
+    )

@@ -1,5 +1,6 @@
 .DS_Store
 .playwright-mcp/
+.superpowers/
 yandex_pricing.txt
 yandex_tables.txt
 Frontend/
