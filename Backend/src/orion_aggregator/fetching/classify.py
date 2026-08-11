@@ -36,6 +36,18 @@ _FEED_CONTENT_TYPES: tuple[str, ...] = (
 раньше, чем до её разбора вообще доходило бы дело. Эти типы — не проверка
 «это статья», а проверка «это не мусор» (см. `_content_kind`)."""
 
+_TEXT_CONTENT_TYPES: tuple[str, ...] = ("text/plain",)
+"""Ответ 6, п.6 («Отдельно про text/plain»): текст без HTML-обёртки — не
+основание отбрасывать материал терминально как `NOT_AN_ARTICLE`. По одному
+заголовку `Content-Type`, который ставит инфраструктура источника, а не
+автор материала, нельзя надёжно отличить «это не статья» от «источник
+отдаёт текст статьи без HTML» — а у этапа 2 для этого есть инструмент
+(классификатор уровня 1 работает по разметке `schema.org`, см.
+`_content_kind`). Поэтому такое тело сохраняется как `ACCEPTED`, а не
+выбрасывается здесь. Бинарный мусор (`image/png`, `application/octet-stream`
+и т.п.) сюда сознательно не входит — там нет текста, который стоило бы
+передавать дальше, и решать на этапе 2 нечего."""
+
 _MIN_BODY_BYTES = 64
 """Тело короче этого — пустая или почти пустая страница, а не статья."""
 
@@ -45,6 +57,21 @@ _BOT_PROTECTION_MARKERS: tuple[str, ...] = (
     "checking your browser",
     "attention required",
 )
+
+_BOT_PROTECTION_MAX_BODY_BYTES = 2048
+"""Порог «короткое тело» для текстовых маркеров защиты от роботов (сверка
+3.3, ответ 6, п.2). Настоящий интерстишиал — статичная заглушка почти без
+содержимого: реальная фикстура `tests/fixtures/http/bot_protection.html`
+весит 444 байта. Статья, разбирающая обход такой защиты (ровно случай
+дефекта: заголовок статьи буквально содержит фразу «Just a moment»),
+несёт настоящий текст и разметку и легко достигает нескольких килобайт —
+в примере из сверки 3.3 таким телом было четыре килобайта. 2 КиБ — это
+с запасом выше типичного интерстишиала и с запасом ниже типичной статьи,
+поэтому короткое тело остаётся надёжным различающим признаком само по
+себе, без обращения к статусу ответа (403/429/503 отдаются и интерстишиалом,
+и обычной статьёй под нагрузкой, поэтому не используются здесь ни как
+условие, ни как усиление — они уже покрыты отдельными ветками
+`classify_body` для соответствующих кодов)."""
 
 _NOT_FOUND_MARKERS: tuple[str, ...] = (
     # английские
@@ -68,22 +95,52 @@ def _lowered_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 def _looks_like_bot_protection(headers: Mapping[str, str], body: bytes) -> bool:
     """`cf-mitigated` — заголовок Cloudflare, присутствующий независимо от
-    статуса и от того, распозналось ли тело как HTML; текстовые маркеры —
-    запасной путь для интерстишиалов без характерного заголовка."""
+    статуса, от того, распозналось ли тело как HTML, и от длины тела:
+    заголовок ставит инфраструктура источника, подделать его содержимым
+    статьи нельзя (сверка 3.3, ответ 6, п.1).
+
+    Текстовые маркеры — запасной путь для интерстишиалов без характерного
+    заголовка, и он ограничен вдвойне (п.2): маркер ищется только в
+    `<title>` — той же дисциплиной, что и у `_matches_not_found_pattern` —
+    а не по всему телу, и только пока тело короткое
+    (`_BOT_PROTECTION_MAX_BODY_BYTES`). Раньше маркер искался по всему
+    декодированному телу без ограничения длины — из-за этого статья,
+    заголовок которой цитирует фразу интерстишиала («Bypassing Cloudflare
+    Just a moment interstitial»), или статья, ЦИТИРУЮЩАЯ «checking your
+    browser» в тексте, сама браковалась как защита от роботов (сверка
+    3.3) — ровно на профильной для агрегатора теме обходов защиты от
+    роботов.
+
+    Смещение при сомнении здесь — в сторону приёмки, и оно нарочно
+    противоположно смещению `_matches_not_found_pattern` (там оно в
+    сторону браковки). Причина в несимметричной цене ошибок: ложный
+    `BOT_PROTECTION` теряет статью безвозвратно (группа 3, «взять не
+    удалось» — терминальный исход) и портит сигнал здоровья источника,
+    ради которого группы исходов и разделялись, а ложный `ACCEPTED`
+    ничего не портит — материал просто пройдёт дальше и будет отсеян
+    этапом 4, если окажется непригоден. Поэтому оба условия (маркер
+    только в `<title>`, тело только короткое) выбраны с запасом в
+    консервативную сторону, а не впритык."""
     if _BOT_PROTECTION_HEADER in _lowered_headers(headers):
         return True
-    text = body.decode("utf-8", errors="replace").lower()
-    return any(marker in text for marker in _BOT_PROTECTION_MARKERS)
+    if len(body) > _BOT_PROTECTION_MAX_BODY_BYTES:
+        return False
+    title = _extract_title(body)
+    return any(marker in title for marker in _BOT_PROTECTION_MARKERS)
 
 
 def _content_kind(headers: Mapping[str, str]) -> str:
-    """Возвращает `"html"`, `"feed"` или `"other"` — см. докстринг
-    `_FEED_CONTENT_TYPES` о том, зачем feed-типы вообще нужны здесь."""
+    """Возвращает `"html"`, `"feed"`, `"text"` или `"other"` — см. докстринг
+    `_FEED_CONTENT_TYPES` о том, зачем feed-типы вообще нужны здесь, и
+    докстринг `_TEXT_CONTENT_TYPES` о том, чем `"text"` отличается от
+    `"other"` в `classify_body`."""
     content_type = _lowered_headers(headers).get("content-type", "")
     if any(marker in content_type for marker in _HTML_CONTENT_TYPES):
         return "html"
     if any(marker in content_type for marker in _FEED_CONTENT_TYPES):
         return "feed"
+    if any(marker in content_type for marker in _TEXT_CONTENT_TYPES):
+        return "text"
     return "other"
 
 
@@ -91,9 +148,10 @@ def _is_empty_or_near_empty(body: bytes) -> bool:
     return len(body.strip()) < _MIN_BODY_BYTES
 
 
-def _extract_title_and_heading(body: bytes) -> str:
-    """Текст `<title>` и первого `<h1>`, в нижнем регистре, склеенные через
-    пробел.
+def _parse_html(body: bytes) -> lxml.etree._Element | None:
+    """Разбирает тело как HTML и возвращает корневой узел либо `None`, если
+    разбор не удался. Общая часть для `_extract_title` (маркеры защиты от
+    роботов) и `_extract_title_and_heading` (маркеры «не найдено»).
 
     Тело декодируется как UTF-8 ЗАРАНЕЕ, а не отдаётся в `lxml.html.fromstring`
     байтами напрямую: без явной декларации кодировки в самой разметке (а у
@@ -111,8 +169,33 @@ def _extract_title_and_heading(body: bytes) -> str:
     и оборвать обработку всей задачи."""
     text_body = body.decode("utf-8", errors="replace")
     try:
-        tree = lxml.html.fromstring(text_body)
+        return lxml.html.fromstring(text_body)
     except (lxml.etree.ParserError, ValueError):
+        return None
+
+
+def _extract_title(body: bytes) -> str:
+    """Текст `<title>`, в нижнем регистре — и только `<title>`, без
+    `<h1>` и без остального тела. Маркеры защиты от роботов ищутся
+    исключительно здесь (см. `_looks_like_bot_protection`): в отличие от
+    маркеров «не найдено», для них `<h1>` сознательно не проверяется —
+    решение сверки 3.3 сужает область поиска до минимально достаточной,
+    чтобы не задевать статьи, где сама тема — обход такой защиты."""
+    tree = _parse_html(body)
+    if tree is None:
+        return ""
+    title = tree.find(".//title")
+    if title is not None and title.text:
+        return title.text.lower()
+    return ""
+
+
+def _extract_title_and_heading(body: bytes) -> str:
+    """Текст `<title>` и первого `<h1>`, в нижнем регистре, склеенные через
+    пробел. Используется только маркерами «не найдено» — см. `_extract_title`
+    о том, почему у маркеров защиты от роботов область поиска уже."""
+    tree = _parse_html(body)
+    if tree is None:
         return ""
     parts: list[str] = []
     title = tree.find(".//title")

@@ -1,15 +1,23 @@
 """Юнит-тесты `classify_body` — чистая функция, без сети и без БД (задача 9,
 решение 3: эвристики приёмки проверяются отдельно от `Downloader`)."""
 
+from pathlib import Path
+
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.fetching.classify import classify_body
 
 _HTML = {"content-type": "text/html; charset=utf-8"}
 _FEED = {"content-type": "application/atom+xml; charset=utf-8"}
 
+_FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
+
 
 def _html(body: str) -> bytes:
     return body.encode("utf-8")
+
+
+def _load_fixture(name: str) -> bytes:
+    return (_FIXTURES_DIR / name).read_bytes()
 
 
 def test_a_normal_article_page_is_accepted() -> None:
@@ -66,19 +74,89 @@ def test_cloudflare_style_interstitial_is_bot_protection_by_header() -> None:
     assert classify_body(403, headers, body) is Outcome.BOT_PROTECTION
 
 
-def test_bot_protection_interstitial_is_detected_by_body_text_without_the_header() -> None:
+def test_cf_mitigated_header_is_bot_protection_regardless_of_body_length() -> None:
+    """`cf-mitigated` — заголовок, который ставит инфраструктура источника,
+    подделать его содержимым статьи нельзя, поэтому в отличие от текстовых
+    маркеров он не привязан к порогу длины тела (сверка 3.3, ответ 6, п.1)."""
+    headers = {"content-type": "text/html; charset=utf-8", "cf-mitigated": "managed_challenge"}
+    long_article = "<p>Разбор обхода защиты от роботов. " + "x" * 200 + "</p>"
+    body = _html(
+        f"<html><head><title>Обычная статья</title></head><body>{long_article * 20}</body></html>"
+    )
+    assert classify_body(403, headers, body) is Outcome.BOT_PROTECTION
+
+
+def test_bot_protection_interstitial_is_detected_by_title_text_without_the_header() -> None:
     body = _html("<html><head><title>Just a moment...</title></head><body></body></html>")
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
 
 
-def test_checking_your_browser_marker_is_bot_protection() -> None:
-    body = _html("<html><body>Checking your browser before accessing example.com</body></html>")
-    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+def test_real_bot_protection_fixture_is_still_detected_by_title_without_the_header() -> None:
+    """Регрессия: `tests/fixtures/http/bot_protection.html` — настоящий
+    короткий интерстишиал (444 байта, маркер в `<title>`) — обязан
+    по-прежнему распознаваться и после сужения области поиска маркеров."""
+    body = _load_fixture("bot_protection.html")
+    assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_checking_your_browser_marker_in_body_text_is_accepted_not_bot_protection() -> None:
+    """Дефект 3.3: статья, ЦИТИРУЮЩАЯ фразу интерстишиала в теле (а не в
+    `<title>`), — обычный материал по профильной тематике агрегатора
+    (разбор обходов защиты от роботов), а не сама защита. Маркеры теперь
+    ищутся только в `<title>`, как и маркеры «не найдено»."""
+    body = _html(
+        "<html><head><title>Как исследователи обходят защиту CDN</title></head>"
+        "<body><p>В статье разбирается, как выглядит характерное сообщение "
+        '"Checking your browser before accessing example.com", которое '
+        "показывают некоторые CDN, и как боты обходят эту проверку. Текста "
+        "достаточно, чтобы тело не считалось пустым.</p></body></html>"
+    )
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_article_about_bypassing_cloudflare_with_marker_in_title_is_accepted() -> None:
+    """Дефект 3.3, основной случай: заголовок самой статьи содержит фразу
+    маркера интерстишиала («Just a moment»), но тело — на порядок больше
+    настоящего интерстишиала (несколько килобайт против килобайта), поэтому
+    короткое-тело условие не срабатывает и статья не теряется."""
+    paragraph = (
+        "<p>В этом разборе показано, как устроен интерстишиал Cloudflare и "
+        "какие приёмы используются, чтобы автоматизированные проверки "
+        "проходили его без участия человека, оставаясь неотличимыми от "
+        "обычного посетителя браузера.</p>"
+    )
+    body = _html(
+        "<html><head><title>Bypassing Cloudflare Just a moment interstitial"
+        f"</title></head><body>{paragraph * 30}</body></html>"
+    )
+    assert len(body) > 4000
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
 def test_non_html_content_type_is_not_an_article() -> None:
     headers = {"content-type": "image/png"}
     assert classify_body(200, headers, b"\x89PNG\r\n\x1a\n...") is Outcome.NOT_AN_ARTICLE
+
+
+def test_text_plain_body_is_accepted_and_left_to_stage_two_to_classify() -> None:
+    """Ответ 6, п.6, «Отдельно про text/plain»: источник, отдающий текст без
+    HTML-обёртки, не должен отбрасываться терминально на этапе приёмки —
+    тело сохраняется, а решение о типе материала остаётся уровню 1
+    классификатора (этап 2), который работает по разметке `schema.org`, а
+    не по заголовку `Content-Type`."""
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    body = (
+        "Обычный текст без HTML-обёртки, но достаточно длинный, чтобы не "
+        "считаться пустым телом ответа для целей classify_body."
+    ).encode()
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
+
+
+def test_octet_stream_content_type_remains_not_an_article() -> None:
+    """В отличие от `text/plain`, бинарный мусор без текста сохранять
+    незачем — этапу 2 разбирать в нём нечего (нет ни HTML, ни текста)."""
+    headers = {"content-type": "application/octet-stream"}
+    assert classify_body(200, headers, b"\x00\x01\x02\x03" * 20) is Outcome.NOT_AN_ARTICLE
 
 
 def test_empty_body_is_not_an_article() -> None:
