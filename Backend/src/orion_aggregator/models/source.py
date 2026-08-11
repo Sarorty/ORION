@@ -57,17 +57,19 @@ def _enum_column[E: StrEnum](enum_cls: type[E], *, length: int = _ENUM_LENGTH) -
     без явного True для нативного ``native_enum=False`` никакого
     CHECK-ограничения создано не будет.
 
-    Предупреждение будущему мейнтейнеру: ``alembic revision --autogenerate``,
-    запущенный повторно ПОСЛЕ применения миграции 0002, репортует "Detected
-    removed check constraint" для всех трёх CHECK на этой таблице — это
-    ложное срабатывание, а не реальный дрейф. Alembic официально не умеет
-    надёжно сравнивать CHECK-ограничения (и особенно те, что порождены
-    типом Enum) — см. autogenerate.rst: "Some constraint additions and
-    removals, such as ... CHECK constraints, are not yet fully supported by
-    the autogenerate detection system" и "Special SQLAlchemy types like
-    Enum may not be reliably detected". Проверено напрямую через
-    pg_constraint после upgrade head — все три CHECK присутствуют с
-    правильными определениями."""
+    Предупреждение будущему мейнтейнеру: ``alembic revision --autogenerate``
+    сам по себе не отличает эти CHECK от исчезнувших. Alembic 1.19 сравнивать
+    CHECK-ограничения умеет (плагин ``checkconstraint_byname``), но со стороны
+    МЕТАДАННЫХ он намеренно исключает порождённые типом (``_type_bound``), а
+    со стороны БД принимает всё, что вернул инспектор, — сравнение
+    асимметрично, и все такие CHECK репортуются как "Detected removed check
+    constraint". Это ложное срабатывание, а не дрейф: проверено напрямую
+    через pg_constraint после upgrade head — все три CHECK этой таблицы на
+    месте с правильными определениями. Поэтому они, вместе с партициями
+    журнала решений, отсеиваются фильтром ``db/autogenerate.include_object``
+    (там же — разбор обеих причин и цена этого решения), а пустоту
+    автогенерации на голове миграций стережёт
+    ``tests/test_migrations_match_models.py``."""
     return sa.Enum(
         enum_cls,
         native_enum=False,

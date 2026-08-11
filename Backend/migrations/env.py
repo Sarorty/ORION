@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 # из-за этого. НЕ удалять как "неиспользуемый импорт".
 import orion_aggregator.models  # noqa: F401
 from orion_aggregator.config import get_settings
+from orion_aggregator.db.autogenerate import AUTOGENERATE_OPTIONS
 from orion_aggregator.db.base import Base
 
 # this is the Alembic Config object, which provides
@@ -55,8 +56,12 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        compare_type=True,
-        render_as_batch=False,
+        # Правила сравнения схемы — одним общим набором на обе ветки, offline
+        # и online, и на тест-сторож (см. db/autogenerate.py). Без
+        # include_object внутри него автогенерация на голове миграций
+        # предлагает удалить партиции журнала решений и тринадцать
+        # CHECK-ограничений, которые на самом деле на месте.
+        **AUTOGENERATE_OPTIONS,
     )
 
     with context.begin_transaction():
@@ -67,8 +72,7 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
-        compare_type=True,
-        render_as_batch=False,
+        **AUTOGENERATE_OPTIONS,
     )
 
     with context.begin_transaction():

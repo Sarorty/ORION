@@ -18,6 +18,13 @@ limiting — явно вне области этапа 0 (план ещё не �
 Движок и sessionmaker создаются один раз в `lifespan`, а не по одному на
 запрос (решение 7 задачи) — `get_session` лишь открывает сессию поверх уже
 существующего sessionmaker'а.
+
+`lifespan` при этом не только DI-обвязка: там же создаются партиции журнала
+решений на текущий и следующий месяц (решение Р2 этапа 0 — «вызывается при
+старте приложения»). Поэтому он покрыт настоящим тестом, поднимающим
+`app.router.lifespan_context` (`tests/test_app_lifespan.py`): `ASGITransport`
+lifespan-события не шлёт, и без такого теста единственный
+корректностно-значимый вызов на старте не исполнялся бы ни разу за прогон.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.db.session import make_engine, make_sessionmaker
+from orion_aggregator.journal import ensure_decision_partitions_for_current_and_next_month
 from orion_aggregator.metrics import generic_outcome_share, outcome_breakdown, refetch_ratio
 
 # Пороги приёмки — Task 10 brief, §Decisions 2 и 3.
@@ -68,8 +76,21 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_app_settings()
     engine = make_engine(str(settings.database_url))
-    app.state.sessionmaker = make_sessionmaker(engine)
+    sessionmaker = make_sessionmaker(engine)
+    app.state.sessionmaker = sessionmaker
     try:
+        # Партиции журнала решений на текущий и следующий месяц — решение Р2
+        # этапа 0 прямо требует этот вызов «при старте приложения». До него
+        # партиции существовали ровно те две, что создала миграция 0004, и с
+        # первого дня после них ЛЮБАЯ запись в журнал падала бы с «no
+        # partition of relation decision found for row» — а журналирует
+        # каждая стадия конвейера, так что вставал бы весь конвейер, а не
+        # только журнал. Падение здесь намеренно не проглатывается: без
+        # партиции приложение всё равно неработоспособно, и отказ на старте
+        # честнее, чем отказ на первой же задаче.
+        async with sessionmaker() as session:
+            await ensure_decision_partitions_for_current_and_next_month(session)
+            await session.commit()
         yield
     finally:
         await engine.dispose()
