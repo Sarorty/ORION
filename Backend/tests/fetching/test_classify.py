@@ -161,6 +161,49 @@ def test_title_with_extra_whitespace_and_trailing_ellipsis_still_matches_marker(
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
 
 
+def test_real_cloudflare_title_with_site_name_after_pipe_is_bot_protection() -> None:
+    """Ревью round 3, поломка 1: требование РАВЕНСТВА всего заголовка
+    маркеру убило распознавание настоящих заглушек, у которых в заголовке
+    есть имя сайта — реальный заголовок Cloudflare `Attention Required! |
+    Cloudflare` после нормализации не равен `attention required` целиком
+    (мешают ` | cloudflare`). Разделяющий признак теперь — сегмент
+    заголовка, разбитого по типичным разделителям имени сайта, при
+    условии, что ОСТАЛЬНЫЕ сегменты короткие (похожи на имя сайта, а не
+    на продолжение содержательной фразы)."""
+    body = _html(
+        "<html><head><title>Attention Required! | Cloudflare</title></head><body>"
+        "Sorry, you have been blocked.</body></html>"
+    )
+    assert classify_body(403, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_checking_your_browser_title_with_site_name_after_double_colon_is_bot_protection() -> None:
+    """Тот же случай поломки 1, другой маркер и другой разделитель
+    (`::`, а не `|`) — оба входят в `_TITLE_SEGMENT_SEPARATORS`."""
+    body = _html(
+        "<html><head><title>Checking your browser :: Example CDN</title></head>"
+        "<body>Please wait...</body></html>"
+    )
+    assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_title_with_long_meaningful_tail_after_dash_is_accepted() -> None:
+    """Обратная сторона поломки 1: если бы сегментное сравнение допускало
+    ЛЮБОЕ количество сегментов без ограничения на их длину, заголовок вида
+    «Just a moment — почему проверки Cloudflare ломают сборщики» (обычная
+    статья, использующая тире для присоединения содержательной придаточной
+    части, а не имени сайта) снова ложно засчитывался бы. Хвост здесь
+    длиннее `_TITLE_SITE_NAME_MAX_CHARS`, поэтому совпадение не
+    засчитывается."""
+    body = _html(
+        "<html><head><title>Just a moment — почему проверки Cloudflare "
+        "ломают сборщики</title></head><body><p>Короткая статья на тему "
+        "автоматизированного сбора данных и как его останавливают "
+        "антибот-системы.</p></body></html>"
+    )
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
 def test_non_html_content_type_is_not_an_article() -> None:
     headers = {"content-type": "image/png"}
     assert classify_body(200, headers, b"\x89PNG\r\n\x1a\n...") is Outcome.NOT_AN_ARTICLE
@@ -196,6 +239,49 @@ def test_text_plain_not_found_page_in_russian_is_page_not_found() -> None:
     headers = {"content-type": "text/plain; charset=utf-8"}
     body = "Ошибка. Страница не найдена на этом сервере.".encode()
     assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_short_text_plain_404_not_found_lead_is_page_not_found() -> None:
+    """Ревью round 3, поломка 2, прямой пример из ревью: короткий
+    текстовый ответ, у которого «404 Not Found» — это первая строка
+    (суррогат заголовка для текста без HTML-обёртки), обязан браковаться."""
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    body = b"404 Not Found\nThe requested resource could not be located on this server."
+    assert body.find(b"\n") < 20
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_text_plain_article_mentioning_404_in_the_middle_is_accepted() -> None:
+    """Ревью round 3, поломка 2: `_matches_not_found_pattern_in_plain_text`
+    раньше искала маркеры по ВСЕМУ телу без ограничения — статья на
+    профильную для агрегатора тему (злоупотребление кодами HTTP-ответа),
+    упоминающая «404» где-то в середине текста, ложно бракуется. Область
+    сравнения теперь ограничена «шапкой» текста, аналогично `<title>` для
+    HTML, поэтому упоминание far за её пределами не учитывается."""
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    intro = (
+        "Разбор техники, которую используют операторы вредоносного "
+        "программного обеспечения, чтобы маскировать трафик управления под "
+        "обычные ошибки веб-сервера и уходить от автоматизированных систем "
+        "обнаружения на периметре сети. "
+    )
+    body = (
+        intro + "Часть операторов C2-фреймворков намеренно возвращают код "
+        "ответа 404 клиентам без валидного токена авторизации."
+    ).encode()
+    assert body.find(b"\n") == -1
+    assert body.index(b"404") > 200
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
+
+
+def test_short_text_plain_with_port_number_containing_404_is_accepted() -> None:
+    """Ревью round 3, поломка 2, второе условие: `404` совпадала подстрокой
+    внутри любого числа («12404» — порт, цена, айди) даже в пределах
+    короткой «шапки» — сама по себе граница поиска этого не чинит. `404`
+    теперь засчитывается только как ОТДЕЛЬНЫЙ токен, а не подстрока."""
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    body = "Сервис слушает порт 12404 и это совершенно нормальная конфигурация.".encode()
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
 
 
 def test_octet_stream_content_type_remains_not_an_article() -> None:
