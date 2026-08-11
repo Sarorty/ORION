@@ -146,7 +146,11 @@ async def test_acceptance_metrics_endpoint_returns_values_and_thresholds(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["generic_outcome_share"]["value"] == pytest.approx(0.5)
+    # Знаменатель — решения групп FETCH_FAILED/EXTRACT_FAILED, а не все
+    # решения окна (решение Р6, ответ 4 сверки): ACCEPTED — группа TAKEN, в
+    # знаменатель не входит, поэтому доля считается от единственного решения
+    # знаменателя (UNKNOWN_FAILURE) — 1.0, а не 0.5.
+    assert body["generic_outcome_share"]["value"] == pytest.approx(1.0)
     assert body["generic_outcome_share"]["threshold"] == 0.01
     assert body["generic_outcome_share"]["meets_threshold"] is False
     assert body["refetch_ratio"]["threshold"] == 1.05
