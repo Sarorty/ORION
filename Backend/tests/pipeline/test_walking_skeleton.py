@@ -1,0 +1,154 @@
+"""Задача 9: вертикальный срез — один источник насквозь.
+
+Критерий готовности этапа 0 (план построения агрегатора, §0): один источник
+проходит конвейер насквозь и переживает перезапуск. Ни один тест здесь не
+обращается к сети — весь HTTP замощен фикстурами из `tests/fixtures/http/`
+(см. `conftest.py` этого пакета).
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import func, select
+
+from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.models.decision import Decision
+from orion_aggregator.models.fetch import Fetch
+from orion_aggregator.models.publication import Publication
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _all_publications(session) -> list[Publication]:
+    result = await session.execute(select(Publication))
+    return list(result.scalars().all())
+
+
+async def _all_decisions(session) -> list[Decision]:
+    result = await session.execute(select(Decision))
+    return list(result.scalars().all())
+
+
+async def test_one_source_goes_through_the_whole_pipeline(session, queue, pipeline, source):
+    """Критерий готовности этапа 0."""
+    await pipeline.enqueue_source(source)
+    processed = 0
+    while (n := await pipeline.run_once("w1")):
+        processed += n
+    publications = await _all_publications(session)
+    assert len(publications) == 3
+    assert all(p.content_sha256 for p in publications)
+
+
+async def test_every_step_writes_a_typed_outcome_to_the_journal(session, pipeline, source):
+    """Урок предшественника (журнал §Context, п.1): единственное сообщение
+    «не удалось определить дату» встретилось 3165 раз и скрывало под собой
+    четыре разных состояния. Проверяем, что журнал решений здесь реально
+    типизирован — а не сваливается в один и тот же общий исход.
+
+    Источник обходится ДВАЖДЫ: в первом обходе все три записи ленты новые
+    (типизированные исходы стадий collect/fetch), во втором — уже известны
+    по `url_normalized`, и минимальные ворота этапа 0 обязаны отклонить их
+    отдельным типизированным исходом (стадия gate). Без второго обхода
+    стадия "gate" никогда не попала бы в журнал вовсе, а проверка
+    `{d.stage for d in decisions} >= {"collect", "gate", "fetch"}` не имела
+    бы смысла ни при каком исходе.
+    """
+    await pipeline.enqueue_source(source)
+    while await pipeline.run_once("w1"):
+        pass
+
+    await pipeline.enqueue_source(source)
+    while await pipeline.run_once("w1"):
+        pass
+
+    decisions = await _all_decisions(session)
+    assert decisions  # непусто — иначе проверка ниже проходит вакуумно
+    assert {d.stage for d in decisions} >= {"collect", "gate", "fetch"}
+    assert all(d.reason for d in decisions)
+    assert not any(d.outcome == "unknown_failure" for d in decisions)
+
+
+async def test_downloader_rejects_a_not_found_page_served_with_status_200(downloader):
+    """Уроки §3.7: два архива из одиннадцати оказались страницами «не найдено»."""
+    result = await downloader.fetch("https://a.example/gone")
+    assert result.outcome is Outcome.PAGE_NOT_FOUND
+    assert result.blob is None
+
+
+async def test_downloader_sends_the_configured_user_agent(recorded_requests, downloader):
+    await downloader.fetch("https://a.example/x")
+    assert "ORION-Aggregator" in recorded_requests[-1].headers["user-agent"]
+
+
+async def test_downloader_stops_at_the_response_size_cap(downloader, huge_body_stream):
+    """Ответ больше max_response_bytes даёт типизированный исход, а не
+    память под завязку.
+
+    Доказательство того, что проверка потоковая, а не «прочитать всё, потом
+    сравнить с потолком»: `huge_body_stream` отдаёт тело двадцатью чанками
+    по 1 КиБ, и после `fetch()` часть из них обязана остаться
+    непотреблённой — если бы реализация читала тело через
+    `await response.aread()` до сравнения с потолком, транспорт бы отдал
+    (а `_TrackingByteStream.__aiter__` бы засчитал) ВСЕ двадцать чанков.
+    """
+    result = await downloader.fetch("https://a.example/huge")
+    assert result.blob is None
+    assert result.outcome is not Outcome.ACCEPTED
+    assert huge_body_stream.consumed_chunks < huge_body_stream.total_chunks
+
+
+async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
+    session, pipeline, source, queue, blob_store, settings
+):
+    """Метрика «повторных скачиваний одной страницы ≤ 1,05» ломается
+    очередью, а не воротами (пункт D1 брифа задачи): воркер падает МЕЖДУ
+    записью в хранилище и коммитом строк БД.
+
+    Падение здесь настоящее: `blob_store.armed=True` заставляет обёртку
+    хранилища (`_CrashOnceBlobStore`, см. `conftest.py`) реально записать
+    содержимое на диск и ТОЛЬКО ПОСЛЕ ЭТОГО бросить `RuntimeError` — само
+    исключение рождается внутри `Downloader.fetch`, вызванного из
+    `Pipeline._process_fetch_page`, а не подменяется отключённым no-op'ом.
+    """
+    await pipeline.enqueue_source(source)
+    # COLLECT_LIST: пишет 3 RawItem, ставит 3 FETCH_PAGE. Хранилище пока не
+    # вооружено — загрузка ленты обязана пройти как обычно.
+    first = await pipeline.run_once("w1")
+    assert first == 1
+
+    blob_store.armed = True
+    with pytest.raises(RuntimeError, match="симулированное падение"):
+        await pipeline.run_once("w1")
+    # Обёртка срабатывает один раз и сама себя разоружает — следующая
+    # попытка записи того же (или любого другого) содержимого обязана
+    # пройти без исключения.
+    assert blob_store.armed is False
+
+    # Аренда, выданная claim() внутри упавшего run_once(), закоммичена
+    # НЕЗАВИСИМО от обработки (см. докстринг pipeline.py) — задача реально
+    # висит в RUNNING, а не тихо вернулась в READY через откат целиком.
+    # `now` — заведомо в будущем относительно аренды, чтобы не зависеть от
+    # реального хода часов теста.
+    far_future = datetime.now(UTC) + timedelta(seconds=settings.task_lease_s + 3600)
+    reaped = await queue.reap_expired(far_future)
+    assert reaped == 1  # именно упавшая задача, и только она
+
+    processed = 0
+    while (n := await pipeline.run_once("w2")):
+        processed += n
+    assert processed >= 1
+
+    # Число строк fetch НА ОДИН url_normalized остаётся 1 — для ВСЕХ трёх
+    # адресов, не только для того, что попал под падение (порядок захвата
+    # задач воротами по хосту гарантированно не фиксирован по номеру
+    # заголовка).
+    counts = await session.execute(select(Fetch.url_normalized, func.count()).group_by(Fetch.url_normalized))
+    by_url = dict(counts.all())
+    assert len(by_url) == 3
+    assert set(by_url.values()) == {1}
+
+    publications = await _all_publications(session)
+    assert len(publications) == 3

@@ -24,6 +24,7 @@ packages = ["src/orion_aggregator"]
 
 [dependency-groups]
 dev = [
+    "lxml-stubs>=0.5.1",
     "mypy>=2.3.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
@@ -45,3 +46,10 @@ python_version = "3.13"
 strict = true
 packages = ["orion_aggregator"]
 mypy_path = "src"
+
+# feedparser не публикует ни py.typed, ни отдельный пакет с заглушками
+# (в отличие от lxml, для которого добавлен lxml-stubs как dev-зависимость) —
+# единственный доступный вариант для strict-режима.
+[[tool.mypy.overrides]]
+module = "feedparser.*"
+ignore_missing_imports = true
