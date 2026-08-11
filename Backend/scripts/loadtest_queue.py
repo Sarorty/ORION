@@ -446,7 +446,23 @@ class RunResult:
     два (см. `_retry_on_deadlock`): под 16 конкурентными воркерами `claim()`
     иногда падает `asyncpg.exceptions.DeadlockDetectedError`. Счётчик — не
     просто диагностика, а измеряемая величина само по себе (задача просит
-    «мерить деградацию, а не только пропускную способность»)."""
+    «мерить деградацию, а не только пропускную способность»).
+
+    `claim_latencies_clean_s`/`claim_latencies_retried_s` — РАЗДЕЛЬНЫЕ
+    распределения задержки `claim()`, а не одно общее (код-ревью отчёта
+    задачи, «Finding 1»). Таймер вокруг `_retry_on_deadlock` неизбежно
+    включает ВСЮ работу повтора — неудачную попытку, откат, ожидание
+    детектора взаимных блокировок PostgreSQL (`deadlock_timeout`, по
+    умолчанию 1с), случайную паузу и полную повторную попытку, — если
+    вызову потребовался хотя бы один откат по находке 2 (конкуренция за
+    `host_gate`). Смешивать такие вызовы с чистыми означало бы приписывать
+    хвост задержки исключительно находке 1 (рост стоимости `Sort` внутри
+    `DISTINCT ON (host)` с глубиной, см. `EXPLAIN` в отчёте) — хотя часть
+    хвоста на самом деле принадлежит совсем другому, локальному и
+    исправимому механизму (находка 2). Оба списка ведутся ДЛЯ `claim()`;
+    `complete_latencies_s` остаётся одним списком — на `complete()`
+    взаимные блокировки ни разу не наблюдались ни на одном прогоне
+    (`complete_deadlocks` неизменно 0), разделять там нечего."""
 
     claimed_returned_total: int
     claimed_distinct_total: int
@@ -454,7 +470,8 @@ class RunResult:
     elapsed_s: float
     claim_deadlocks: int = 0
     complete_deadlocks: int = 0
-    claim_latencies_s: list[float] = field(default_factory=list)
+    claim_latencies_clean_s: list[float] = field(default_factory=list)
+    claim_latencies_retried_s: list[float] = field(default_factory=list)
     complete_latencies_s: list[float] = field(default_factory=list)
 
 
@@ -526,7 +543,16 @@ async def _worker(
     Множество `id` от задвоения не растёт (повторный `id` не добавляет
     нового элемента), поэтому критерий остановки остаётся верным
     независимо от того, чинит кто-то эту находку или нет — этот скрипт её
-    не чинит (см. docstring модуля)."""
+    не чинит (см. docstring модуля).
+
+    Задержка `claim()` записывается в `claim_latencies_clean_s` ИЛИ
+    `claim_latencies_retried_s` — НЕ в оба и не в третий общий список (см.
+    докстринг `RunResult` про то, почему смешивать их некорректно).
+    Различение — по тому, вырос ли `result.claim_deadlocks` за время ЭТОГО
+    конкретного вызова `_retry_on_deadlock`, а не по признаку внутри самого
+    вызова: `_retry_on_deadlock` не возвращает историю попыток, поэтому
+    сравнение счётчика до/после — самый прямой способ узнать, потребовался
+    ли повтор, не меняя сигнатуру этой функции ради одного вызывающего."""
     lease = timedelta(seconds=settings.task_lease_s)
     kinds = [TaskKind.FETCH_PAGE]
 
@@ -545,10 +571,14 @@ async def _worker(
                 await session.commit()
                 return claimed_inner
 
+            deadlocks_before_this_call = result.claim_deadlocks
             t0 = time.perf_counter()
             claimed = await _retry_on_deadlock(session, _do_claim, _count_claim_deadlock)
             t1 = time.perf_counter()
-            result.claim_latencies_s.append(t1 - t0)
+            if result.claim_deadlocks > deadlocks_before_this_call:
+                result.claim_latencies_retried_s.append(t1 - t0)
+            else:
+                result.claim_latencies_clean_s.append(t1 - t0)
 
             if not claimed:
                 await asyncio.sleep(_EMPTY_CLAIM_BACKOFF_S)
@@ -670,13 +700,38 @@ def _ms(seconds: float) -> float:
     return seconds * 1000.0
 
 
+def _latency_rows(prefix: str, latencies_s: Sequence[float]) -> list[tuple[str, str]]:
+    """Четыре строки таблицы (p50/p95/p99/максимум) для одного распределения
+    задержки, в миллисекундах. Вынесено в функцию, потому что `claim()`
+    печатается ТРЕМЯ такими распределениями (чистое, с повтором, общее —
+    см. `RunResult`), а `complete()` одним — дублировать формулу три раза
+    подряд было бы источником рассинхронизации при правке."""
+    return [
+        (f"{prefix}_p50_ms", f"{_ms(_percentile(latencies_s, 0.50)):.3f}"),
+        (f"{prefix}_p95_ms", f"{_ms(_percentile(latencies_s, 0.95)):.3f}"),
+        (f"{prefix}_p99_ms", f"{_ms(_percentile(latencies_s, 0.99)):.3f}"),
+        (f"{prefix}_max_ms", f"{_ms(max(latencies_s, default=math.nan)):.3f}"),
+    ]
+
+
 def format_table(args: LoadTestArgs, run: RunResult) -> str:
     """Печатает детерминированную таблицу: без меток времени — только
     параметры прогона и измеренные величины, чтобы два прогона можно было
-    построчно сравнить (`diff`)."""
+    построчно сравнить (`diff`).
+
+    Задержка `claim()` печатается ТРЕМЯ распределениями, не одним (код-ревью
+    отчёта задачи, «Finding 1»): `claim_clean_*` — вызовы, успешные с первой
+    попытки, без единой взаимной блокировки на пути; `claim_retried_*` —
+    вызовы, которым потребовался хотя бы один откат по `SQLSTATE 40P01`
+    (таймер включает всю работу повтора — см. докстринг `RunResult`);
+    `claim_all_*` — то же самое, что было в первой версии отчёта этой
+    задачи, оставлено для прямой сравнимости с уже опубликованными числами,
+    но НЕ то распределение, на которое стоит ссылаться как на стоимость
+    `DISTINCT ON (host)` — она видна в `claim_clean_*`."""
     claimed_per_s = run.claimed_distinct_total / run.elapsed_s if run.elapsed_s > 0 else math.nan
     duplicate_claims = run.claimed_returned_total - run.claimed_distinct_total
     drain_target = args.drain if args.drain is not None else args.tasks
+    claim_all_s = run.claim_latencies_clean_s + run.claim_latencies_retried_s
     rows: list[tuple[str, str]] = [
         ("tasks", str(args.tasks)),
         ("drain_target", str(drain_target)),
@@ -688,14 +743,15 @@ def format_table(args: LoadTestArgs, run: RunResult) -> str:
         ("claimed_returned_total", str(run.claimed_returned_total)),
         ("duplicate_claims", str(duplicate_claims)),
         ("completed_total", str(run.completed_total)),
-        ("claim_calls", str(len(run.claim_latencies_s))),
+        ("claim_calls_total", str(len(claim_all_s))),
+        ("claim_calls_clean", str(len(run.claim_latencies_clean_s))),
+        ("claim_calls_retried", str(len(run.claim_latencies_retried_s))),
         ("claim_deadlocks", str(run.claim_deadlocks)),
         ("complete_deadlocks", str(run.complete_deadlocks)),
         ("claimed_per_s", f"{claimed_per_s:.2f}"),
-        ("claim_p50_ms", f"{_ms(_percentile(run.claim_latencies_s, 0.50)):.3f}"),
-        ("claim_p95_ms", f"{_ms(_percentile(run.claim_latencies_s, 0.95)):.3f}"),
-        ("claim_p99_ms", f"{_ms(_percentile(run.claim_latencies_s, 0.99)):.3f}"),
-        ("claim_max_ms", f"{_ms(max(run.claim_latencies_s, default=math.nan)):.3f}"),
+        *_latency_rows("claim_clean", run.claim_latencies_clean_s),
+        *_latency_rows("claim_retried", run.claim_latencies_retried_s),
+        *_latency_rows("claim_all", claim_all_s),
         ("complete_p50_ms", f"{_ms(_percentile(run.complete_latencies_s, 0.50)):.3f}"),
         ("complete_p95_ms", f"{_ms(_percentile(run.complete_latencies_s, 0.95)):.3f}"),
         ("complete_p99_ms", f"{_ms(_percentile(run.complete_latencies_s, 0.99)):.3f}"),
