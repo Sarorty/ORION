@@ -36,27 +36,56 @@
 
 ПРЕДЕЛ РАСПОЗНАВАНИЯ ПО ПОДПИСИ — принятое ограничение, а не недоделка.
 Всё, что делает этот модуль с текстом, опирается на подпись страницы
-(`<title>`, `<h1>`, открывающая строка `text/plain`). Есть класс заглушек,
-который из подписи не извлекается в принципе:
+(`<title>`, `<h1>`, открывающая строка `text/plain`), и по ней узнаются
+ТИПОВЫЕ заглушки — те, что представляются готовой формулой («404 Not
+Found», «Страница не найдена», «Just a moment...») и добавляют к ней разве
+что имя сайта. Заглушка, излагающая тот же диагноз развёрнутой фразой
+своими словами, из подписи не извлекается. Классов таких пропусков ТРИ,
+все три воспроизведены прогоном, и обрыв проходит не по длине имени сайта,
+а по тому, сколько заглушка сказала от себя:
 
-    404 Not Found | Центр мониторинга и реагирования на киберугрозы
+1. Длинное многословное имя сайта:
 
-Маркер здесь на месте, но имя сайта — длинная многословная фраза без
-завершающей пунктуации, и по подписи такая заглушка НЕ ОТЛИЧАЕТСЯ от
-статьи с содержательным хвостом: «Центр мониторинга и реагирования на
-киберугрозы» (46 символов) и «почему проверки Cloudflare ломают сборщики»
-(41) — одинаковый по устройству многословный текст сопоставимой длины.
-Разделяющего признака в подписи нет: любой порог, список или разбор тела,
-которым это «чинили» бы, стоил бы ложных срабатываний на настоящих
-статьях — то есть менял бы дешёвое направление ошибки на дорогое, ровно
-как четыре предыдущих раунда.
+       404 Not Found | Центр мониторинга и реагирования на киберугрозы
+
+   Маркер на месте и на краю сегмента, но остаток — 47 символов, и по
+   подписи он НЕ ОТЛИЧАЕТСЯ от содержательного хвоста заголовка статьи:
+   «Центр мониторинга и реагирования на киберугрозы» и «почему проверки
+   Cloudflare ломают сборщики» (42) — одинаковый по устройству
+   многословный текст сопоставимой длины.
+
+2. Маркер стоит ВНУТРИ сегмента, текст с обеих сторон:
+
+       Ошибка 404: такой страницы у нас нет
+       Извините, запрашиваемая страница не найдена на сайте
+
+   Маркер не начинает и не заканчивает ни один сегмент — а это ровно тот
+   признак, по которому от заглушки отделяется цитата: `Abusing HTTP 404
+   responses for command and control` устроен точно так же и обязан
+   приниматься. Разделить их в подписи нечем.
+
+3. Заглушка формулирует диагноз собственными словами, и остаток длиннее
+   порога уже из-за них, а не из-за имени сайта:
+
+       Sorry, the page you requested was not found   (остаток 33)
+       Ошибка 404 | Лаборатория Касперского          (остаток 32)
+
+   Во втором случае имя сайта в порог укладывается (23), но к остатку
+   прибавляется собственное слово заглушки «Ошибка». Маркером оно не
+   является и не станет: «Ошибка» стоит и в заголовках настоящих статей,
+   а цена ложного срабатывания на статье — дорогая (см. выше).
+
+Разделяющего признака в подписи для всех трёх классов нет: любой порог,
+список или разбор тела, которым это «чинили» бы, стоил бы ложных
+срабатываний на настоящих статьях — то есть менял бы дешёвое направление
+ошибки на дорогое, ровно как четыре предыдущих раунда.
 
 Цена ограничения названа прямо: такая заглушка получит `ACCEPTED`, а
 значит `Downloader` положит её тело в хранилище и публикация ляжет на
 полку с НАСТОЯЩЕЙ суммой — суммой заглушки. Это хуже, а не мягче пустого
 `content_sha256`: снаружи такая строка неотличима от взятой статьи, а
 `upsert` умеет только `on_conflict_do_nothing`, поэтому переписать её
-нельзя, и адрес закрывается навсегда. Закрывают этот класс не эвристики
+нельзя, и адрес закрывается навсегда. Закрывают эти классы не эвристики
 подписи, а два других механизма:
 
 * заголовок `cf-mitigated` — проверяется здесь безусловно, ставится
@@ -70,6 +99,7 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 from collections.abc import Iterable, Mapping
 from typing import Literal, NamedTuple
@@ -87,8 +117,9 @@ _ContentKind = Literal["html", "feed", "text", "not_article", "unknown"]
 первое даёт право на терминальный исход, второе — нет."""
 
 _HTML_CONTENT_TYPES: tuple[str, ...] = ("text/html", "application/xhtml+xml")
-"""Типы содержимого, в которых имеет смысл искать `<title>`/`<h1>` (см.
-`_html_captions`) — и единственные, тело которых вообще отдаётся lxml."""
+"""Типы содержимого, разметку которых имеет смысл разбирать ради
+`<title>`/`<h1>` (см. `_html_captions`). Не единственные: тело отдаётся
+lxml и для feed-типов ниже — см. `classify_body`."""
 
 _FEED_CONTENT_TYPES: tuple[str, ...] = (
     "application/atom+xml",
@@ -259,16 +290,18 @@ Required!` оба являются законченным восклицание
 
 _MARKER_REMAINDER_MAX_CHARS = 28
 """Порог длины МНОГОСЛОВНОГО остатка — см. `_remainder_is_a_site_name`,
-где сказано, почему длина применима только к нему. Ориентир снизу —
-известные настоящие заглушки: `404 Page Not Found` (остаток 3),
-`Checking your browser :: Example CDN` (11), `Ошибка. Страница не найдена
-на этом сервере.` (15), `404 – Not Found | example.com` (23 при маркере
-`404`). Многословные имена изданий, которые обязаны проходить, из того же
-диапазона: `The Hacker News` (15), `Palo Alto Networks Unit 42` (26).
-Ориентир сверху — известные статьи, которые обязаны приниматься:
-`Checking your browser — разбор JS-челленджа Cloudflare` (30), `Just a
-moment — почему проверки Cloudflare ломают сборщики` (42), `Not found in
-VirusTotal: hash 8f3c…` (84).
+где сказано, почему длина применима только к нему. Все числа ниже —
+остатки, посчитанные так, как их считает код (`_marker_remainder`: из
+фрагмента вычтены ВСЕ совпадения маркеров семейства), а не длины голых
+имён сайтов. Ориентир снизу — известные настоящие заглушки: `404 Page Not
+Found` (остаток 0), `404 – Not Found | example.com` (11), `Checking your
+browser :: Example CDN` (11), `Ошибка. Страница не найдена на этом
+сервере.` (15). Многословные имена изданий, которые обязаны проходить, из
+того же диапазона: `The Hacker News` (15), `404 Not Found | Palo Alto
+Networks Unit 42` (26). Ориентир сверху — известные статьи, которые
+обязаны приниматься: `Checking your browser — разбор JS-челленджа
+Cloudflare` (30), `Just a moment — почему проверки Cloudflare ломают
+сборщики` (42), `Not found in VirusTotal: hash 8f3c…` (69).
 
 Взято ВЕРХНЕЕ значение допустимого окна (28 при ближайшей статье в 30), а
 не середина: при сомнении правило смещено к видимому отказу, поэтому
@@ -289,10 +322,63 @@ _NOT_FOUND_TEXT_LEAD_BYTES = 200
 и настоящая страница ошибки длиннее 1 КиБ принималась как статья."""
 
 
+_CHARSET_PARAMETER_PATTERN = re.compile(r"charset\s*=\s*[\"']?\s*([a-z0-9_.:+-]+)", re.IGNORECASE)
+"""Параметр `charset` заголовка `Content-Type` (`text/html;
+charset=windows-1251`)."""
+
+_META_CHARSET_PATTERN = re.compile(
+    rb"""<meta[^>]*?charset\s*=\s*["']?\s*([a-z0-9_.:+-]+)""", re.IGNORECASE
+)
+"""Кодировка, объявленная В САМОЙ разметке. Обе формы декларации ловятся
+одним выражением, потому что различаются они только тем, что стоит между
+`<meta` и `charset=`: короткая (`<meta charset="windows-1251">`) и старая
+через `http-equiv` (`<meta http-equiv="Content-Type" content="text/html;
+charset=koi8-r">`). Ищется по СЫРЫМ байтам — до декодирования, ради
+которого и ищется; имена кодировок записываются в ASCII при любой
+кодировке самого документа."""
+
+
 def _lowered_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """`FetchResult.headers` — обычный `dict`, а не `httpx.Headers`, поэтому
     регистронезависимый поиск здесь ручной, а не бесплатный."""
     return {key.lower(): value for key, value in headers.items()}
+
+
+def _known_encoding(name: str | None) -> str | None:
+    """Имя кодировки, которое Python действительно знает, иначе `None`.
+    Объявить можно что угодно (`charset=unicode`, `charset=none`, опечатка),
+    и на неизвестном имени `bytes.decode` бросил бы `LookupError` — а
+    `classify_body` не имеет права упасть на одном кривом ответе."""
+    if name is None:
+        return None
+    try:
+        codecs.lookup(name)
+    except LookupError:
+        return None
+    return name
+
+
+def _body_encoding(headers: Mapping[str, str], body: bytes) -> str:
+    """Кодировка, В КОТОРОЙ ОТВЕТ СЕБЯ ОБЪЯВИЛ: сначала параметр `charset`
+    заголовка `Content-Type` (его ставит сервер, он же и авторитетнее
+    разметки), при его отсутствии или неизвестном значении — декларация в
+    самой разметке, и только потом UTF-8 как умолчание.
+
+    Безусловное декодирование в UTF-8 стоило приёмке зрения на целом классе
+    источников: кириллица в cp1251 после `errors="replace"` превращается в
+    последовательность `�`, ни один маркер в ней не совпадает, и заглушка
+    «Страница не найдена» с кодом 200 идёт в терминальный `ACCEPTED`. Речь
+    не о частном промахе эвристики — на таком теле не работает НИ ОДНА
+    проверка по содержанию, а cp1251 на институциональных русскоязычных
+    сайтах ещё живёт."""
+    content_type = _lowered_headers(headers).get("content-type", "")
+    declared = _CHARSET_PARAMETER_PATTERN.search(content_type)
+    from_headers = _known_encoding(declared.group(1) if declared else None)
+    if from_headers is not None:
+        return from_headers
+    in_markup = _META_CHARSET_PATTERN.search(body)
+    from_markup = _known_encoding(in_markup.group(1).decode("ascii") if in_markup else None)
+    return from_markup if from_markup is not None else "utf-8"
 
 
 def _content_kind(headers: Mapping[str, str]) -> _ContentKind:
@@ -315,29 +401,38 @@ def _is_empty_or_near_empty(body: bytes) -> bool:
     return len(body.strip()) < _MIN_BODY_BYTES
 
 
-def _parse_html(body: bytes) -> lxml.etree._Element | None:
-    """Разбирает тело как HTML и возвращает корневой узел либо `None`, если
-    разбор не удался. Вызывается ТОЛЬКО при `kind == "html"` (см.
-    `classify_body`): иначе lxml разбирал бы как разметку вообще любое тело
-    — ленты, простой текст, бинарные ответы вплоть до `max_response_bytes`.
+def _parse_html(body: bytes, encoding: str) -> lxml.etree._Element | None:
+    """Разбирает тело HTML-разбором lxml и возвращает корневой узел либо
+    `None`, если разбор не удался. Вызывается только для типов, у которых
+    есть разметка (`kind` из `"html"`/`"feed"` — см. `classify_body`):
+    иначе lxml разбирал бы как разметку вообще любое тело — простой текст,
+    бинарные ответы вплоть до `max_response_bytes`.
 
-    Тело декодируется как UTF-8 ЗАРАНЕЕ, а не отдаётся в
-    `lxml.html.fromstring` байтами напрямую: без явной декларации кодировки
-    в самой разметке `lxml` угадывает кодировку по эвристике и на кириллице
-    угадывает неверно — заголовок превращается в нечитаемую кашу байт, ни
-    один маркер не совпадает, и «страница не найдена» с кодом 200 проходит
-    приёмку как обычная статья. Если строка уже декодирована Python'ом,
-    `lxml` использует её как есть.
+    Кодировка НАЗЫВАЕТСЯ парсеру явно (`_body_encoding` — заголовок ответа,
+    затем декларация в разметке, затем UTF-8), а не оставляется на
+    усмотрение lxml: без явного указания он угадывает по эвристике и на
+    кириллице угадывает неверно ОБА раза — и cp1251, и utf-8 читаются как
+    latin-1, заголовок превращается в кашу, ни один маркер не совпадает, и
+    «страница не найдена» с кодом 200 проходит приёмку как обычная статья.
+    Названная кодировка перебивает и декларацию внутри документа, если та
+    ей противоречит.
 
-    `lxml` разбирает HTML снисходительно и почти никогда не роняет
-    исключение даже на кривой разметке — но на пустом теле роняет, и здесь
-    это осознанно проглатывается: `classify_body`, как и
+    Тело отдаётся БАЙТАМИ, а не декодированной строкой: строка, внутри
+    которой есть декларация кодировки, роняет `lxml.html.fromstring` с
+    `ValueError` — а `<?xml version="1.0" encoding="utf-8"?>` это обычное
+    начало ленты, то есть ровно того тела, ради которого разбор сюда и
+    расширен. Испорченные байты при этом не роняют ничего: libxml2
+    подставляет `�` там же, где это делал бы `errors="replace"`.
+
+    `lxml` разбирает разметку снисходительно и почти никогда не роняет
+    исключение даже на кривой — но на пустом теле роняет, и здесь это
+    осознанно проглатывается: `classify_body`, как и
     `domain.url.normalize_url`, не имеет права упасть на одном кривом теле
-    и оборвать обработку всей задачи."""
-    text_body = body.decode("utf-8", errors="replace")
+    и оборвать обработку всей задачи. `LookupError` — тот же случай: имя
+    кодировки Python знает (`_known_encoding`), а libxml2 может не знать."""
     try:
-        return lxml.html.fromstring(text_body)
-    except (lxml.etree.ParserError, ValueError):
+        return lxml.html.fromstring(body, parser=lxml.html.HTMLParser(encoding=encoding))
+    except (lxml.etree.ParserError, ValueError, LookupError):
         return None
 
 
@@ -365,7 +460,7 @@ def _element_text(tree: lxml.etree._Element, path: str) -> str:
     ).lower()
 
 
-def _html_captions(body: bytes) -> tuple[str, ...]:
+def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
     """Подписи страницы — `<title>` и первый `<h1>`, каждая отдельной
     строкой. ОДНА область поиска для ОБОИХ семейств маркеров: раньше
     защита от роботов искалась строго в `<title>`, а «не найдено» — в
@@ -373,28 +468,39 @@ def _html_captions(body: bytes) -> tuple[str, ...]:
     принятый как статья, закрывает адрес навсегда). Заглушка с именем
     сайта в `<title>` и маркером в `<h1>` проходила приёмку тривиально.
 
+    Сюда приходят и feed-типы (см. `classify_body`), а не только HTML:
+    HTML-разбор lxml берёт XML снисходительно, у настоящей ленты в
+    `<title>` стоит её название, а у заглушки, отданной с типом XML,
+    маркер стоит там же, где и всегда.
+
     Подписи не склеиваются в одну строку: остаток меряется в пределах
     одной подписи, а склейка `<title>` и `<h1>` делала бы остаток каждой
     из них равным длине другой."""
-    tree = _parse_html(body)
+    tree = _parse_html(body, _body_encoding(headers, body))
     if tree is None:
         return ()
     captions = (_element_text(tree, ".//title"), _element_text(tree, ".//h1"))
     return tuple(caption for caption in captions if caption)
 
 
-def _plain_text_captions(body: bytes) -> tuple[str, ...]:
+def _plain_text_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
     """Аналог подписи для `text/plain` — первая строка тела, обрезанная по
     `_NOT_FOUND_TEXT_LEAD_BYTES`, то есть меньшее из «первая строка» и
     «первые N байт»: длинный текст в одну строку (обычное дело для
     машинно-сгенерированных сообщений) ограничивается байтовым порогом, а
     текст с короткими строками не затягивает в подпись лишний абзац только
-    потому, что он уместился в N байт."""
+    потому, что он уместился в N байт.
+
+    Кодировка берётся так же, как для разметки (`_body_encoding`), и по той
+    же причине: «Страница не найдена» в cp1251, декодированная как UTF-8,
+    не совпадает ни с одним маркером. `errors="replace"` остаётся последним
+    рубежом — в том числе на многобайтовом символе, разрезанном границей
+    шапки."""
     prefix = body[:_NOT_FOUND_TEXT_LEAD_BYTES]
     newline_index = prefix.find(b"\n")
     if newline_index != -1:
         prefix = prefix[:newline_index]
-    return (prefix.decode("utf-8", errors="replace").lower(),)
+    return (prefix.decode(_body_encoding(headers, body), errors="replace").lower(),)
 
 
 def _normalized(text: str) -> str:
@@ -433,13 +539,34 @@ def _segment_bounds(fragment: str) -> list[tuple[int, int]]:
     return bounds
 
 
-def _marker_remainder(fragment: str, start: int, end: int) -> str:
-    """ВСЁ, что осталось во фрагменте помимо найденного маркера: пробелы
-    схлопнуты, пунктуация и разделители сняты с краёв как склейка (внутри
-    остатка они остаются его символами, иначе дробление хвоста сокращало
-    бы остаток)."""
-    rest = f"{fragment[:start]} {fragment[end:]}"
-    return " ".join(rest.split()).strip(_REMAINDER_STRIP_CHARS)
+def _marker_remainder(fragment: str, family: _MarkerFamily) -> str:
+    """ВСЁ, что осталось во фрагменте помимо ВСЕХ совпадений маркеров
+    семейства: пробелы схлопнуты, пунктуация и разделители сняты с краёв
+    как склейка (внутри остатка они остаются его символами, иначе дробление
+    хвоста сокращало бы остаток).
+
+    Вычитался один маркер — тот, который сейчас рассматривается, — и от
+    этого правило работало тем хуже, чем подробнее заглушка себя называет:
+    у `404 Not Found | Palo Alto Networks Unit 42` остаток раздувался
+    вторым словом диагноза (`404 | palo alto…` или `not found | palo
+    alto…`, 32 и 38 символов при пороге 28) и заглушка уходила в
+    терминальный `ACCEPTED`. Вычитание всех совпадений снимает этот класс
+    целиком и не сдвигает ошибку в дорогую сторону: у настоящей статьи
+    лишних совпадений маркера нет, поэтому её остаток не уменьшается.
+
+    Совпадения бывают вложенными (`not found` внутри `page not found`) и
+    поэтому склеиваются по ходу, а не вырезаются поштучно."""
+    spans = sorted(
+        match.span() for pattern in family.patterns for match in pattern.finditer(fragment)
+    )
+    kept: list[str] = []
+    consumed = 0
+    for start, end in spans:
+        if start > consumed:
+            kept.append(fragment[consumed:start])
+        consumed = max(consumed, end)
+    kept.append(fragment[consumed:])
+    return " ".join(" ".join(kept).split()).strip(_REMAINDER_STRIP_CHARS)
 
 
 def _remainder_is_a_site_name(remainder: str) -> bool:
@@ -492,7 +619,10 @@ def _marker_constitutes_fragment(fragment: str, family: _MarkerFamily) -> bool:
 
     Остаток во втором случае берётся по фрагменту ЦЕЛИКОМ, а не по
     каждому сегменту отдельно: поштучная проверка «каждый прочий сегмент
-    короткий» обнулялась одним дефисом внутри слова.
+    короткий» обнулялась одним дефисом внутри слова. Из фрагмента при этом
+    вычитаются ВСЕ совпадения маркеров семейства, а не то одно, которое
+    сейчас рассматривается (см. `_marker_remainder`), — иначе подробно
+    названная заглушка распознавалась хуже краткой.
 
     Раньше правил было два разных: у защиты от роботов — точное равенство
     сегмента маркеру при коротких соседях, у «не найдено» — поиск
@@ -506,6 +636,9 @@ def _marker_constitutes_fragment(fragment: str, family: _MarkerFamily) -> bool:
     заглушек с длинным многословным именем сайта отсюда не извлекается в
     принципе, и это принятое ограничение с названной ценой."""
     bounds = _segment_bounds(fragment)
+    # Остаток считается по всем совпадениям сразу и потому не зависит от
+    # того, какое из них сейчас рассматривается, — один раз на фрагмент.
+    remainder_is_a_site_name = _remainder_is_a_site_name(_marker_remainder(fragment, family))
     for pattern in family.patterns:
         for match in pattern.finditer(fragment):
             for start, end in bounds:
@@ -518,9 +651,7 @@ def _marker_constitutes_fragment(fragment: str, family: _MarkerFamily) -> bool:
                     # Сегмент продолжается тем же куском: это продолжение
                     # фразы самого маркера, его длина ничего не решает.
                     return True
-                if _remainder_is_a_site_name(
-                    _marker_remainder(fragment, match.start(), match.end())
-                ):
+                if remainder_is_a_site_name:
                     return True
     return False
 
@@ -568,13 +699,19 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
     записывался бы как `UNKNOWN_FAILURE` — то есть в метрику
     `generic_outcome_share` попадало бы то, что мы прекрасно определили.
 
-    Разбор тела при этом делается один раз и только для `kind == "html"`."""
+    Разбор тела при этом делается один раз и только для типов, у которых
+    есть разметка (`"html"` и feed-типы)."""
     if status_code in (404, 410):
         return Outcome.PAGE_NOT_FOUND
     if status_code == 429:
         return Outcome.RATE_LIMITED
     kind = _content_kind(headers)
-    captions = _html_captions(body) if kind == "html" else ()
+    # Feed-типы разбираются наравне с HTML. Оставленные без проверки
+    # подписи, они давали дорогую ошибку тривиально: заглушка, отданная с
+    # `content-type: application/xml`, падала прямо в терминальный
+    # `ACCEPTED` — адрес закрыт навсегда, на полке лежит интерстишиал.
+    # Настоящей ленте это ничем не грозит: её `<title>` — название ленты.
+    captions = _html_captions(body, headers) if kind in ("html", "feed") else ()
     if _looks_like_bot_protection(headers, captions):
         return Outcome.BOT_PROTECTION
     if status_code in (401, 402, 403):
@@ -595,11 +732,14 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
         # тип, и он заведомо не статья. Проверка стоит до проверки на
         # пустоту — короткий бинарный ответ это всё равно не статья.
         return Outcome.NOT_AN_ARTICLE
-    if kind == "html" and _marker_is_the_caption(captions, _NOT_FOUND_FAMILY):
+    if _marker_is_the_caption(captions, _NOT_FOUND_FAMILY):
         # Ровно случай предшественника (§3.7): код 200, а подпись
-        # страницы — «страница не найдена».
+        # страницы — «страница не найдена». Условия по `kind` здесь нет:
+        # подписи непусты ровно у тех типов, у которых есть разметка.
         return Outcome.PAGE_NOT_FOUND
-    if kind == "text" and _marker_is_the_caption(_plain_text_captions(body), _NOT_FOUND_FAMILY):
+    if kind == "text" and _marker_is_the_caption(
+        _plain_text_captions(body, headers), _NOT_FOUND_FAMILY
+    ):
         # Тот же случай, но для text/plain: у него нет `<title>`, поэтому
         # подпись — открывающая строка (`_plain_text_captions`). Правило
         # сравнения — общее.

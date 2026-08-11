@@ -24,7 +24,7 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.fetch import Fetch
@@ -294,3 +294,43 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     publication = await _publication(session, "https://a.example/relative/article")
     assert publication is not None
     assert publication.outcome == Outcome.ACCEPTED
+
+
+# ---------------------------------------------------------------------------
+# Финальное ревью, п.4: собственный провал разбора называется провалом.
+# ---------------------------------------------------------------------------
+
+
+async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
+    session, pipeline, http_routes
+):
+    """Ссылки записей ленты, которые не удалось нормализовать, — это «мы не
+    смогли разобрать», а не «материал оказался не тем». Записывались они с
+    `not_an_article` — исходом группы 2, той самой, которую
+    `pipeline._TERMINAL_GROUPS` считает окончательным разбором адреса, — а
+    приёмка ровно тот же случай («тип не назван, определить не смогли»)
+    называет `unknown_failure` группы 4. Смысл групп расходился между двумя
+    файлами.
+
+    Материал при этом не терялся (`url_normalized=None`, публикации нет),
+    поэтому цена дефекта — не потеря, а слепая метрика: `outcome_group`
+    решает, попадёт ли запись в знаменатель `generic_outcome_share`
+    (`metrics.py` считает по группам `FETCH_FAILED`/`EXTRACT_FAILED`), а
+    метрика заведена ровно чтобы ловить «мы систематически не умеем
+    назвать, что произошло». Под группой 2 собственные провалы разбора не
+    попадали в неё ни числителем, ни знаменателем."""
+    feed = "https://a.example/broken-links-feed/"
+    # ftp:// не нормализуется (`domain.url`: схемы только http/https) — ровно
+    # тот случай, который `collect_feed` считает в `skipped`.
+    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed("ftp://a.example/archive.zip"))
+    source = await _feed_source(session, "broken-links", feed)
+
+    await _crawl(pipeline, source)
+
+    rows = await session.execute(
+        select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
+    )
+    skipped = list(rows.scalars().all())
+    assert [d.outcome for d in skipped] == [Outcome.UNKNOWN_FAILURE]
+    assert [d.outcome_group for d in skipped] == [OutcomeGroup.EXTRACT_FAILED]
+    assert "не нормализовались" in skipped[0].reason

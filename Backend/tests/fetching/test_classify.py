@@ -21,6 +21,7 @@ from orion_aggregator.fetching.classify import classify_body
 _HTML = {"content-type": "text/html; charset=utf-8"}
 _FEED = {"content-type": "application/atom+xml; charset=utf-8"}
 _TEXT = {"content-type": "text/plain; charset=utf-8"}
+_JSON = {"content-type": "application/json"}
 
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
 
@@ -490,19 +491,46 @@ def _multiword_tail(length: int) -> str:
 
 
 def test_multiword_title_remainder_at_the_threshold_is_bot_protection() -> None:
-    """Граница порога остатка, сторона совпадения: многословного хвоста
-    ровно `_MARKER_REMAINDER_MAX_CHARS` символов — это ещё похоже на имя
-    издания, маркер СОСТАВЛЯЕТ заголовок."""
-    tail = _multiword_tail(classify_module._MARKER_REMAINDER_MAX_CHARS)
-    body = _html_page(f"Just a moment — {tail}", paragraphs=4)
+    """Граница порога остатка, сторона совпадения: многословный хвост в 28
+    символов — это ещё похоже на имя издания, маркер СОСТАВЛЯЕТ заголовок.
+
+    28 стоит здесь ЧИСЛОМ, а не ссылкой на `_MARKER_REMAINDER_MAX_CHARS`.
+    Пока хвост строился из самого порога, пара «ровно порог / порог + 1»
+    была самореферентна: оба теста оставались зелёными при любом значении
+    порога (проверено подстановкой 3 и 200), то есть не проверяли ничего.
+    Число обязано меняться руками вместе с порогом — в этом весь смысл."""
+    body = _html_page(f"Just a moment — {_multiword_tail(28)}", paragraphs=4)
     assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
 
 
 def test_multiword_title_remainder_one_char_over_the_threshold_is_accepted() -> None:
     """Та же граница, соседнее значение: на один символ длиннее — это уже
     не имя издания, а содержательный хвост заголовка статьи."""
-    tail = _multiword_tail(classify_module._MARKER_REMAINDER_MAX_CHARS + 1)
-    body = _html_page(f"Just a moment — {tail}", paragraphs=4)
+    body = _html_page(f"Just a moment — {_multiword_tail(29)}", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_a_stub_with_a_realistic_site_name_at_the_threshold_is_page_not_found() -> None:
+    """Та же граница, но подпись — не искусственный хвост из одной буквы, а
+    настоящая по устройству заглушка: маркер, разделитель, многословное имя
+    русскоязычного института. Остаток — «центр мониторинга киберугроз», 28
+    символов ровно.
+
+    Единственный тест границы с реалистичной подписью до этого брал
+    `example.com` — самое короткое возможное имя сайта, то есть проверял
+    порог с запасом в 17 символов и молчал бы о любой ошибке в его
+    окрестности."""
+    body = _html_page("404 Not Found | Центр мониторинга киберугроз", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_stub_with_a_realistic_site_name_one_char_over_the_threshold_is_accepted() -> None:
+    """Соседнее значение той же границы: остаток «центр мониторинга
+    киберугрозы» — 29 символов, и подпись перестаёт отличаться от заголовка
+    статьи с содержательным хвостом. Это верхний край класса пропусков,
+    названного в докстринге модуля («ПРЕДЕЛ РАСПОЗНАВАНИЯ ПО ПОДПИСИ»,
+    класс 1), а не дефект."""
+    body = _html_page("404 Not Found | Центр мониторинга киберугрозы", paragraphs=4)
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
@@ -636,22 +664,20 @@ def test_plain_text_body_quoting_interstitial_markup_is_not_parsed_as_html() -> 
     assert classify_body(200, _TEXT, body) is Outcome.ACCEPTED
 
 
-def test_non_html_bodies_are_never_handed_to_the_html_parser(
+def test_bodies_without_markup_are_never_handed_to_the_parser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Разбор тела — только при `kind == "html"`: иначе lxml разбирал
-    ленты, простой текст и бинарные ответы вплоть до `max_response_bytes`.
-    Проверка по заголовку `cf-mitigated` при этом остаётся безусловной —
-    она бесплатная."""
+    """Разбор тела — только у типов, у которых есть разметка (HTML и
+    feed-типы): иначе lxml разбирал бы простой текст, бинарные ответы и
+    ответы без типа вплоть до `max_response_bytes`. Проверка по заголовку
+    `cf-mitigated` при этом остаётся безусловной — она бесплатная."""
 
-    def explode(body: bytes) -> object:
-        raise AssertionError("не-HTML тело не должно разбираться как HTML")
+    def explode(body: bytes, encoding: str) -> object:
+        raise AssertionError("тело без разметки не должно разбираться")
 
     monkeypatch.setattr(classify_module, "_parse_html", explode)
     text_body = "Обычный текст без разметки, достаточно длинный для приёмки.".encode() * 2
-    feed_body = b'<?xml version="1.0"?><feed><entry><title>x</title></entry></feed>'
     assert classify_body(200, _TEXT, text_body) is Outcome.ACCEPTED
-    assert classify_body(200, _FEED, feed_body) is Outcome.ACCEPTED
     assert classify_body(200, {"content-type": "image/png"}, b"\x89PNG" * 40) is (
         Outcome.NOT_AN_ARTICLE
     )
@@ -705,3 +731,181 @@ def test_body_one_byte_below_min_bytes_is_unknown_failure() -> None:
     body = b"<p>" + b"x" * 56 + b"</p>"
     assert len(body) == classify_module._MIN_BODY_BYTES - 1
     assert classify_body(200, _HTML, body) is Outcome.UNKNOWN_FAILURE
+
+
+# --- Финальное ревью, п.1: тело не в UTF-8 больше не ослепляет приёмку ---
+
+_NOT_FOUND_PAGE = (
+    "<html><head>{meta}<title>Страница не найдена</title></head>"
+    "<body><h1>Страница не найдена</h1><p>Запрошенного документа на этом "
+    "сервере нет: проверьте адрес или воспользуйтесь поиском по сайту.</p>"
+    "</body></html>"
+)
+"""Одна и та же заглушка для всех проверок кодировки — меняется только то,
+в чём её отдали и как она об этом сказала."""
+
+
+def test_a_not_found_page_in_windows_1251_is_detected_by_the_charset_header() -> None:
+    """Кодировка объявлена в `Content-Type`, и заглушка распознаётся так же,
+    как в UTF-8. Пока тело декодировалось как UTF-8 безусловно, кириллица в
+    cp1251 после `errors="replace"` превращалась в строку из `�`: ни один
+    маркер не совпадал, оба семейства молчали, и заглушка уходила в
+    терминальный `ACCEPTED`. Это не промах эвристики на частном теле — на
+    таком теле не работала НИ ОДНА проверка по содержанию."""
+    body = _NOT_FOUND_PAGE.format(meta="").encode("cp1251")
+    headers = {"content-type": "text/html; charset=windows-1251"}
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_not_found_page_in_koi8_r_is_detected_by_the_charset_header() -> None:
+    """Та же заглушка в другой однобайтовой кириллической кодировке —
+    правило общее, а не список известных кодировок."""
+    body = _NOT_FOUND_PAGE.format(meta="").encode("koi8-r")
+    headers = {"content-type": "text/html; charset=koi8-r"}
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_not_found_page_declaring_its_charset_only_in_a_meta_tag_is_detected() -> None:
+    """Заголовок ответа кодировку не назвал — берётся декларация из самой
+    разметки (короткая форма HTML5)."""
+    body = _NOT_FOUND_PAGE.format(meta='<meta charset="windows-1251">').encode("cp1251")
+    assert classify_body(200, {"content-type": "text/html"}, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_not_found_page_declaring_its_charset_in_a_http_equiv_meta_is_detected() -> None:
+    """Старая форма той же декларации — `http-equiv`, ровно та, что стоит
+    на институциональных сайтах, доживших до наших дней вместе с cp1251."""
+    meta = "<meta http-equiv='Content-Type' content='text/html; charset=windows-1251'>"
+    body = _NOT_FOUND_PAGE.format(meta=meta).encode("cp1251")
+    assert classify_body(200, {"content-type": "text/html"}, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_the_charset_header_wins_over_a_contradicting_meta_declaration() -> None:
+    """Заголовок ответа авторитетнее разметки: его ставит сервер, который и
+    отдаёт байты, а `<meta>` переживает перекодировку файла молча."""
+    body = _NOT_FOUND_PAGE.format(meta='<meta charset="utf-8">').encode("cp1251")
+    headers = {"content-type": "text/html; charset=windows-1251"}
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_an_unknown_charset_name_falls_back_to_utf_8() -> None:
+    """Объявить можно что угодно — `charset=unicode` не существует. Такое
+    имя не должно ни ронять приёмку, ни отменять последний рубеж: тело
+    читается как UTF-8, которым оно и является."""
+    body = _NOT_FOUND_PAGE.format(meta="").encode()
+    assert classify_body(200, {"content-type": "text/html; charset=unicode"}, body) is (
+        Outcome.PAGE_NOT_FOUND
+    )
+
+
+def test_a_cyrillic_page_without_any_charset_declaration_is_read_as_utf_8() -> None:
+    """Кодировку не назвали нигде. Умолчание — UTF-8, и оно названо ЯВНО:
+    отданный без него на угадывание lxml читает кириллицу как latin-1 и
+    портит подпись одинаково для utf-8 и для cp1251."""
+    body = _NOT_FOUND_PAGE.format(meta="").encode()
+    assert classify_body(200, {"content-type": "text/html"}, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_cyrillic_article_in_windows_1251_is_still_accepted() -> None:
+    """Обратная сторона: правильно прочитанная кириллица не создаёт ложных
+    срабатываний — статья в cp1251 остаётся статьёй."""
+    body = _html_page("Разбор атаки на инфраструктуру", paragraphs=4).decode().encode("cp1251")
+    headers = {"content-type": "text/html; charset=windows-1251"}
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
+
+
+def test_a_text_plain_not_found_page_in_windows_1251_is_page_not_found() -> None:
+    """Тот же дефект декодирования на пути `text/plain`: у него нет
+    `<title>`, но есть открывающая строка, и она точно так же не совпадала
+    ни с одним маркером, будучи прочитанной как UTF-8."""
+    body = "Страница не найдена. Проверьте адрес документа на этом сервере.".encode("cp1251")
+    headers = {"content-type": "text/plain; charset=windows-1251"}
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_body_that_lies_about_its_charset_still_returns_an_outcome() -> None:
+    """Последний рубеж на месте: байты не соответствуют объявленной
+    кодировке (и не соответствуют вообще никакой). Испорченные байты
+    заменяются на `�` — приёмка обязана вернуть исход, а не упасть на одном
+    кривом теле и оборвать обработку всей задачи."""
+    body = "Страница не найдена".encode("cp1251") + b"\xff\xfe" * 40
+    headers = {"content-type": "text/html; charset=utf-8"}
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
+
+
+# --- Финальное ревью, п.2: остаток считается по ВСЕМ совпадениям маркера ---
+
+
+def test_a_stub_naming_itself_twice_with_a_site_name_is_page_not_found() -> None:
+    """Настоящая заглушка Unit 42: `404 Not Found | Palo Alto Networks Unit
+    42`. Имя сайта — 26 символов, короче порога, правило должно было
+    сработать. Не срабатывало потому, что из фрагмента вычиталось ОДНО
+    совпадение маркера, а второе слово диагноза оставалось в остатке
+    (`404 | palo alto…` — 32, `not found | palo alto…` — 38). Чем подробнее
+    заглушка себя называла, тем хуже распознавалась."""
+    body = _html_page("404 Not Found | Palo Alto Networks Unit 42", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_stub_naming_itself_in_two_languages_is_page_not_found() -> None:
+    """Тот же класс на русскоязычной заглушке: два маркера разных языков в
+    соседних сегментах, имя сайта — 27 символов."""
+    body = _html_page("404 | Страница не найдена | Информационная безопасность", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_an_article_remainder_does_not_shrink_from_a_second_marker() -> None:
+    """Обратная сторона: у настоящей статьи лишних совпадений маркера нет,
+    поэтому вычитание всех совпадений её остаток не сокращает и в дорогую
+    сторону ошибку не сдвигает. Остаток здесь — 34 символа, статья
+    принимается."""
+    body = _html_page("404 Not Found — почему серверы врут о кодах ответа", paragraphs=8)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+# --- Финальное ревью, п.3: тела feed-типов проверяются по подписи ---
+
+
+def test_an_interstitial_served_with_an_xml_content_type_is_bot_protection() -> None:
+    """Заглушка, отданная с `content-type: application/xml`. Пока подпись
+    проверялась только при `kind == "html"`, такое тело падало прямо в
+    терминальный `ACCEPTED`: адрес закрыт навсегда, на полке лежит
+    интерстишиал с настоящей суммой."""
+    body = _html(
+        "<html><head><title>Just a moment...</title></head>"
+        "<body><p>Проверяем ваш браузер, подождите.</p></body></html>"
+    )
+    assert classify_body(200, {"content-type": "application/xml"}, body) is Outcome.BOT_PROTECTION
+
+
+def test_a_not_found_stub_served_as_xml_with_a_declaration_is_page_not_found() -> None:
+    """Та же дыра для «не найдено», и тело здесь — настоящий XML с
+    декларацией кодировки в первой строке. Декларация существенна: строка с
+    ней роняет разбор `ValueError`, поэтому тело отдаётся lxml байтами."""
+    body = _html(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>404 Not Found | example.com</title>"
+        "<subtitle>Запрошенного документа на сервере нет</subtitle>"
+        "</feed>"
+    )
+    assert classify_body(200, _FEED, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_real_feed_is_still_accepted_although_its_body_is_now_parsed() -> None:
+    """Обратная сторона: у настоящей ленты в `<title>` стоит её название, и
+    проверка подписи ей ничем не грозит — точка входа источника обязана
+    приниматься, иначе задача COLLECT_LIST валилась бы на первом шаге."""
+    body = _load_fixture("unit42_feed.xml")
+    assert body.startswith(b"<?xml")
+    assert classify_body(200, _FEED, body) is Outcome.ACCEPTED
+
+
+def test_a_json_body_is_left_exactly_as_it_was() -> None:
+    """`application/json` тоже feed-тип, и разбор его тела как разметки не
+    должен ничего менять: подписи там нет, вердикт прежний — короткий ответ
+    «не смогли определить», длинный принят и оставлен этапу 2."""
+    short = b'{"error": "page not found"}'
+    long = b'{"error": "page not found", "detail": "' + b"x" * 80 + b'"}'
+    assert classify_body(200, _JSON, short) is Outcome.UNKNOWN_FAILURE
+    assert classify_body(200, _JSON, long) is Outcome.ACCEPTED
