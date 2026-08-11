@@ -542,8 +542,13 @@ def test_interstitial_with_a_host_in_another_segment_is_bot_protection() -> None
 def test_interstitial_with_a_long_host_in_another_segment_is_bot_protection() -> None:
     """Тот же случай с длинным дефисным доменом: длина односложного
     остатка ничего не значит — доменное имя бывает любой длины, и мерить
-    его нечем. Порог остатка применяется только к многословному хвосту."""
-    title = "Attention Required! | very-long-subdomain-name.security-research.example.org"
+    его нечем. Порог остатка применяется только к многословному хвосту.
+
+    Заголовок нарочно БЕЗ завершающей пунктуации после маркера: иначе
+    маркер отрезался бы в отдельную фразу (`_SENTENCE_BOUNDARY_PATTERN`),
+    остаток оказался бы пустым, и проверка «остаток — одно имя» не
+    выполнялась бы вовсе."""
+    title = "Just a moment | very-long-subdomain-name.security-research.example.org"
     assert classify_body(200, _HTML, _html_page(title, paragraphs=8)) is Outcome.BOT_PROTECTION
 
 
@@ -656,6 +661,38 @@ def test_non_html_bodies_are_never_handed_to_the_html_parser(
 
 
 # --- Граница `_MIN_BODY_BYTES` ---
+
+
+def test_short_html_error_page_below_min_body_bytes_is_page_not_found() -> None:
+    """Настоящая страница ошибки законно короче `_MIN_BODY_BYTES`: 59 байт
+    — типичный её размер. «Почти пустое тело» — это про ОТСУТСТВИЕ
+    признаков вообще, а не про то, что признак нашёлся в коротком теле,
+    поэтому проверка маркеров идёт раньше. Иначе самый очевидный случай
+    «страница не найдена» записывался бы как `UNKNOWN_FAILURE`: в метрику
+    `generic_outcome_share` попадало бы то, что мы прекрасно определили, а
+    в здоровье источника уходил бы неверный сигнал."""
+    body = b"<html><body><h1>404 Not Found</h1><p>nope</p></body></html>"
+    assert len(body) < classify_module._MIN_BODY_BYTES
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_short_text_plain_error_page_below_min_body_bytes_is_page_not_found() -> None:
+    """Тот же порядок для `text/plain`: «404 Not Found» одной строкой —
+    это 13 байт, и это определённый исход, а не «не смогли определить»."""
+    body = b"404 Not Found\n"
+    assert len(body) < classify_module._MIN_BODY_BYTES
+    assert classify_body(200, _TEXT, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_interstitial_with_exclamation_and_multiword_site_name_is_bot_protection() -> None:
+    """`!` и `?` — границы фразы наравне с `.` и `…`. Без этого два
+    одинаковых по устройству заголовка расходились: `Just a moment... |
+    <имя сайта>` ловился (многоточие отрезало маркер в отдельную фразу, и
+    остаток оказывался пуст), а `Attention Required! | <имя сайта>` — нет.
+    Это артефакт набора символов, а не различие по смыслу: и то и другое —
+    законченное восклицание, которым заглушка представляется целиком."""
+    title = "Attention Required! | Security Research Lab of Example University"
+    assert classify_body(200, _HTML, _html_page(title, paragraphs=8)) is Outcome.BOT_PROTECTION
 
 
 def test_body_of_exactly_min_bytes_is_accepted() -> None:
