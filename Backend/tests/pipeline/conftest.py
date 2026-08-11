@@ -111,17 +111,21 @@ def http_routes(huge_body_stream: _TrackingByteStream) -> dict[str, _Route]:
         "https://a.example/feed/": _Route(
             200, "application/atom+xml; charset=utf-8", body=_load_fixture("unit42_feed.xml")
         ),
-        # Без завершающего "/": FETCH_PAGE запрашивает НОРМАЛИЗОВАННЫЙ адрес
-        # (task.url_normalized), а normalize_url снимает завершающий "/"
-        # (domain/url.py, _normalize_path) — реальный запрос уходит именно
-        # на этот, а не на исходный из ленты, адрес.
-        "https://a.example/blog/campaign-one": _Route(
+        # С завершающим "/" — ровно так, как записи стоят в `unit42_feed.xml`:
+        # FETCH_PAGE запрашивает ИСХОДНЫЙ адрес из payload задачи, а не
+        # нормализованный (сверка 3.2, ответ 2), а `normalize_url` этот слэш
+        # снимает (domain/url.py, _normalize_path). Маршруты намеренно
+        # замощены ТОЛЬКО по исходной форме: запрос по нормализованной
+        # ("…/campaign-one") маршрута не найдёт и получит 404 — то есть
+        # тесты этого пакета падают, если конвейер снова начнёт ходить в сеть
+        # по ключу дедупликации.
+        "https://a.example/blog/campaign-one/": _Route(
             200, html, body=_load_fixture("unit42_article_1.html")
         ),
-        "https://a.example/blog/campaign-two": _Route(
+        "https://a.example/blog/campaign-two/": _Route(
             200, html, body=_load_fixture("unit42_article_2.html")
         ),
-        "https://a.example/blog/campaign-three": _Route(
+        "https://a.example/blog/campaign-three/": _Route(
             200, html, body=_load_fixture("unit42_article_3.html")
         ),
         # Случай предшественника (§3.7): «не найдено», отданное с кодом 200.
