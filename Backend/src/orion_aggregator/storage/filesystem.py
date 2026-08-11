@@ -36,7 +36,11 @@ class FilesystemBlobStore:
         sha256 = hashlib.sha256(content).hexdigest()
         path = self._path_for(sha256)
         if not path.exists():
-            compressed = gzip.compress(content)
+            # mtime=0 — заголовок gzip не несёт метку времени записи, поэтому один
+            # и тот же контент даёт побайтово одинаковый архив независимо от
+            # момента записи (иначе бэкап/аудит целостности по хэшу файла не
+            # работает; см. ревью).
+            compressed = gzip.compress(content, mtime=0)
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{sha256}.", suffix=".tmp")
             tmp_path = Path(tmp_name)
@@ -57,7 +61,12 @@ class FilesystemBlobStore:
             raise KeyError(sha256) from exc
         return gzip.decompress(compressed)
 
+    def _exists_sync(self, sha256: str) -> bool:
+        return self._path_for(sha256).exists()
+
     def _delete_sync(self, sha256: str) -> bool:
+        # Пустые каталоги фан-аута (<sha[0:2]>/<sha[2:4]>) намеренно не подчищаются:
+        # решение Р8 — никакого list/gc, YAGNI. Они безвредны и дёшевы.
         try:
             self._path_for(sha256).unlink()
         except FileNotFoundError:
@@ -71,7 +80,7 @@ class FilesystemBlobStore:
         return await asyncio.to_thread(self._get_sync, sha256)
 
     async def exists(self, sha256: str) -> bool:
-        return await asyncio.to_thread(self._path_for(sha256).exists)
+        return await asyncio.to_thread(self._exists_sync, sha256)
 
     async def delete(self, sha256: str) -> bool:
         return await asyncio.to_thread(self._delete_sync, sha256)
