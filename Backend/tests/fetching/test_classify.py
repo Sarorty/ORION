@@ -480,19 +480,28 @@ def test_checking_your_browser_title_with_hyphenated_tail_is_accepted() -> None:
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
-def test_title_remainder_at_the_threshold_is_bot_protection() -> None:
-    """Граница порога остатка, сторона совпадения: хвоста ровно
-    `_MARKER_REMAINDER_MAX_CHARS` символов — маркер ещё СОСТАВЛЯЕТ
-    заголовок."""
-    tail = "ф" * classify_module._MARKER_REMAINDER_MAX_CHARS
+def _multiword_tail(length: int) -> str:
+    """Хвост заголовка ровно заданной длины, ОБЯЗАТЕЛЬНО из нескольких
+    слов: порог длины применяется только к многословному остатку (см.
+    `_remainder_is_a_site_name`), односложный проходит как имя сайта при
+    любой длине."""
+    head = "ф" * (length // 2)
+    return f"{head} {'ф' * (length - len(head) - 1)}"
+
+
+def test_multiword_title_remainder_at_the_threshold_is_bot_protection() -> None:
+    """Граница порога остатка, сторона совпадения: многословного хвоста
+    ровно `_MARKER_REMAINDER_MAX_CHARS` символов — это ещё похоже на имя
+    издания, маркер СОСТАВЛЯЕТ заголовок."""
+    tail = _multiword_tail(classify_module._MARKER_REMAINDER_MAX_CHARS)
     body = _html_page(f"Just a moment — {tail}", paragraphs=4)
     assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
 
 
-def test_title_remainder_one_char_over_the_threshold_is_accepted() -> None:
+def test_multiword_title_remainder_one_char_over_the_threshold_is_accepted() -> None:
     """Та же граница, соседнее значение: на один символ длиннее — это уже
-    не имя сайта, а содержательный хвост заголовка статьи."""
-    tail = "ф" * (classify_module._MARKER_REMAINDER_MAX_CHARS + 1)
+    не имя издания, а содержательный хвост заголовка статьи."""
+    tail = _multiword_tail(classify_module._MARKER_REMAINDER_MAX_CHARS + 1)
     body = _html_page(f"Just a moment — {tail}", paragraphs=4)
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
@@ -524,9 +533,18 @@ def test_interstitial_with_a_cyrillic_host_is_bot_protection() -> None:
 
 def test_interstitial_with_a_host_in_another_segment_is_bot_protection() -> None:
     """Обратная сторона: когда имя хоста лежит в ДРУГОМ сегменте, а не
-    продолжает фразу маркера, работает обычная проверка остатка."""
+    продолжает фразу маркера, работает проверка остатка — и остаток
+    засчитывается как имя сайта, потому что это ОДИН токен без пробелов."""
     body = _html_page("Just a moment... | почта.пример.рф", paragraphs=4)
     assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_interstitial_with_a_long_host_in_another_segment_is_bot_protection() -> None:
+    """Тот же случай с длинным дефисным доменом: длина односложного
+    остатка ничего не значит — доменное имя бывает любой длины, и мерить
+    его нечем. Порог остатка применяется только к многословному хвосту."""
+    title = "Attention Required! | very-long-subdomain-name.security-research.example.org"
+    assert classify_body(200, _HTML, _html_page(title, paragraphs=8)) is Outcome.BOT_PROTECTION
 
 
 # --- Ревью round 5, п.4: HTML-путь «не найдено» — та же дисциплина ---
