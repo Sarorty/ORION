@@ -37,7 +37,7 @@ async def test_one_source_goes_through_the_whole_pipeline(session, queue, pipeli
     """Критерий готовности этапа 0."""
     await pipeline.enqueue_source(source)
     processed = 0
-    while (n := await pipeline.run_once("w1")):
+    while n := await pipeline.run_once("w1"):
         processed += n
     publications = await _all_publications(session)
     assert len(publications) == 3
@@ -105,9 +105,7 @@ async def test_downloader_stops_at_the_response_size_cap(downloader, huge_body_s
     assert huge_body_stream.consumed_chunks < huge_body_stream.total_chunks
 
 
-async def test_an_oversized_entry_point_is_journalled_with_the_specific_outcome(
-    session, pipeline
-):
+async def test_an_oversized_entry_point_is_journalled_with_the_specific_outcome(session, pipeline):
     """Ревью задачи 9 (Finding 1): изолированного теста `Downloader` было
     недостаточно — нарушение жило в том, как `Pipeline._process_collect_list`
     прокидывает `result.outcome` в `journal.record(...)` без проверки на
@@ -169,9 +167,7 @@ async def test_an_oversized_article_produces_a_fetch_and_publication_row_with_th
     publication = publication_row.scalar_one()
     assert publication.outcome == "response_too_large"
 
-    decisions = await session.execute(
-        select(Decision).where(Decision.source_id == source.id)
-    )
+    decisions = await session.execute(select(Decision).where(Decision.source_id == source.id))
     rows = list(decisions.scalars().all())
     assert any(d.outcome == "response_too_large" for d in rows)
     assert not any(d.outcome == "unknown_failure" for d in rows)
@@ -214,7 +210,7 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     assert reaped == 1  # именно упавшая задача, и только она
 
     processed = 0
-    while (n := await pipeline.run_once("w2")):
+    while n := await pipeline.run_once("w2"):
         processed += n
     assert processed >= 1
 
@@ -222,7 +218,9 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     # адресов, не только для того, что попал под падение (порядок захвата
     # задач воротами по хосту гарантированно не фиксирован по номеру
     # заголовка).
-    counts = await session.execute(select(Fetch.url_normalized, func.count()).group_by(Fetch.url_normalized))
+    counts = await session.execute(
+        select(Fetch.url_normalized, func.count()).group_by(Fetch.url_normalized)
+    )
     by_url = dict(counts.all())
     assert len(by_url) == 3
     assert set(by_url.values()) == {1}

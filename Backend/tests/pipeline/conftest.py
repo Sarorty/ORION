@@ -295,7 +295,9 @@ def pipeline(
     # сессию (см. докстринг `pipeline.py`, ревью Finding 2) — оба выше
     # построены поверх той же самой фикстуры `session`, так что это
     # гарантировано здесь же, в месте сборки, а не проверяется Pipeline'ом.
-    return Pipeline(pipeline_session_factory, queue, blob_store, downloader, config_snapshot_id, settings)
+    return Pipeline(
+        pipeline_session_factory, queue, blob_store, downloader, config_snapshot_id, settings
+    )
 
 
 @pytest_asyncio.fixture

@@ -210,8 +210,7 @@ class Pipeline:
                 stage=PipelineStage.COLLECT,
                 outcome=Outcome.NOT_AN_ARTICLE,
                 reason=(
-                    f"{collected.skipped} ссылок(и) записей ленты "
-                    "не нормализовались и пропущены"
+                    f"{collected.skipped} ссылок(и) записей ленты не нормализовались и пропущены"
                 ),
                 source_id=task.source_id,
                 url_normalized=None,

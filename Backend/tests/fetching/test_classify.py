@@ -38,8 +38,7 @@ def test_a_not_found_page_served_with_status_200_in_english_is_detected_by_title
 
 def test_a_not_found_page_served_with_status_200_in_russian_is_detected_by_heading() -> None:
     body = _html(
-        "<html><head><title>Ошибка</title></head>"
-        "<body><h1>Страница не найдена</h1></body></html>"
+        "<html><head><title>Ошибка</title></head><body><h1>Страница не найдена</h1></body></html>"
     )
     assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
 
@@ -99,8 +98,12 @@ def test_feed_content_type_is_accepted_so_pipeline_can_fetch_the_entry_point() -
 
 
 def test_a_5xx_status_maps_to_source_unreachable() -> None:
-    assert classify_body(503, _HTML, _html("<html>maintenance</html>")) is Outcome.SOURCE_UNREACHABLE
+    assert (
+        classify_body(503, _HTML, _html("<html>maintenance</html>")) is Outcome.SOURCE_UNREACHABLE
+    )
 
 
 def test_an_unmapped_4xx_status_maps_to_source_unreachable() -> None:
-    assert classify_body(400, _HTML, _html("<html>bad request</html>")) is Outcome.SOURCE_UNREACHABLE
+    assert (
+        classify_body(400, _HTML, _html("<html>bad request</html>")) is Outcome.SOURCE_UNREACHABLE
+    )

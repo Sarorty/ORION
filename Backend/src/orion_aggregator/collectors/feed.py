@@ -76,9 +76,7 @@ def _published_at(entry: Any) -> datetime | None:
     # `struct` типизирован как `Any`) не позволяет mypy убедиться, что
     # позиционных значений ровно шесть и они не конфликтуют с
     # именованным `tzinfo` ниже.
-    return datetime(
-        struct[0], struct[1], struct[2], struct[3], struct[4], struct[5], tzinfo=UTC
-    )
+    return datetime(struct[0], struct[1], struct[2], struct[3], struct[4], struct[5], tzinfo=UTC)
 
 
 def _entry_payload(entry: Any) -> dict[str, Any]:
