@@ -62,11 +62,14 @@ async def test_different_configurations_get_different_snapshots(session):
 
 
 async def test_a_decision_without_a_reason_is_rejected_by_the_schema(session, source):
-    """reason NOT NULL — инвариант схемы, а не метрика (решение Р6)."""
+    """reason NOT NULL — инвариант схемы, а не метрика (решение Р6). Прямая
+    вставка NULL в reason в обход DecisionJournal падает с IntegrityError —
+    NOT NULL из миграции 0004. Слой Python (DecisionJournal.record) — отдельный
+    тест ниже, `test_decision_journal_record_rejects_a_blank_reason`: два
+    независимых слоя обороны разделены на два теста, чтобы падение любого из
+    них по имени теста сразу говорило, какой слой сломан."""
     snapshot_id = await _snapshot(session)
 
-    # Слой 1: схема. Прямая вставка NULL в reason в обход DecisionJournal
-    # падает с IntegrityError — NOT NULL из миграции 0004.
     with pytest.raises(sqlalchemy.exc.IntegrityError):
         await session.execute(
             text(
@@ -84,12 +87,19 @@ async def test_a_decision_without_a_reason_is_rejected_by_the_schema(session, so
         )
     # Сессия/транзакция после IntegrityError в состоянии "aborted" —
     # откатываем до savepoint'а фикстуры session, чтобы ей можно было
-    # продолжать пользоваться дальше в этом же тесте.
+    # продолжать пользоваться дальше в этом же тесте (для следующей проверки
+    # ниже понадобится тот же snapshot_id).
     await session.rollback()
 
-    # Слой 2: Python. DecisionJournal.record отклоняет пустую/пробельную
-    # причину ДО того, как она вообще доходит до БД (решение 5 задачи).
-    journal = DecisionJournal(session, config_snapshot_id=snapshot_id)
+
+async def test_decision_journal_record_rejects_a_blank_reason(session, source):
+    """DecisionJournal.record отклоняет пустую/пробельную причину ДО того,
+    как она вообще доходит до БД (решение 5 задачи) — вторая, независимая от
+    схемы линия обороны против пустой причины (см. также
+    `test_a_decision_without_a_reason_is_rejected_by_the_schema` для слоя
+    схемы). Пробельная строка, а не просто пустая, — проверяет именно
+    `.strip()`, а не только `if not reason`."""
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
     with pytest.raises(ValueError):
         await journal.record(
             stage=PipelineStage.CLASSIFY,
@@ -99,6 +109,21 @@ async def test_a_decision_without_a_reason_is_rejected_by_the_schema(session, so
             url_normalized="https://a.example/blank-reason",
             source_rules_version=1,
         )
+
+
+async def test_decision_stage_column_accepts_exactly_the_pipeline_stage_values():
+    """`Decision.stage` берёт допустимые значения из `PipelineStage` напрямую
+    через `_enum_column` — так же, как `outcome`/`outcome_group` уже берут их
+    из `Outcome`/`OutcomeGroup` — а не из отдельного, вручную поддерживаемого
+    списка. Этот тест — регрессионный барьер именно против рассинхронизации:
+    если кто-то снова заведёт отдельный список (например, чтобы обойти
+    циклический импорт иначе, чем отложенным импортом в journal.py) и забудет
+    держать его в согласии с PipelineStage, это всплывёт здесь, а не только
+    непрозрачной ошибкой CHECK-ограничения на вставке."""
+    from orion_aggregator.models.decision import Decision
+
+    accepted = set(Decision.__table__.c.stage.type.enums)
+    assert accepted == {s.value for s in PipelineStage}
 
 
 async def test_decision_carries_the_source_rules_version_separately(session, source):

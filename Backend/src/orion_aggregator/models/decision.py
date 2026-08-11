@@ -45,6 +45,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from orion_aggregator.db.base import Base
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
+from orion_aggregator.journal import PipelineStage
 
 _ENUM_LENGTH = 32
 """Тот же запас, что в models/source.py и models/task.py: не привязан к
@@ -70,22 +71,17 @@ def _enum_column[E: StrEnum](enum_cls: type[E], *, length: int = _ENUM_LENGTH) -
     )
 
 
-# `stage` НЕ использует _enum_column(PipelineStage, ...), в отличие от
+# `stage` использует _enum_column(PipelineStage, ...) точно так же, как
 # outcome/outcome_group ниже. PipelineStage объявлен в journal.py (решение 6
-# задачи), а journal.py сам импортирует Decision, чтобы DecisionJournal.record
-# мог создавать строки этой таблицы. Импорт в обратную сторону отсюда замкнул
-# бы цикл models.decision -> journal -> models.decision, причём ломающийся
-# именно тогда, когда первым загружается пакет models (а это происходит при
-# любом обращении к любой модели через models/__init__.py, то есть
-# практически всегда) — Decision ещё не определён в момент, когда journal.py
-# пытался бы забрать его обратно. Значения CHECK ниже обязаны совпадать со
-# значениями journal.PipelineStage — тот же приём, что уже используется на
-# границе миграция/модель в 0002 и 0003: там литеральные списки значений
-# захардкожены в сыром SQL миграции, а не получены импортом доменного enum.
-_PIPELINE_STAGE_VALUES = ("collect", "gate", "fetch", "parse", "classify", "dedup")
-_PIPELINE_STAGE_CHECK_SQL = "stage IN ({})".format(
-    ", ".join(f"'{value}'" for value in _PIPELINE_STAGE_VALUES)
-)
+# задачи); journal.py, в свою очередь, НЕ импортирует Decision/ConfigSnapshot
+# на уровне модуля (импорты отложены внутрь тел методов
+# ConfigSnapshotRegistry.ensure и DecisionJournal.record) именно для того,
+# чтобы этот импорт здесь, в обратную сторону, не замкнул цикл
+# models.decision -> journal -> models.decision. Раньше здесь был отдельный,
+# вручную поддерживаемый список значений stage (обнаружено ревью: он не был
+# связан с journal.PipelineStage и мог рассинхронизироваться незаметно для
+# тестов) — теперь единственный источник истины один, как и для outcome/
+# outcome_group.
 
 
 class Decision(Base):
@@ -94,17 +90,6 @@ class Decision(Base):
 
     __tablename__ = "decision"
     __table_args__ = (
-        # name="pipelinestage" — короткое имя, а НЕ "ck_decision_pipelinestage":
-        # naming_convention Base.metadata оборачивает то, что передано в name,
-        # шаблоном "ck_%(table_name)s_%(constraint_name)s" ЦЕЛИКОМ, а не
-        # только если оно ещё "голое" — полностью квалифицированное имя здесь
-        # задвоилось бы в "ck_decision_ck_decision_pipelinestage" (проверено
-        # эмпирически и через `alembic revision --autogenerate`, которая на
-        # задвоенном имени репортует настоящий, не ложноположительный дрейф).
-        # Короткое имя — тот же приём, что даёт `sa.Enum(..., create_constraint=True)`
-        # для outcome/outcome_group ниже: там именем-заготовкой служит имя
-        # типа enum ("outcome", "outcomegroup"), а не полное имя ограничения.
-        sa.CheckConstraint(_PIPELINE_STAGE_CHECK_SQL, name="pipelinestage"),
         # Горячие запросы будущих метрик (Task 7 brief, decisions 5, 9):
         # доля исходов по группам/типам во времени, история по источнику,
         # поиск решения по нормализованному URL.
@@ -149,7 +134,7 @@ class Decision(Base):
     source_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, sa.ForeignKey("sources.id", ondelete="SET NULL"), nullable=True
     )
-    stage: Mapped[str] = mapped_column(sa.String(_ENUM_LENGTH), nullable=False)
+    stage: Mapped[PipelineStage] = mapped_column(_enum_column(PipelineStage), nullable=False)
     outcome: Mapped[Outcome] = mapped_column(_enum_column(Outcome), nullable=False)
     # Денормализовано умышленно (решение 5 задачи): group_of(outcome) легко
     # вычислить в Python, но тогда метрика «доля обобщённых исходов» и любой

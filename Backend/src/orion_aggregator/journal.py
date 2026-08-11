@@ -42,8 +42,20 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.domain.outcomes import Outcome, group_of
-from orion_aggregator.models.config_snapshot import ConfigSnapshot
-from orion_aggregator.models.decision import Decision
+
+# `ConfigSnapshot`/`Decision` НЕ импортируются здесь, на уровне модуля,
+# несмотря на то что оба класса используются ниже (в `ConfigSnapshotRegistry.
+# ensure` и `DecisionJournal.record`). Причина — `models.decision.Decision`
+# импортирует отсюда же `PipelineStage`, чтобы колонка `stage` бралась из
+# того же источника истины, что и `outcome`/`outcome_group` (см. докстринг
+# `models/decision.py`). Импорт `Decision` здесь, на уровне модуля, замкнул
+# бы цикл `journal -> models.decision -> journal` именно тогда, когда первым
+# загружается пакет `models` (то есть практически всегда — любое обращение к
+# любой модели идёт через `models/__init__.py`): `journal.py` попытался бы
+# забрать ещё не определённый класс `Decision` из не до конца загруженного
+# `models.decision`. Отложенные импорты внутри тел методов решают это: к
+# моменту, когда метод реально вызывается, оба модуля уже полностью
+# загружены — вне зависимости от того, какой из двух импортирован первым.
 
 
 class PipelineStage(StrEnum):
@@ -80,6 +92,8 @@ class ConfigSnapshotRegistry:
         словарей — не естественная форма данных, поэтому это осознанно
         принятый риск, а не незамеченный баг.
         """
+        from orion_aggregator.models.config_snapshot import ConfigSnapshot
+
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         content_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         insert_stmt = pg_insert(ConfigSnapshot).values(content_hash=content_hash, payload=payload)
@@ -127,6 +141,8 @@ class DecisionJournal:
         в схеме (см. `models.decision.Decision.reason`) — вторая, независимая
         линия обороны на случай прямой вставки в обход этого класса.
         """
+        from orion_aggregator.models.decision import Decision
+
         if not reason or not reason.strip():
             raise ValueError("reason не может быть пустым или состоять только из пробелов")
         decision = Decision(
