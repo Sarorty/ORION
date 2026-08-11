@@ -1,0 +1,5 @@
+.DS_Store
+.playwright-mcp/
+yandex_pricing.txt
+yandex_tables.txt
+Frontend/
