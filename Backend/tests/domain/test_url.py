@@ -93,3 +93,75 @@ def test_empty_valued_tracking_param_is_dropped():
 def test_malformed_input_returns_none_instead_of_raising():
     assert normalize_url("http://") is None
     assert normalize_url("") is None
+
+
+def test_mismatched_scheme_and_port_still_normalize_correctly():
+    """Ревью, находка 1: сравнение порта с дефолтом только исходной схемы
+    ломало идемпотентность на несовпадающих парах схема/порт.
+    ``http://…:443`` (443 — не дефолт для http) схлопывается с итоговой
+    схемой https, для которой 443 как раз дефолт."""
+    assert normalize_url("http://example.com:443/a").value == "https://example.com/a"
+    # 80 — не дефолт для https, поэтому здесь порт обязан сохраниться.
+    assert normalize_url("https://example.com:80/a").value == "https://example.com:80/a"
+
+
+def test_ipv6_literal_hosts_keep_their_brackets():
+    """Ревью, находка 2: без скобок ``https://::1:8080/a`` — не URL вообще,
+    он не парсится обратно (полная потеря источника, тот же класс проблемы,
+    что и §3.5)."""
+    a = normalize_url("https://[::1]:8080/a")
+    assert a is not None
+    assert a.value == "https://[::1]:8080/a"
+    assert a.host == "::1"
+
+    b = normalize_url("https://[2001:db8::1]/a")
+    assert b is not None
+    assert b.value == "https://[2001:db8::1]/a"
+    assert b.host == "2001:db8::1"
+
+
+def test_repeated_query_keys_with_distinct_values_are_sorted():
+    normalized = normalize_url("https://example.com/a?a=2&a=1")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/a?a=1&a=2"
+
+
+# Каждый абсолютный адрес, для которого где-либо в этом модуле ожидается
+# успешная нормализация (normalize_url возвращает не None). Заведомо
+# отклоняемые адреса (mailto:, javascript:, относительные, пустая строка)
+# сюда не входят — для них идемпотентность нормализации не определена тем
+# же образом (обе стороны сравнения потребовали бы .value от None).
+ALL_NORMALIZABLE_URLS_IN_THIS_MODULE = [
+    *SEVEN_VARIANTS,
+    "https://example.com/Blog/Post",
+    "https://example.com/blog/post",
+    "https://example.com/a?b=2&a=1&utm_medium=x&fbclid=y",
+    "https://example.com/a/./b/../c",
+    "https://example.com:443/a",
+    "http://example.com:80/a",
+    "https://example.com",
+    "https://research.example.com/blog/index.html",
+    "https://research.example.com/posts/one",
+    "https://research.example.com/blog/two",
+    "https://пример.рф/статья",
+    "https://example.com/a%2Db",
+    "https://example.com/a-b",
+    "https://example.com/a?utm_source=",
+    "http://example.com:443/a",
+    "https://example.com:80/a",
+    "https://[::1]:8080/a",
+    "https://[2001:db8::1]/a",
+    "https://example.com/a?a=2&a=1",
+]
+
+
+@pytest.mark.parametrize("url", ALL_NORMALIZABLE_URLS_IN_THIS_MODULE)
+def test_normalize_url_is_idempotent(url):
+    """value — ключ дедупликации: повторная нормализация уже нормализованного
+    значения обязана давать то же самое значение, иначе одна и та же страница
+    получит два разных ключа (ревью, находки 1 и 2)."""
+    first = normalize_url(url)
+    assert first is not None
+    second = normalize_url(first.value)
+    assert second is not None
+    assert second.value == first.value

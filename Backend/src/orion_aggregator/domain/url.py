@@ -96,7 +96,7 @@ def _is_tracking_param(name: str) -> bool:
 def _normalize_query(query: str) -> str:
     pairs = parse_qsl(query, keep_blank_values=True)
     kept = [(name, value) for name, value in pairs if not _is_tracking_param(name)]
-    kept.sort(key=lambda pair: (pair[0], pair[1]))
+    kept.sort()
     return urlencode(kept)
 
 
@@ -129,7 +129,30 @@ def normalize_url(raw: str) -> NormalizedUrl | None:
     if host is None:
         return None
 
-    netloc = host if port is None or port == _DEFAULT_PORTS[scheme] else f"{host}:{port}"
+    # Порт отбрасываем, если он дефолтный для схемы, с которой пришёл запрос,
+    # ИЛИ для итоговой схемы (всегда https). Одного только сравнения с https
+    # (443) недостаточно: "http://example.com:80/a" не был бы схлопнут с
+    # "https://example.com/a", хотя ровно это гарантирует тест на дефолтные
+    # порты. Одного только сравнения со схемой запроса тоже недостаточно:
+    # "http://example.com:443/a" (порт не дефолтный для http) сохранил бы
+    # ":443", а его же повторная нормализация (схема в строке уже https)
+    # отбросила бы порт как дефолтный для https — результат отличался бы
+    # от результата первого прохода, что ломает идемпотентность (значение
+    # используется как ключ дедупликации, повторная нормализация которого
+    # обязана давать то же самое значение). Проверка "или" даёт устойчивую
+    # точку: после первого прохода схема в строке уже https, и оба условия
+    # совпадают, поэтому дальнейшие проходы ничего не меняют.
+    is_default_port = (
+        port is None or port == _DEFAULT_PORTS[scheme] or port == _DEFAULT_PORTS["https"]
+    )
+    # IPv6-литерал содержит ":" — в netloc его нужно обрамлять скобками,
+    # иначе результат не распарсится обратно (потерян источник §3.5 — тот
+    # же класс проблемы, что и с относительными ссылками: сгенерировали
+    # адрес, по которому нельзя вернуться). В host скобки не нужны — это
+    # поле используется как ключ хоста (например, для rate limiting), а не
+    # как часть URL.
+    bracketed_host = f"[{host}]" if ":" in host else host
+    netloc = bracketed_host if is_default_port else f"{bracketed_host}:{port}"
     path = _normalize_path(parts.path)
     query = _normalize_query(parts.query)
 
