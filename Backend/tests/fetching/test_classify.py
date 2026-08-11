@@ -1,13 +1,26 @@
 """Юнит-тесты `classify_body` — чистая функция, без сети и без БД (задача 9,
-решение 3: эвристики приёмки проверяются отдельно от `Downloader`)."""
+решение 3: эвристики приёмки проверяются отдельно от `Downloader`).
+
+Направление ошибки, по которому калиброваны эти тесты (ревью round 5):
+терминальны только группы 1 (`TAKEN`) и 2 (`NOT_MATERIAL`) —
+`pipeline._is_settled` закрывает адрес навсегда, как только по нему есть
+публикация с таким исходом. Значит ложный `ACCEPTED`/`NOT_AN_ARTICLE` —
+молчаливая безвозвратная потеря, а ложный исход групп 3-4 — видимый отказ,
+который повторяется на следующем обходе и светится в здоровье источника.
+Поэтому «при сомнении — видимый отказ», и тесты проверяют именно это
+смещение, а не круглые значения порогов."""
 
 from pathlib import Path
 
+import pytest
+
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching import classify as classify_module
 from orion_aggregator.fetching.classify import classify_body
 
 _HTML = {"content-type": "text/html; charset=utf-8"}
 _FEED = {"content-type": "application/atom+xml; charset=utf-8"}
+_TEXT = {"content-type": "text/plain; charset=utf-8"}
 
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
 
@@ -18,6 +31,19 @@ def _html(body: str) -> bytes:
 
 def _load_fixture(name: str) -> bytes:
     return (_FIXTURES_DIR / name).read_bytes()
+
+
+def _html_page(title: str | None = None, heading: str | None = None, paragraphs: int = 1) -> bytes:
+    """Страница с заданными `<title>`/`<h1>` и телом, заведомо длиннее
+    `_MIN_BODY_BYTES`. `None` означает ОТСУТСТВИЕ элемента, а не пустой."""
+    head = f"<head><title>{title}</title></head>" if title is not None else "<head></head>"
+    h1 = f"<h1>{heading}</h1>" if heading is not None else ""
+    paragraph = (
+        "<p>Разбор инцидента: как операторы вредоносного программного "
+        "обеспечения маскируют управляющий трафик под обычные ответы "
+        "веб-сервера и уходят от обнаружения на периметре сети.</p>"
+    )
+    return _html(f"<html>{head}<body>{h1}{paragraph * paragraphs}</body></html>")
 
 
 def test_a_normal_article_page_is_accepted() -> None:
@@ -100,10 +126,11 @@ def test_real_bot_protection_fixture_is_still_detected_by_title_without_the_head
 
 
 def test_checking_your_browser_marker_in_body_text_is_accepted_not_bot_protection() -> None:
-    """Дефект 3.3: статья, ЦИТИРУЮЩАЯ фразу интерстишиала в теле (а не в
-    `<title>`), — обычный материал по профильной тематике агрегатора
-    (разбор обходов защиты от роботов), а не сама защита. Маркеры теперь
-    ищутся только в `<title>`, как и маркеры «не найдено»."""
+    """Дефект 3.3: статья, ЦИТИРУЮЩАЯ фразу интерстишиала в тексте абзаца
+    (а не в `<title>`/`<h1>`), — обычный материал по профильной тематике
+    агрегатора (разбор обходов защиты от роботов), а не сама защита.
+    Область поиска маркеров — заголовок страницы (`<title>` и `<h1>`), одна
+    и та же для обоих семейств маркеров; проза в неё не входит."""
     body = _html(
         "<html><head><title>Как исследователи обходят защиту CDN</title></head>"
         "<body><p>В статье разбирается, как выглядит характерное сообщение "
@@ -285,10 +312,10 @@ def test_short_text_plain_with_port_number_containing_404_is_accepted() -> None:
 
 
 def test_short_text_plain_404_error_page_is_page_not_found() -> None:
-    """Ревью round 4: настоящая страница ошибки простым текстом — это
-    десятки-сотни байт, что и проверяется здесь как контрольная точка
-    для нового условия по общей длине тела (см. соседний тест на статью
-    того же формата, но другого размера)."""
+    """Настоящая страница ошибки простым текстом: маркер СОСТАВЛЯЕТ первую
+    строку целиком, остаток строки пуст (ревью round 5, п.5 — разделяет
+    форма первой строки, а не общий размер тела, см. соседний тест на
+    статью того же формата)."""
     headers = {"content-type": "text/plain; charset=utf-8"}
     body = b"404 Not Found\nThe page you requested could not be located on this server."
     assert len(body) < 200
@@ -296,14 +323,14 @@ def test_short_text_plain_404_error_page_is_page_not_found() -> None:
 
 
 def test_long_text_plain_article_titled_abusing_http_404_is_accepted() -> None:
-    """Ревью round 4, буквально прогон из ревью, третье появление одного и
-    того же класса перелёта: статья `Abusing HTTP 404 responses for
-    command and control`, отданная как `text/plain`, с заголовком-маркером
-    ровно в первой строке (в границах «шапки» из round 3) — но тело в
-    сотню раз больше настоящей страницы ошибки. Ограничение шапкой одной
-    длины тела не заменяет: у настоящей статьи маркер стоит ровно там же,
-    где и у страницы ошибки, поэтому разделяет не положение маркера, а
-    общий размер тела."""
+    """Статья `Abusing HTTP 404 responses for command and control`,
+    отданная как `text/plain`, с заголовком ровно в первой строке. Маркер
+    стоит там же, где и у страницы ошибки, но НЕ составляет строку: он
+    внутри длинной фразы, остаток строки — 46 символов. Разделяет форма
+    первой строки; общий размер тела (`_NOT_FOUND_TEXT_MAX_BODY_BYTES`
+    из round 4) в решении больше не участвует — он менял дешёвое
+    направление ошибки на дорогое, см. соседний тест на длинную страницу
+    ошибки."""
     headers = {"content-type": "text/plain; charset=utf-8"}
     paragraph = (
         "Command and control frameworks increasingly abuse legitimate-looking "
@@ -316,19 +343,25 @@ def test_long_text_plain_article_titled_abusing_http_404_is_accepted() -> None:
     assert classify_body(200, headers, body) is Outcome.ACCEPTED
 
 
-def test_octet_stream_content_type_remains_not_an_article() -> None:
-    """В отличие от `text/plain`, бинарный мусор без текста сохранять
-    незачем — этапу 2 разбирать в нём нечего (нет ни HTML, ни текста)."""
+def test_octet_stream_content_type_is_unknown_failure_not_not_an_article() -> None:
+    """Ревью round 5, п.1: `application/octet-stream` — ленивая заглушка
+    сервера для чего угодно, включая HTML статьи, а не заявление «это не
+    материал». `NOT_AN_ARTICLE` (группа 2, терминальная) закрыл бы адрес
+    навсегда по одному лишь незаполненному заголовку сервера; «не смогли
+    определить» — это `UNKNOWN_FAILURE` группы 4, видимый и повторяемый."""
     headers = {"content-type": "application/octet-stream"}
-    assert classify_body(200, headers, b"\x00\x01\x02\x03" * 20) is Outcome.NOT_AN_ARTICLE
+    assert classify_body(200, headers, b"\x00\x01\x02\x03" * 20) is Outcome.UNKNOWN_FAILURE
 
 
-def test_empty_body_is_not_an_article() -> None:
-    assert classify_body(200, _HTML, b"") is Outcome.NOT_AN_ARTICLE
+def test_empty_body_is_unknown_failure() -> None:
+    """Ревью round 5, п.1: пустое тело при коде 200 — не суждение о
+    материале, а пустая загрузка (обрыв, пустой ответ CDN). Терминальный
+    `NOT_AN_ARTICLE` закрывал адрес навсегда из-за временного сбоя."""
+    assert classify_body(200, _HTML, b"") is Outcome.UNKNOWN_FAILURE
 
 
-def test_near_empty_body_is_not_an_article() -> None:
-    assert classify_body(200, _HTML, b"<html></html>") is Outcome.NOT_AN_ARTICLE
+def test_near_empty_body_is_unknown_failure() -> None:
+    assert classify_body(200, _HTML, b"<html></html>") is Outcome.UNKNOWN_FAILURE
 
 
 def test_feed_content_type_is_accepted_so_pipeline_can_fetch_the_entry_point() -> None:
@@ -349,3 +382,239 @@ def test_an_unmapped_4xx_status_maps_to_source_unreachable() -> None:
     assert (
         classify_body(400, _HTML, _html("<html>bad request</html>")) is Outcome.SOURCE_UNREACHABLE
     )
+
+
+# --- Ревью round 5, п.1: «не смогли определить» больше не терминально ---
+
+
+def test_article_without_any_content_type_header_is_unknown_failure() -> None:
+    """Обычная статья, у которой сервер вовсе не прислал `Content-Type`.
+    `NOT_AN_ARTICLE` терминален — статья была бы потеряна безвозвратно
+    из-за отсутствующего заголовка. Отсутствие заголовка — это «мы не
+    смогли определить», исход группы 4."""
+    assert classify_body(200, {}, _html_page("Разбор атаки", paragraphs=8)) is (
+        Outcome.UNKNOWN_FAILURE
+    )
+
+
+def test_article_served_as_octet_stream_is_unknown_failure() -> None:
+    """Та же статья с ленивой заглушкой сервера вместо типа содержимого."""
+    headers = {"content-type": "application/octet-stream"}
+    body = _html_page("Разбор атаки", paragraphs=8)
+    assert classify_body(200, headers, body) is Outcome.UNKNOWN_FAILURE
+
+
+def test_truncated_html_body_is_unknown_failure() -> None:
+    """Оборванная загрузка (`<html>` и три перевода строки) — временный
+    сбой, а не установленный факт «это не материал»."""
+    assert classify_body(200, _HTML, b"<html>\n\n\n") is Outcome.UNKNOWN_FAILURE
+
+
+def test_unrecognized_named_content_type_is_unknown_failure() -> None:
+    """Тип назван, но не входит ни в один известный список: положительного
+    определения «это не материал» нет, значит нет и права на терминальный
+    исход — при сомнении выбирается видимый отказ."""
+    headers = {"content-type": "application/x-sqlite3"}
+    assert classify_body(200, headers, b"SQLite format 3\x00" * 8) is Outcome.UNKNOWN_FAILURE
+
+
+def test_named_non_article_content_types_stay_not_an_article() -> None:
+    """Обратная сторона того же разделения: тип назван И заведомо не
+    статья — это настоящее определение, `NOT_AN_ARTICLE` остаётся."""
+    for content_type in ("image/png", "video/mp4", "application/pdf", "application/zip"):
+        headers = {"content-type": content_type}
+        assert classify_body(200, headers, b"\x00\x01\x02\x03" * 40) is Outcome.NOT_AN_ARTICLE
+
+
+# --- Ревью round 5, п.2: маркеры защиты ищутся в <title> И <h1> ---
+
+
+def test_interstitial_with_site_name_in_title_is_detected_by_h1() -> None:
+    """Заглушка, у которой в `<title>` стоит имя сайта, а маркер — в
+    `<h1>`. Сужение области поиска до `<title>` пропускало её как
+    `ACCEPTED` — самую дорогую из возможных ошибок (адрес закрыт навсегда,
+    на полке лежит интерстишиал)."""
+    body = _html_page("example.com", heading="Checking your browser before accessing…")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_interstitial_without_title_at_all_is_detected_by_h1() -> None:
+    body = _html_page(None, heading="Checking your browser before accessing…")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_bot_protection_fixture_is_detected_by_h1_when_title_is_a_site_name() -> None:
+    """Регрессионный тест на фикстуру держался исключительно на её
+    `<title>`. Маркеры в `<h1>` («Checking your browser before accessing
+    a.example») обязаны ловиться и без него."""
+    body = _load_fixture("bot_protection.html").replace(
+        b"<title>Just a moment...</title>", b"<title>a.example</title>"
+    )
+    assert b"Just a moment" not in body
+    assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_interstitial_with_status_403_stays_bot_protection_not_paywall() -> None:
+    """Порядок ветвей: проверка защиты — ДО ветки 401/402/403, иначе
+    интерстишиал с кодом 403 стал бы `PAYWALL`. Здесь маркер в `<h1>`,
+    заголовка `cf-mitigated` нет."""
+    body = _html_page("example.com", heading="Attention Required!")
+    assert classify_body(403, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+# --- Ревью round 5, п.3: дефис в заголовке больше не обнуляет защиту ---
+
+
+def test_title_with_hyphenated_word_in_a_long_tail_is_accepted() -> None:
+    """Контрпример из докстринга ломался от одного дефиса внутри слова:
+    `-` — разделитель сегментов, поэтому содержательный хвост распадался
+    на короткие куски и поштучная проверка «каждый сегмент ≤ порога»
+    проходила. Теперь считается СУММАРНЫЙ остаток заголовка, и дробление
+    хвоста ничего не даёт."""
+    body = _html_page("Just a moment — почему анти-бот проверки ломают сборщики", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_checking_your_browser_title_with_hyphenated_tail_is_accepted() -> None:
+    body = _html_page("Checking your browser — разбор JS-челленджа Cloudflare", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_title_remainder_at_the_threshold_is_bot_protection() -> None:
+    """Граница порога остатка, сторона совпадения: хвоста ровно
+    `_MARKER_REMAINDER_MAX_CHARS` символов — маркер ещё СОСТАВЛЯЕТ
+    заголовок."""
+    tail = "ф" * classify_module._MARKER_REMAINDER_MAX_CHARS
+    body = _html_page(f"Just a moment — {tail}", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_title_remainder_one_char_over_the_threshold_is_accepted() -> None:
+    """Та же граница, соседнее значение: на один символ длиннее — это уже
+    не имя сайта, а содержательный хвост заголовка статьи."""
+    tail = "ф" * (classify_module._MARKER_REMAINDER_MAX_CHARS + 1)
+    body = _html_page(f"Just a moment — {tail}", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+# --- Ревью round 5, п.4: HTML-путь «не найдено» — та же дисциплина ---
+
+
+def test_html_article_title_quoting_404_inside_a_phrase_is_accepted() -> None:
+    """`404` в заголовке статьи — часть длинной фразы, а не название
+    заглушки. Раньше HTML-путь искал маркеры подстрокой, и статья
+    закрывала адрес как `PAGE_NOT_FOUND`."""
+    body = _html_page("Abusing HTTP 404 responses for C2", paragraphs=25)
+    assert len(body) > 8000
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_html_title_with_404_inside_a_longer_number_is_accepted() -> None:
+    """Подстрока `404` внутри числа `12404` — тот самый дефект, который
+    round 3 починил для `text/plain` и не тронул в HTML, притом что через
+    HTML идут практически все реальные статьи."""
+    body = _html_page("Порт 12404 в конфигурации", paragraphs=25)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_html_404_stub_with_site_name_in_title_is_page_not_found() -> None:
+    """Обратная сторона: настоящая заглушка называется `404 – Not Found |
+    example.com` — маркер составляет заголовок, остаток короткий."""
+    body = _html_page("404 – Not Found | example.com")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+# --- Ревью round 5, п.5: text/plain без порога по длине тела ---
+
+
+def test_long_text_plain_error_page_is_page_not_found() -> None:
+    """Настоящая страница ошибки длиннее 1 КиБ. Порог round 4 по общей
+    длине тела принимал её как статью и закрывал адрес навсегда — обмен
+    дешёвого направления ошибки на дорогое."""
+    body = (
+        b"404 Not Found\nThe requested URL was not found on this server.\n"
+        + b"Please contact the administrator. " * 40
+    )
+    assert len(body) > 1024
+    assert classify_body(200, _TEXT, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_text_plain_note_opening_with_a_not_found_phrase_is_accepted() -> None:
+    """Заметка, начинающаяся с оборота «Not found in...»: маркер стоит в
+    начале строки, но не СОСТАВЛЯЕТ её — остаток длинный."""
+    body = b"Not found in VirusTotal: hash 8f3c2a1b9d0e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2"
+    assert len(body) >= 64
+    assert classify_body(200, _TEXT, body) is Outcome.ACCEPTED
+
+
+def test_text_plain_marker_ending_exactly_at_the_lead_boundary_is_page_not_found() -> None:
+    """Граница шапки, сторона попадания: фраза-маркер укладывается в
+    `_NOT_FOUND_TEXT_LEAD_BYTES` целиком (последний её байт — ровно
+    последний байт шапки)."""
+    lead = "A" * 185 + ". "
+    body = (lead + "404 Not Found. " + "Дальше идёт длинный текст. " * 60).encode()
+    assert len(lead.encode()) + len(b"404 Not Found") == classify_module._NOT_FOUND_TEXT_LEAD_BYTES
+    assert len(body) > 1024
+    assert classify_body(200, _TEXT, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_text_plain_marker_starting_after_the_lead_boundary_is_accepted() -> None:
+    """Та же граница, соседнее значение: фраза начинается ровно за шапкой
+    и в область сравнения не попадает."""
+    lead = "A" * 198 + ". "
+    body = (lead + "404 Not Found. " + "Дальше идёт длинный текст. " * 60).encode()
+    assert len(lead.encode()) == classify_module._NOT_FOUND_TEXT_LEAD_BYTES
+    assert classify_body(200, _TEXT, body) is Outcome.ACCEPTED
+
+
+# --- Ревью round 5, п.6: lxml не разбирает не-HTML ---
+
+
+def test_plain_text_body_quoting_interstitial_markup_is_not_parsed_as_html() -> None:
+    """Тело `text/plain`, внутри которого процитирована разметка
+    интерстишиала. Разбор ЛЮБОГО тела как HTML засчитывал такую цитату как
+    саму защиту."""
+    body = (
+        "Пример разметки заглушки: <html><head><title>Just a moment...</title>"
+        "</head><body></body></html> — именно её отдаёт CDN."
+    ).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.ACCEPTED
+
+
+def test_non_html_bodies_are_never_handed_to_the_html_parser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Разбор тела — только при `kind == "html"`: иначе lxml разбирал
+    ленты, простой текст и бинарные ответы вплоть до `max_response_bytes`.
+    Проверка по заголовку `cf-mitigated` при этом остаётся безусловной —
+    она бесплатная."""
+
+    def explode(body: bytes) -> object:
+        raise AssertionError("не-HTML тело не должно разбираться как HTML")
+
+    monkeypatch.setattr(classify_module, "_parse_html", explode)
+    text_body = "Обычный текст без разметки, достаточно длинный для приёмки.".encode() * 2
+    feed_body = b'<?xml version="1.0"?><feed><entry><title>x</title></entry></feed>'
+    assert classify_body(200, _TEXT, text_body) is Outcome.ACCEPTED
+    assert classify_body(200, _FEED, feed_body) is Outcome.ACCEPTED
+    assert classify_body(200, {"content-type": "image/png"}, b"\x89PNG" * 40) is (
+        Outcome.NOT_AN_ARTICLE
+    )
+    assert classify_body(200, {}, text_body) is Outcome.UNKNOWN_FAILURE
+    cf_headers = {"content-type": "text/plain", "cf-mitigated": "challenge"}
+    assert classify_body(200, cf_headers, text_body) is Outcome.BOT_PROTECTION
+
+
+# --- Граница `_MIN_BODY_BYTES` ---
+
+
+def test_body_of_exactly_min_bytes_is_accepted() -> None:
+    body = b"<p>" + b"x" * 57 + b"</p>"
+    assert len(body) == classify_module._MIN_BODY_BYTES
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_body_one_byte_below_min_bytes_is_unknown_failure() -> None:
+    body = b"<p>" + b"x" * 56 + b"</p>"
+    assert len(body) == classify_module._MIN_BODY_BYTES - 1
+    assert classify_body(200, _HTML, body) is Outcome.UNKNOWN_FAILURE
