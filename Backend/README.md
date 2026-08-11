@@ -1,5 +1,7 @@
 # ORION Aggregator — Backend
 
+[![Backend CI](https://github.com/Sarorty/ORION/actions/workflows/backend-ci.yml/badge.svg)](https://github.com/Sarorty/ORION/actions/workflows/backend-ci.yml)
+
 Это первый цех фабрики ORION — агрегатор: конвейер, который собирает публикации
 из источников (ленты, реестры, страницы), скачивает их с уважением к хосту,
 разбирает и складывает в PostgreSQL, оставляя за собой отлаживаемый журнал

@@ -1,0 +1,100 @@
+name: Backend CI
+
+# Гоняется только когда меняется бэкенд или сам workflow: в корне репозитория
+# лежит ещё документация агрегатора, и её правки собирать нечего.
+on:
+  push:
+    paths:
+      - "Backend/**"
+      - ".github/workflows/backend-ci.yml"
+  pull_request:
+    paths:
+      - "Backend/**"
+      - ".github/workflows/backend-ci.yml"
+  workflow_dispatch:
+
+# Новый пуш в ту же ветку отменяет предыдущий прогон.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Линтеры, типы и тесты
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        working-directory: Backend
+
+    services:
+      # PostgreSQL 17, а не 18: версия выбрана под то, что доступно в
+      # отечественных сборках из единого реестра ПО (раздел 5 плана).
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: orion
+          POSTGRES_PASSWORD: orion
+          POSTGRES_DB: orion
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orion -d orion"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # Две базы, как и локально: рабочая и тестовая. Тестовая фикстура
+      # прогоняет по ней alembic downgrade base + upgrade head, поэтому
+      # смешивать их нельзя.
+      ORION_DATABASE_URL: postgresql+asyncpg://orion:orion@localhost:5432/orion
+      ORION_TEST_DATABASE_URL: postgresql+asyncpg://orion:orion@localhost:5432/orion_test
+      ORION_BLOB_ROOT: ${{ github.workspace }}/Backend/var/blobs
+      # Проба /health пишет и удаляет файл в этом каталоге, поэтому он обязан
+      # существовать до запуска тестов.
+      PGPASSWORD: orion
+
+    steps:
+      - name: Забрать репозиторий
+        uses: actions/checkout@v5
+
+      - name: Завести тестовую базу
+        run: psql -h localhost -U orion -d orion -c 'CREATE DATABASE orion_test OWNER orion;'
+
+      - name: Поставить uv
+        # Версия закреплена по SHA, а не по тегу: тег можно передвинуть,
+        # SHA — нет. Обновлять осознанно, вместе с проверкой примечаний к выпуску.
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "Backend/uv.lock"
+          working-directory: Backend
+
+      - name: Синхронизировать зависимости
+        # --frozen: прогон падает, если uv.lock разошёлся с pyproject.toml,
+        # вместо того чтобы молча пересобрать окружение по другим версиям.
+        run: uv sync --frozen
+
+      - name: Подготовить хранилище копий
+        run: mkdir -p var/blobs
+
+      - name: ruff check
+        run: uv run ruff check
+
+      - name: ruff format
+        run: uv run ruff format --check
+
+      - name: mypy
+        run: uv run mypy
+
+      - name: pytest
+        # Нагрузочный прогон очереди (scripts/loadtest_queue.py) сюда не входит
+        # намеренно: это отдельный инструмент на десятки минут и миллион строк
+        # в базе, его запускают руками. Разбор — в
+        # Backend/docs/нагрузочный-прогон-очереди.md.
+        run: uv run pytest -q
