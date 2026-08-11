@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 
@@ -182,6 +183,117 @@ async def test_a_task_is_never_claimed_twice_concurrently(session_factory, sourc
         await cleanup.commit()
     finally:
         await cleanup.close()
+
+
+async def test_claim_never_hands_the_same_task_to_two_of_n_concurrent_workers(
+    session_factory, source_id
+):
+    """Critical-регресс (найден нагрузочным прогоном задачи 11, не пойман ни
+    юнит-тестами, ни двумя ревью): `claim()` выбирал кандидатов БЕЗ блокировки,
+    затем блокировал их по id вторым шагом — классическое
+    time-of-check-to-time-of-use окно. `SKIP LOCKED` ничего не давало: если
+    конкурент к моменту нашей блокировки уже закоммитил свой `UPDATE`, строка
+    физически свободна, и мы блокировали и обновляли её заново (задача
+    выдавалась дважды, `attempts` натикивал 2 за один раунд). Эмпирически на
+    `orion_load` при 16 конкурентных воркерах: 100–300 повторных выдач на
+    500–600 задач, до 75% дублей на части прогонов.
+
+    ЭТОТ ТЕСТ СИЛЬНО ВЕРОЯТНОСТНЫЙ, НЕ ДЕТЕРМИНИРОВАННЫЙ, и это осознанный
+    выбор, а не недосмотр: уязвимое окно — между двумя CTE ВНУТРИ одного
+    атомарного SQL-запроса (`candidates`/`null_host_candidates` без лока и
+    `locked` с `FOR UPDATE SKIP LOCKED`), и Python-код не может прерваться
+    посреди одного запроса, чтобы гарантированно вставить туда конкурента —
+    в отличие от `test_a_task_is_never_claimed_twice_concurrently` выше, где
+    гонка разнесена по двум ЯВНЫМ шагам (claim без commit, потом второй
+    claim) и потому детерминируема через удержание лока. Здесь единственный
+    способ воспроизвести гонку — запустить реальную конкурентную нагрузку
+    (много воркеров, общий пул задач, независимые соединения, запущены
+    через `asyncio.gather`) и положиться на то, что вероятность попадания в
+    окно высока при достаточном объёме и параллелизме. Параметры ниже (300
+    хостов, 16 воркеров, два независимых раунда) подобраны эмпирически: на
+    сломанной реализации (без `AND status = 'ready'` в `locked`/`updated`)
+    эти параметры ловили от 0 до 75% дублей за раунд при прямой проверке
+    против `orion_load` (см. отчёт задачи 6) — то есть хотя бы один из двух
+    раундов почти наверняка поймает регресс, если она вернётся, но
+    гарантии на 100% нет ни у одного теста этой формы.
+    """
+    n_workers = 16
+    n_hosts = 300
+    # Заметно меньше n_hosts, а не "запросить всё": воркер, забирающий весь
+    # пул одним вызовом, обычно успевает закоммититься раньше, чем другие
+    # воркеры вообще начнут свой шаг кандидатов, и гонка гаснет сама собой
+    # не из-за фикса, а из-за отсутствия оставшегося пересечения. Малый
+    # limit держит пул «живым» дольше, оставляя конкуренцию на несколько
+    # раундов блокировки подряд — так это и воспроизводилось на orion_load.
+    claim_limit = 40
+
+    async def one_round() -> None:
+        setup = session_factory()
+        task_ids: list[uuid.UUID] = []
+        try:
+            q_setup = PostgresTaskQueue(setup)
+            for h in range(n_hosts):
+                tid = await q_setup.enqueue(
+                    TaskSpec(
+                        kind=TaskKind.FETCH_PAGE,
+                        source_id=source_id,
+                        url_normalized=f"https://race-{h}.example/x",
+                        host=f"race-{h}.example",
+                        payload={},
+                    )
+                )
+                task_ids.append(tid)
+            await setup.commit()
+        finally:
+            await setup.close()
+
+        async def one_worker(worker_id: str) -> list[uuid.UUID]:
+            s = session_factory()
+            try:
+                q = PostgresTaskQueue(s)
+                claimed = await q.claim(
+                    worker_id, [TaskKind.FETCH_PAGE], limit=claim_limit, lease=timedelta(seconds=60)
+                )
+                await s.commit()
+                return [c.id for c in claimed]
+            finally:
+                await s.close()
+
+        try:
+            results = await asyncio.gather(*(one_worker(f"w{i}") for i in range(n_workers)))
+            all_ids = [tid for batch in results for tid in batch]
+            duplicates = {tid: c for tid, c in Counter(all_ids).items() if c > 1}
+            assert duplicates == {}, (
+                f"claim() выдал одну и ту же задачу нескольким воркерам: {duplicates}"
+            )
+
+            check = session_factory()
+            try:
+                rows = await check.execute(
+                    sa.select(Task.id, Task.attempts).where(Task.id.in_(task_ids))
+                )
+                over_claimed = [(tid, attempts) for tid, attempts in rows.all() if attempts > 1]
+                assert over_claimed == [], f"attempts > 1 после одного раунда: {over_claimed}"
+            finally:
+                await check.close()
+        finally:
+            cleanup = session_factory()
+            try:
+                await cleanup.execute(sa.delete(Task).where(Task.id.in_(task_ids)))
+                await cleanup.execute(
+                    sa.delete(HostGate).where(
+                        HostGate.host.in_([f"race-{h}.example" for h in range(n_hosts)])
+                    )
+                )
+                await cleanup.commit()
+            finally:
+                await cleanup.close()
+
+    # Два независимых раунда — не для "детерминизма" (его здесь нет и не
+    # может быть), а чтобы поднять вероятность попадания в окно хотя бы
+    # одним из них, раз ни один раунд её не гарантирует.
+    await one_round()
+    await one_round()
 
 
 async def test_expired_lease_returns_the_task_to_ready(session, source):
