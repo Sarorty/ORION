@@ -27,7 +27,11 @@ async def session(migrated_database: str) -> AsyncIterator[AsyncSession]:
     engine = make_engine(migrated_database)
     connection = await engine.connect()
     transaction = await connection.begin()
-    maker = async_sessionmaker(bind=connection, expire_on_commit=False)
+    maker = async_sessionmaker(
+        bind=connection,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
     async with maker() as s:
         yield s
     await transaction.rollback()
