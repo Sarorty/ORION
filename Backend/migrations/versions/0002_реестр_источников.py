@@ -96,10 +96,12 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("pk_sources")),
         sa.UniqueConstraint("home_url_normalized", name=op.f("uq_sources_home_url_normalized")),
     )
-    op.create_index("ix_sources_state_next_crawl_at", "sources", ["state", "next_crawl_at"], unique=False)
+    op.create_index(
+        op.f("ix_sources_state_next_crawl_at"), "sources", ["state", "next_crawl_at"], unique=False
+    )
 
 
 def downgrade() -> None:
     """Downgrade schema."""
-    op.drop_index("ix_sources_state_next_crawl_at", table_name="sources")
+    op.drop_index(op.f("ix_sources_state_next_crawl_at"), table_name="sources")
     op.drop_table("sources")

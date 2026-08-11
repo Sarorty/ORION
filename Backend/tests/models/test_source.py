@@ -71,6 +71,27 @@ async def test_trust_prior_defaults_to_none_for_a_fresh_source(session):
     assert source.trust_prior is None
 
 
+async def test_updated_at_advances_on_update(session):
+    """onupdate использует clock_timestamp(), а не now(): now()
+    (=transaction_timestamp()) фиксирован на момент начала транзакции и не
+    продвигается между операторами внутри неё, а фикстура session держит
+    INSERT и UPDATE этого теста в одной и той же реальной транзакции
+    (savepoint-режим join_transaction_mode). Будь onupdate завязан на now(),
+    это утверждение было бы тавтологией, которая не может упасть —
+    created_at и оба чтения updated_at совпали бы. clock_timestamp() берёт
+    настоящее время исполнения UPDATE вне зависимости от границ транзакции,
+    поэтому здесь сравнение действительно может провалиться, если onupdate
+    не задан."""
+    source = await make_source(session, home_url="https://update-me.example/")
+    original_updated_at = source.updated_at
+
+    source.consecutive_failures += 1
+    await session.flush()
+    await session.refresh(source)
+
+    assert source.updated_at > original_updated_at
+
+
 async def test_unnormalizable_home_url_raises_value_error(session):
     with pytest.raises(ValueError, match="not-a-url"):
         Source(

@@ -55,7 +55,19 @@ def _enum_column[E: StrEnum](enum_cls: type[E], *, length: int = _ENUM_LENGTH) -
 
     ``create_constraint`` по умолчанию False начиная с SQLAlchemy 1.4 —
     без явного True для нативного ``native_enum=False`` никакого
-    CHECK-ограничения создано не будет."""
+    CHECK-ограничения создано не будет.
+
+    Предупреждение будущему мейнтейнеру: ``alembic revision --autogenerate``,
+    запущенный повторно ПОСЛЕ применения миграции 0002, репортует "Detected
+    removed check constraint" для всех трёх CHECK на этой таблице — это
+    ложное срабатывание, а не реальный дрейф. Alembic официально не умеет
+    надёжно сравнивать CHECK-ограничения (и особенно те, что порождены
+    типом Enum) — см. autogenerate.rst: "Some constraint additions and
+    removals, such as ... CHECK constraints, are not yet fully supported by
+    the autogenerate detection system" и "Special SQLAlchemy types like
+    Enum may not be reliably detected". Проверено напрямую через
+    pg_constraint после upgrade head — все три CHECK присутствуют с
+    правильными определениями."""
     return sa.Enum(
         enum_cls,
         native_enum=False,
@@ -136,8 +148,23 @@ class Source(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     )
+    # onupdate — не server_default: server_default срабатывает только на
+    # INSERT, поэтому без onupdate updated_at был бы навсегда заморожен на
+    # моменте создания строки, а этапы 7-8 читают его именно как "когда
+    # источник в последний раз реально менялся" при решении, замолчал ли
+    # он или мы перестали его понимать. Здесь нужен именно clock_timestamp(),
+    # а не now(): now()/transaction_timestamp() фиксировано на момент начала
+    # транзакции и не продвигается между операторами внутри неё (в т.ч.
+    # внутри одной тестовой транзакции с savepoint'ами), поэтому UPDATE в
+    # той же транзакции, что и INSERT, получил бы то же самое значение —
+    # updated_at так и не отличался бы от created_at. clock_timestamp()
+    # берёт реальное время исполнения оператора вне зависимости от границ
+    # транзакции.
     updated_at: Mapped[dt.datetime] = mapped_column(
-        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.clock_timestamp(),
     )
 
     @validates("home_url")
