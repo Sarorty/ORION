@@ -1,0 +1,130 @@
+"""Таблица `task`: персистентная очередь работ с арендой.
+
+Три измеримых провала предшественника определяют форму этой таблицы (Task 6
+brief, §Context):
+
+1. Очередь жила в памяти без ограничения размера и терялась целиком при
+   каждом перезапуске — а перезапуск был раз в шесть часов. Отсюда — задача
+   не DTO в памяти процесса, а строка таблицы БД: она переживает перезапуск
+   ровно потому, что не зависит от того, жив ли процесс, который её поставил.
+2. Одна страница скачивалась до трёх раз: воркер падал между скачиванием и
+   коммитом, задача повторно захватывалась и переделывалась заново. Отсюда —
+   `claimed_at`/`lease_until`/`worker_id`: задача выдаётся в аренду, а не
+   безусловно, и истёкшая аренда — обнаружимое, а не тихо потерянное событие
+   (`queue.postgres.PostgresTaskQueue.reap_expired`).
+3. Вежливость была «паузой между источниками», а не лимитом на хост, хотя
+   несколько источников могут жить на одном домене. Отсюда — `host` как
+   отдельное индексируемое поле (лимит применяется в `host_gate`, не здесь).
+
+Enum-поля (`kind`, `status`, `last_outcome`) хранятся как VARCHAR с
+CHECK-ограничением, а не как нативный PostgreSQL enum — тот же приём и по
+той же причине, что в `models/source.py` (нативный enum нельзя расширить
+внутри транзакции на старых версиях PG, миграции с ним мучительны).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from enum import StrEnum
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy import Uuid
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from orion_aggregator.db.base import Base
+from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.queue.protocol import TaskKind, TaskStatus
+
+_ENUM_LENGTH = 32
+"""Наибольшее значение среди TaskKind/TaskStatus/Outcome — 21 символ
+(``language_unsupported``); 32 оставляет запас без прицела на что-то
+конкретное (тот же запас, что в models/source.py)."""
+
+
+def _enum_column[E: StrEnum](enum_cls: type[E], *, length: int = _ENUM_LENGTH) -> sa.Enum:
+    """VARCHAR + CHECK вместо нативного PostgreSQL enum. См. models/source.py —
+    тот же приём, продублированный здесь, чтобы не создавать импортную
+    зависимость `models.task` -> `models.source` ради приватного хелпера.
+
+    ``create_constraint`` по умолчанию False начиная с SQLAlchemy 1.4 — без
+    явного True для нативного ``native_enum=False`` никакого CHECK-ограничения
+    создано не будет.
+    """
+    return sa.Enum(
+        enum_cls,
+        native_enum=False,
+        values_callable=lambda e: [m.value for m in e],
+        length=length,
+        create_constraint=True,
+    )
+
+
+class Task(Base):
+    """Строка очереди работ."""
+
+    __tablename__ = "task"
+    __table_args__ = (
+        # Горячий запрос claim() (решение 3 задачи): выбор готовых к выдаче
+        # задач по приоритету и сроку. DESC на priority — новые высокоприо-
+        # ритетные задачи должны обгонять старые низкоприоритетные, а не
+        # наоборот.
+        sa.Index(
+            "ix_task_claim_ready",
+            sa.text("priority DESC"),
+            "run_after",
+            postgresql_where=sa.text("status = 'ready'"),
+        ),
+        # Горячий запрос reap_expired() (решение 3 задачи): истёкшие аренды.
+        sa.Index(
+            "ix_task_lease_until_running",
+            "lease_until",
+            postgresql_where=sa.text("status = 'running'"),
+        ),
+        sa.Index("ix_task_host", "host"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    kind: Mapped[TaskKind] = mapped_column(_enum_column(TaskKind), nullable=False)
+    status: Mapped[TaskStatus] = mapped_column(
+        _enum_column(TaskStatus), nullable=False, default=TaskStatus.READY
+    )
+    source_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, sa.ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+    )
+    url_normalized: Mapped[str | None] = mapped_column(nullable=True)
+    host: Mapped[str | None] = mapped_column(nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    priority: Mapped[int] = mapped_column(nullable=False, default=0)
+    run_after: Mapped[dt.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        default=lambda: dt.datetime.now(dt.UTC),
+    )
+    claimed_at: Mapped[dt.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    lease_until: Mapped[dt.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    worker_id: Mapped[str | None] = mapped_column(nullable=True)
+    attempts: Mapped[int] = mapped_column(nullable=False, default=0)
+    last_outcome: Mapped[Outcome | None] = mapped_column(_enum_column(Outcome), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(nullable=True)
+
+    created_at: Mapped[dt.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+    # onupdate=clock_timestamp(), не server_default: см. models/source.py —
+    # now()/transaction_timestamp() фиксировано на момент начала транзакции
+    # и не продвигается между операторами внутри неё (в т.ч. внутри одной
+    # тестовой транзакции с savepoint'ами). clock_timestamp() берёт реальное
+    # время исполнения оператора вне зависимости от границ транзакции.
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.clock_timestamp(),
+    )

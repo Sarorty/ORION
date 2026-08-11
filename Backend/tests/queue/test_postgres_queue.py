@@ -1,0 +1,379 @@
+import asyncio
+import uuid
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import pytest_asyncio
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from orion_aggregator.config import get_settings
+from orion_aggregator.db.session import make_engine, make_sessionmaker
+from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.models.host_gate import HostGate
+from orion_aggregator.models.source import Source
+from orion_aggregator.models.task import Task
+from orion_aggregator.queue.postgres import PostgresTaskQueue, backoff_for_attempt
+from orion_aggregator.queue.protocol import TaskKind, TaskSpec, TaskStatus
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def source(session: AsyncSession) -> Source:
+    """Источник внутри savepoint-транзакции фикстуры `session`: виден в этой
+    же сессии, откатывается вместе с тестом — годится для всех тестов,
+    работающих через один общий `session`."""
+    src = Source(
+        name="Queue Test Source",
+        home_url="https://queue-source.example/",
+        type=SourceType.FEED,
+        entry_point_url="https://queue-source.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(src)
+    await session.flush()
+    return src
+
+
+@pytest_asyncio.fixture
+async def source_id(migrated_database: str) -> AsyncIterator[uuid.UUID]:
+    """Источник, закоммиченный по-настоящему через собственное соединение —
+    нужен тестам, которые открывают НЕСКОЛЬКО независимых соединений и должны
+    видеть его как реально существующую (закоммиченную) строку, а не как
+    содержимое чужого незакоммиченного savepoint'а."""
+    engine = make_engine(migrated_database)
+    maker = make_sessionmaker(engine)
+    async with maker() as s:
+        src = Source(
+            name="Queue Concurrency Source",
+            home_url="https://queue-concurrency-source.example/",
+            type=SourceType.FEED,
+            entry_point_url="https://queue-concurrency-source.example/feed/",
+            next_crawl_at=datetime.now(UTC),
+        )
+        s.add(src)
+        await s.commit()
+        sid = src.id
+    try:
+        yield sid
+    finally:
+        async with maker() as s:
+            # ON DELETE CASCADE на task.source_id заодно подчищает и задачи,
+            # которые тест успел поставить в очередь.
+            await s.execute(sa.delete(Source).where(Source.id == sid))
+            await s.commit()
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def session_factory(
+    migrated_database: str,
+) -> AsyncIterator[Callable[[], AsyncSession]]:
+    """Каждый вызов возвращает сессию на СОБСТВЕННОМ движке/соединении.
+
+    Общая фикстура `session` держит одно соединение (и одну транзакцию) на
+    весь тест — этого недостаточно для проверки `SKIP LOCKED`: он значим
+    только между РЕАЛЬНО параллельными транзакциями на разных соединениях,
+    а не внутри одной. Возвращаем фабрику, а не готовую сессию, чтобы тест
+    сам решал, сколько независимых соединений ему нужно.
+    """
+    engines: list[AsyncEngine] = []
+
+    def factory() -> AsyncSession:
+        engine = make_engine(migrated_database)
+        engines.append(engine)
+        return make_sessionmaker(engine)()
+
+    yield factory
+
+    for engine in engines:
+        await engine.dispose()
+
+
+async def test_claim_returns_a_ready_task(session, source):
+    q = PostgresTaskQueue(session)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host="a.example",
+            payload={},
+        )
+    )
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert [c.url_normalized for c in claimed] == ["https://a.example/x"]
+
+
+async def test_a_task_is_never_claimed_twice_concurrently(session_factory, source_id):
+    """SKIP LOCKED: два воркера в параллельных транзакциях не берут одну задачу.
+
+    Детерминизм без гонки по реальному времени: воркер 1 захватывает задачу
+    и НЕ коммитит — блокировка строки удерживается, пока мы явно не вызовем
+    commit. Пока она удержана, воркер 2 (второе, независимое соединение)
+    обязан её пропустить (SKIP LOCKED), а не встать в очередь на неё и не
+    получить её повторно. Приоритет 10 у concurrent-a.example гарантирует,
+    что воркер 1 детерминированно захватит именно эту задачу первой (иначе
+    выбор между двумя ready-задачами с одинаковым приоритетом был бы
+    нестабилен). Таймаут на claim() воркера 2 превращает потенциальное
+    зависание (если бы claim() был устроен как обычный FOR UPDATE без
+    SKIP LOCKED и ждал освобождения строки) в явный провал теста, а не в
+    вечное ожидание.
+    """
+    setup = session_factory()
+    try:
+        q_setup = PostgresTaskQueue(setup)
+        id1 = await q_setup.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source_id,
+                url_normalized="https://concurrent-a.example/1",
+                host="concurrent-a.example",
+                payload={},
+                priority=10,
+            )
+        )
+        id2 = await q_setup.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source_id,
+                url_normalized="https://concurrent-b.example/1",
+                host="concurrent-b.example",
+                payload={},
+                priority=0,
+            )
+        )
+        await setup.commit()
+    finally:
+        await setup.close()
+
+    s1 = session_factory()
+    s2 = session_factory()
+    try:
+        q1 = PostgresTaskQueue(s1)
+        q2 = PostgresTaskQueue(s2)
+        claimed1 = await q1.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+        claimed2 = await asyncio.wait_for(
+            q2.claim("w2", [TaskKind.FETCH_PAGE], limit=2, lease=timedelta(seconds=60)),
+            timeout=5,
+        )
+        await s1.commit()
+        await s2.commit()
+    finally:
+        await s1.close()
+        await s2.close()
+
+    ids1 = {c.id for c in claimed1}
+    ids2 = {c.id for c in claimed2}
+    assert ids1.isdisjoint(ids2)
+    assert ids1 | ids2 == {id1, id2}
+
+    cleanup = session_factory()
+    try:
+        await cleanup.execute(sa.delete(Task).where(Task.id.in_([id1, id2])))
+        await cleanup.execute(
+            sa.delete(HostGate).where(
+                HostGate.host.in_(["concurrent-a.example", "concurrent-b.example"])
+            )
+        )
+        await cleanup.commit()
+    finally:
+        await cleanup.close()
+
+
+async def test_expired_lease_returns_the_task_to_ready(session, source):
+    """Ответ на «падение обработчика между скачиванием и коммитом» (решение Р1)."""
+    q = PostgresTaskQueue(session)
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host="a.example",
+            payload={},
+        )
+    )
+    await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
+    assert await q.reap_expired(datetime.now(UTC)) == 1
+    again = await q.claim("w2", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    assert again[0].id == task_id
+    assert again[0].attempts == 2
+
+
+async def test_attempts_are_capped_and_the_task_dies(session, source):
+    """После task_max_attempts повторов статус DEAD, задача больше не выдаётся."""
+    q = PostgresTaskQueue(session)
+    settings = get_settings()
+    # host=None: тест проверяет именно предел попыток, а не ворота хоста —
+    # с реальным хостом вторая попытка в этом же цикле была бы отложена
+    # host_gate раньше, чем истощится счётчик попыток (см. host_gate-тесты).
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host=None,
+            payload={},
+        )
+    )
+
+    for _ in range(settings.task_max_attempts):
+        claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+        assert len(claimed) == 1
+        assert claimed[0].id == task_id
+        # retry_after=0, а не None: дефолтный экспоненциальный бэкофф увёл бы
+        # run_after в будущее и следующая итерация не нашла бы задачу готовой.
+        await q.fail(claimed[0].id, Outcome.TIMEOUT, retry_after=timedelta(seconds=0))
+
+    task = await session.get(Task, task_id, populate_existing=True)
+    assert task is not None
+    assert task.status == TaskStatus.DEAD
+
+    again = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    assert again == []
+
+
+async def test_host_gate_defers_the_next_task_of_the_same_host(session, source):
+    """Ограничение частоты — по хосту, а не пауза между источниками (источники §3)."""
+    q = PostgresTaskQueue(session)
+    for path in ("x", "y"):
+        await q.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source.id,
+                url_normalized=f"https://a.example/{path}",
+                host="a.example",
+                payload={},
+            )
+        )
+    first = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert len(first) == 1  # второй адрес того же хоста отложен воротами хоста
+    second = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert second == []
+
+
+async def test_different_hosts_are_claimed_together(session, source):
+    """Два разных хоста выдаются одним claim() — лимит действует на хост, а не
+    глобально на весь вызов."""
+    q = PostgresTaskQueue(session)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host="a.example",
+            payload={},
+        )
+    )
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://b.example/y",
+            host="b.example",
+            payload={},
+        )
+    )
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert len(claimed) == 2
+    assert {c.host for c in claimed} == {"a.example", "b.example"}
+
+
+async def test_queue_survives_a_restart(migrated_database, source_id):
+    """Критерий готовности этапа 0: очередь переживает перезапуск.
+
+    enqueue в одном engine, dispose, новый engine — задача на месте, в
+    статусе READY. Реальный commit обязателен: перезапуск роняет процесс
+    воркера, а не транзакцию БД, поэтому откатывающаяся фикстура `session`
+    здесь не годится — нужен факт, переживший настоящий commit.
+    """
+    engine1 = make_engine(migrated_database)
+    maker1 = make_sessionmaker(engine1)
+    try:
+        async with maker1() as s1:
+            q1 = PostgresTaskQueue(s1)
+            task_id = await q1.enqueue(
+                TaskSpec(
+                    kind=TaskKind.FETCH_PAGE,
+                    source_id=source_id,
+                    url_normalized="https://restart.example/x",
+                    host="restart.example",
+                    payload={},
+                )
+            )
+            await s1.commit()
+    finally:
+        await engine1.dispose()
+
+    # "Перезапуск": совершенно новый движок, никак не связанный с прежним
+    # соединением/пулом — как будто предыдущий процесс воркера умер.
+    engine2 = make_engine(migrated_database)
+    maker2 = make_sessionmaker(engine2)
+    try:
+        async with maker2() as s2:
+            task = await s2.get(Task, task_id)
+            assert task is not None
+            assert task.status == TaskStatus.READY
+    finally:
+        async with maker2() as cleanup:
+            await cleanup.execute(sa.delete(Task).where(Task.id == task_id))
+            await cleanup.commit()
+        await engine2.dispose()
+
+
+async def test_backoff_for_attempt_doubles_and_caps_at_one_hour():
+    """Решение 6 задачи: экспоненциальный бэкофф вынесен в отдельную
+    тестируемую функцию — база 60с, удвоение, потолок в час."""
+    assert backoff_for_attempt(1) == timedelta(seconds=60)
+    assert backoff_for_attempt(2) == timedelta(seconds=120)
+    assert backoff_for_attempt(3) == timedelta(seconds=240)
+    assert backoff_for_attempt(4) == timedelta(seconds=480)
+    assert backoff_for_attempt(5) == timedelta(seconds=960)
+    assert backoff_for_attempt(7) == timedelta(seconds=3600)
+    assert backoff_for_attempt(10) == timedelta(seconds=3600)
+
+
+async def test_extend_lease_pushes_the_deadline_forward(session, source):
+    q = PostgresTaskQueue(session)
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host=None,
+            payload={},
+        )
+    )
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=5))
+    original_lease_until = claimed[0].lease_until
+
+    await q.extend_lease(task_id, timedelta(seconds=120))
+
+    task = await session.get(Task, task_id, populate_existing=True)
+    assert task is not None
+    assert task.lease_until is not None
+    assert task.lease_until > original_lease_until
+
+
+async def test_payload_round_trips_as_a_dict_through_raw_sql_claim(session, source):
+    """`claim()` читает JSONB через сырой `sa.text()`, а не через ORM-колонку —
+    нужно отдельно убедиться, что asyncpg всё равно декодирует его в dict, а
+    не отдаёт вызывающему сырую JSON-строку (ниже по конвейеру код читает
+    payload как словарь)."""
+    q = PostgresTaskQueue(session)
+    payload = {"nested": {"a": 1}, "list": [1, 2, 3]}
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host=None,
+            payload=payload,
+        )
+    )
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    assert isinstance(claimed[0].payload, dict)
+    assert claimed[0].payload == payload

@@ -6,6 +6,8 @@
 ``import orion_aggregator.models`` обязан дотягиваться до каждой модели.
 """
 
+from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source, SourceRepository
+from orion_aggregator.models.task import Task
 
-__all__ = ["Source", "SourceRepository"]
+__all__ = ["HostGate", "Source", "SourceRepository", "Task"]

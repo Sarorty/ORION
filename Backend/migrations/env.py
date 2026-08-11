@@ -6,6 +6,14 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+# Импорт нужен исключительно ради побочного эффекта: он подтягивает КАЖДЫЙ
+# модуль моделей (см. models/__init__.py), регистрируя их таблицы в
+# Base.metadata. Без этой строки `target_metadata` видит только то, что уже
+# было импортировано откуда-то ещё к моменту запуска env.py, и
+# `alembic revision --autogenerate` слеп к любой модели, которую никто не
+# импортировал первым, — задаче 6 пришлось писать миграцию вручную именно
+# из-за этого. НЕ удалять как "неиспользуемый импорт".
+import orion_aggregator.models  # noqa: F401
 from orion_aggregator.config import get_settings
 from orion_aggregator.db.base import Base
 
