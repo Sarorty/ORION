@@ -116,9 +116,10 @@ def test_checking_your_browser_marker_in_body_text_is_accepted_not_bot_protectio
 
 def test_article_about_bypassing_cloudflare_with_marker_in_title_is_accepted() -> None:
     """Дефект 3.3, основной случай: заголовок самой статьи содержит фразу
-    маркера интерстишиала («Just a moment»), но тело — на порядок больше
-    настоящего интерстишиала (несколько килобайт против килобайта), поэтому
-    короткое-тело условие не срабатывает и статья не теряется."""
+    маркера интерстишиала («Just a moment»), но лишь как часть более
+    длинного заголовка, а не заголовок целиком — разделяющий признак
+    (ревью, находка 1), а не длина тела (тело здесь нарочно > 4 КБ, ровно
+    пример из сверки 3.3, чтобы показать, что дело не в пороге длины)."""
     paragraph = (
         "<p>В этом разборе показано, как устроен интерстишиал Cloudflare и "
         "какие приёмы используются, чтобы автоматизированные проверки "
@@ -131,6 +132,33 @@ def test_article_about_bypassing_cloudflare_with_marker_in_title_is_accepted() -
     )
     assert len(body) > 4000
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_short_article_with_marker_as_part_of_a_longer_title_is_accepted() -> None:
+    """Ревью, находка 1: длина тела НЕ разделяет короткий интерстишиал и
+    короткую статью про интерстишиалы — поднять порог нельзя (сверка 3.3
+    даёт пример ложного срабатывания уже на 4 КБ), а опустить — не спасает
+    именно этот случай. Разделяет форма заголовка: у интерстишиала маркер
+    — это весь заголовок, у статьи — часть более длинного. Здесь тело
+    КОРОТКОЕ (в отличие от предыдущего теста) — под старым (round-1)
+    условием «короткое тело + подстрока в title» это ложно засчиталось бы
+    как BOT_PROTECTION; корректный признак — точное совпадение заголовка
+    с маркером — не должен сработать и тут."""
+    body = _html(
+        "<html><head><title>Bypassing Cloudflare Just a moment interstitial"
+        "</title></head><body><p>Короткая заметка о теме.</p></body></html>"
+    )
+    assert len(body) < 300
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_title_with_extra_whitespace_and_trailing_ellipsis_still_matches_marker() -> None:
+    """Разделяющий признак — «маркер занимает заголовок целиком или почти
+    целиком» — обязан переживать типографский шум вокруг маркера: лишние
+    пробелы и хвостовое многоточие, которое `<title>Just a moment...</title>`
+    несёт не как часть содержания, а как декоративный довесок."""
+    body = _html("<html><head><title>  Just A Moment...  </title></head><body></body></html>")
+    assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
 
 
 def test_non_html_content_type_is_not_an_article() -> None:
@@ -150,6 +178,24 @@ def test_text_plain_body_is_accepted_and_left_to_stage_two_to_classify() -> None
         "считаться пустым телом ответа для целей classify_body."
     ).encode()
     assert classify_body(200, headers, body) is Outcome.ACCEPTED
+
+
+def test_text_plain_not_found_page_in_english_is_page_not_found() -> None:
+    """Ревью, находка 3: `_matches_not_found_pattern` раньше вызывалась
+    только при `kind == "html"` — после того как text/plain перестал
+    сразу браковаться как `NOT_AN_ARTICLE` (п.5), страница «не найдена»,
+    отданная как обычный текст, проходила приёмку как `ACCEPTED` — ровно
+    урок предшественника (докстринг модуля) через новую дверь."""
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    body = b"404 Page not found. The requested URL was not found on this server."
+    assert len(body) >= 64
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_text_plain_not_found_page_in_russian_is_page_not_found() -> None:
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    body = "Ошибка. Страница не найдена на этом сервере.".encode()
+    assert classify_body(200, headers, body) is Outcome.PAGE_NOT_FOUND
 
 
 def test_octet_stream_content_type_remains_not_an_article() -> None:
