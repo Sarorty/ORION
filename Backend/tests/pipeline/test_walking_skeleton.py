@@ -133,13 +133,22 @@ async def test_an_oversized_entry_point_is_journalled_with_the_specific_outcome(
     assert not any(d.outcome == "unknown_failure" for d in rows)
 
 
-async def test_an_oversized_article_produces_a_fetch_and_publication_row_with_the_specific_outcome(
+async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outcome(
     session, pipeline
 ):
     """Тот же дефект (Finding 1), но на пути `FETCH_PAGE`:
     `Pipeline._process_fetch_page` пишет `result.outcome` не только в
-    журнал, но и в постоянные строки `fetch`/`publication` — их и проверяем
-    напрямую, а не только `Decision`."""
+    журнал, но и в постоянную строку `fetch` — её и проверяем напрямую, а
+    не только `Decision`.
+
+    Строки `publication` здесь БОЛЬШЕ НЕТ, и это часть той же правки, что
+    закрывает сверку 3.1 (ответ 1, пункт 2): `response_too_large` — группа
+    «взять не удалось», а неудачная загрузка публикацию не создаёт. Раньше
+    тест требовал обратного — и требовал ровно ту строку-пустышку с чужим
+    исходом и пустым `content_sha256`, которую нельзя переписать
+    (`upsert` умеет только `DO NOTHING`) и которая навсегда закрывала адрес
+    для ворот. Проверка исхода никуда не делась, она переехала в `fetch` и
+    в журнал, где ей и место: полка хранит материал, а не следы неудач."""
     source = Source(
         name="Oversized Article Source",
         home_url="https://a.example/oversized-article-source/",
@@ -164,8 +173,7 @@ async def test_an_oversized_article_produces_a_fetch_and_publication_row_with_th
     publication_row = await session.execute(
         select(Publication).where(Publication.url_normalized == "https://a.example/huge")
     )
-    publication = publication_row.scalar_one()
-    assert publication.outcome == "response_too_large"
+    assert publication_row.scalar_one_or_none() is None
 
     decisions = await session.execute(select(Decision).where(Decision.source_id == source.id))
     rows = list(decisions.scalars().all())

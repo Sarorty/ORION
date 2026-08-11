@@ -98,8 +98,8 @@ _BACKOFF_CAP_S = 3600
 
 
 def backoff_for_attempt(attempts: int) -> timedelta:
-    """Экспоненциальная задержка перед повтором: 60с, 120с, 240с, ... до часа
-    (решение 6 задачи). `attempts` — число попыток задачи НА МОМЕНТ вызова:
+    """Экспоненциальная задержка перед повтором: 60с, 120с, 240с, ... до часа.
+    `attempts` — число попыток задачи НА МОМЕНТ вызова:
     инкремент попыток происходит в `claim()`, а не здесь, поэтому первый
     провал видит `attempts == 1`, а не `0`."""
     exponent = max(attempts - 1, 0)
@@ -241,7 +241,7 @@ _COMPLETE_SQL = sa.text(
 class PostgresTaskQueue:
     """`TaskQueue` поверх PostgreSQL. `claim` — одна атомарная операция: захват
     задач и продвижение ворот хоста происходят в одном SQL-выражении внутри
-    транзакции текущей сессии (решение 5 задачи)."""
+    транзакции текущей сессии."""
 
     def __init__(self, session: AsyncSession, settings: Settings | None = None) -> None:
         self._session = session

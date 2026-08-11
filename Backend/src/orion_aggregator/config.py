@@ -1,4 +1,4 @@
-"""Application settings, read from the environment and an optional .env file."""
+"""Настройки приложения: читаются из окружения и необязательного файла `.env`."""
 
 from functools import lru_cache
 from pathlib import Path

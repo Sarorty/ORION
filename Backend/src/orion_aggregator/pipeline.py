@@ -53,18 +53,19 @@ import uuid
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Protocol
+from urllib.parse import urljoin
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.collectors.feed import collect_feed
 from orion_aggregator.config import Settings
-from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
 from orion_aggregator.domain.url import normalize_url
 from orion_aggregator.fetching.downloader import Downloader, FetchResult
 from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.fetch import Fetch
-from orion_aggregator.models.publication import PublicationRepository
+from orion_aggregator.models.publication import Publication, PublicationRepository
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
 from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskQueue, TaskSpec
@@ -80,6 +81,23 @@ _CLAIM_BATCH_SIZE = 8
 _SOURCE_RULES_VERSION = 1
 """Этап 0 не содержит специфичных для источника правил разбора — версия
 зафиксирована на 1 до появления такого механизма на более поздних этапах."""
+
+_TERMINAL_GROUPS: frozenset[OutcomeGroup] = frozenset(
+    {OutcomeGroup.TAKEN, OutcomeGroup.NOT_MATERIAL}
+)
+"""Группы исходов, на которых разбор адреса ОКОНЧЕН: «материал взят» и
+«материал оказался не тем». Группы 3-4 («взять не удалось», «извлечь не
+удалось») терминальными НЕ являются — §3 плана называет группу 3
+«изменился внешний мир, повод посмотреть», а не «отбросить окончательно»
+(сверка 3.1, ответ 1)."""
+
+_TERMINAL_OUTCOMES: tuple[Outcome, ...] = tuple(
+    outcome for outcome in Outcome if group_of(outcome) in _TERMINAL_GROUPS
+)
+"""Множество терминальных исходов ВЫЧИСЛЯЕТСЯ из `domain.outcomes`, а не
+перечисляется здесь строками: список исходов уже дважды дрейфовал (последним
+добавился `response_too_large`), и перечисление разошлось бы с ним молча —
+новый исход просто не попал бы ни под одну ветку."""
 
 
 class SessionContext(Protocol):
@@ -206,9 +224,22 @@ class Pipeline:
             # Решение 4 задачи: вызывающий узнаёт, сколько ссылок не
             # нормализовалось, и обязан это зажурналировать, а не молча
             # потерять — ровно так терялись ошибки разбора у предшественника.
+            #
+            # Исход — `UNKNOWN_FAILURE` (группа 4, «извлечь не удалось»), а
+            # не `NOT_AN_ARTICLE` (группа 2, «материал оказался не тем»):
+            # ссылка, которую МЫ не сумели нормализовать, — это наш провал
+            # разбора, а не суждение о материале, и приёмка тот же самый
+            # случай уже называет так же (`classify.classify_body`: «тип не
+            # назван, не смогли определить» → `UNKNOWN_FAILURE`). Материал
+            # при этом не теряется (`url_normalized=None`, публикации нет),
+            # но группа решает, попадёт ли запись в `generic_outcome_share`
+            # — метрику, заведённую ровно чтобы ловить «мы систематически не
+            # умеем назвать, что произошло». Под группой 2 собственные
+            # провалы разбора не попадали в неё ни числителем, ни
+            # знаменателем: смысл групп расходился между двумя файлами.
             await journal.record(
                 stage=PipelineStage.COLLECT,
-                outcome=Outcome.NOT_AN_ARTICLE,
+                outcome=Outcome.UNKNOWN_FAILURE,
                 reason=(
                     f"{collected.skipped} ссылок(и) записей ленты не нормализовались и пропущены"
                 ),
@@ -218,12 +249,16 @@ class Pipeline:
                 source_rules_version=_SOURCE_RULES_VERSION,
             )
 
-        for entry in collected.entries:
-            already_known = await session.execute(
-                select(RawItem.id).where(RawItem.url_normalized == entry.url_normalized).limit(1)
-            )
-            is_duplicate = already_known.scalar_one_or_none() is not None
+        # Дедупликация ВНУТРИ одного прохода — по множеству в памяти (ответ 1,
+        # пункт 3): одна лента может содержать две записи с одним
+        # нормализованным адресом (например, тот же адрес с меткой рассылки в
+        # параметрах), а публикации, по которой ворота ниже узнали бы дубль,
+        # в этот момент ещё нет ни у одной из них — она появится только после
+        # выполнения задачи FETCH_PAGE. Без множества обе записи встали бы в
+        # очередь и обе были бы скачаны.
+        seen_in_this_pass: set[str] = set()
 
+        for entry in collected.entries:
             # RawItem пишется ВСЕГДА, вне зависимости от исхода ворот —
             # это сырая запись факта «мы это видели» (см. models/raw_item.py),
             # а не решение о том, стоит ли её обрабатывать дальше.
@@ -237,15 +272,35 @@ class Pipeline:
                 )
             )
 
-            if is_duplicate:
-                # Ворота этапа 0 намеренно минимальны (решение 5 задачи):
-                # нормализовать адрес и отсеять уже известный по
-                # `url_normalized`. Ничего больше — настоящие ворота
-                # появятся этапом 3.
+            # Ворота спрашивают о РЕШЕНИИ, а не о СВИДЕТЕЛЬСТВЕ (сверка 3.1,
+            # ответ 1). Раньше здесь стоял запрос к `raw_item` — «эта ссылка
+            # уже появлялась в листинге», — но `raw_item` пишется всегда, до
+            # и независимо от того, чем кончится загрузка: одна временная
+            # сетевая ошибка (503, таймаут, ограничение частоты) навсегда
+            # выбрасывала публикацию, потому что на следующем обходе адрес
+            # уже «известен» и отклоняется как дубль. `raw_item` — сырой
+            # слой, запись факта появления ссылки; вопрос ворот другой:
+            # «мы уже разобрались с этим адресом окончательно?» Ответ на него
+            # живёт в `publication`, и только у исходов ТЕРМИНАЛЬНЫХ групп
+            # (см. `_TERMINAL_OUTCOMES`): публикация с исходом групп 3-4
+            # означает «адрес ещё не разобран», и адрес ставится в очередь
+            # заново. Проверка исхода дублирует условие, при котором
+            # публикация вообще создаётся (см. `_process_fetch_page`), — это
+            # намеренно: публикацию может создать и другой путь (более
+            # поздний этап, ручной ввод), а инвариант ворот не должен
+            # зависеть от чужой дисциплины.
+            reason: str | None = None
+            if entry.url_normalized in seen_in_this_pass:
+                reason = "адрес уже встречался в этой же ленте на этом проходе"
+            elif await self._is_settled(session, entry.url_normalized):
+                reason = "адрес уже разобран: на полке есть публикация с терминальным исходом"
+            seen_in_this_pass.add(entry.url_normalized)
+
+            if reason is not None:
                 await journal.record(
                     stage=PipelineStage.GATE,
                     outcome=Outcome.DUPLICATE_BY_URL,
-                    reason="адрес уже был обнаружен в предыдущем обходе источника",
+                    reason=reason,
                     source_id=task.source_id,
                     url_normalized=entry.url_normalized,
                     url_raw=entry.url_raw,
@@ -260,9 +315,32 @@ class Pipeline:
                     source_id=task.source_id,
                     url_normalized=entry.url_normalized,
                     host=entry_host.host if entry_host is not None else None,
-                    payload={"url_raw": entry.url_raw},
+                    # В payload кладётся адрес, по которому реально уйдёт
+                    # запрос (см. `_process_fetch_page`), поэтому он обязан
+                    # быть абсолютным: `FeedEntry.url_raw` — ссылка из ленты
+                    # КАК ЕСТЬ, и она бывает относительной (абсолютной
+                    # `collect_feed` делает только нормализованную форму).
+                    # База — ФИНАЛЬНЫЙ адрес загрузки ленты, тот же, от
+                    # которого достраивался `url_normalized` (урок §3.5:
+                    # достройка от адреса конфигурации теряла поддомен и
+                    # превращала все ссылки в 404). Нормализация при этом НЕ
+                    # применяется — она функция сравнения, см. ниже.
+                    payload={"url_raw": urljoin(result.final_url, entry.url_raw)},
                 )
             )
+
+    async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
+        """Разобран ли адрес окончательно — есть ли публикация с исходом
+        терминальной группы. Это и есть предикат ворот (см. вызов выше)."""
+        settled = await session.execute(
+            select(Publication.id)
+            .where(
+                Publication.url_normalized == url_normalized,
+                Publication.outcome.in_(_TERMINAL_OUTCOMES),
+            )
+            .limit(1)
+        )
+        return settled.scalar_one_or_none() is not None
 
     async def _process_fetch_page(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
@@ -276,7 +354,18 @@ class Pipeline:
             raise ValueError(f"задача FETCH_PAGE {task.id} без url_normalized")
         url_raw = str(task.payload.get("url_raw", url))
 
-        result = await self._downloader.fetch(url)
+        # В сеть уходит ИСХОДНЫЙ адрес, не нормализованный (сверка 3.2,
+        # ответ 2). §4 плана требует нормализовать «до любых сравнений» —
+        # про сравнения, не про адрес запроса: `normalize_url` принудительно
+        # переписывает схему на https, снимает завершающий слэш, выбрасывает
+        # параметры вроде `ref` и переупорядочивает остальные, то есть
+        # сознательно теряет информацию ради сравнимости. Точка входа
+        # источника запрашивается по исходному адресу с самого начала
+        # (см. `_process_collect_list`) — теперь конвейер симметричен.
+        # `url_normalized` остаётся ключом дедупликации и значением
+        # `Fetch.url_normalized`; перенаправление, если исходный адрес на
+        # него ответит, фиксируется в `Fetch.final_url`.
+        result = await self._downloader.fetch(url_raw)
 
         fetch_row = Fetch(
             source_id=task.source_id,
@@ -302,6 +391,18 @@ class Pipeline:
             url_raw=url_raw,
             source_rules_version=_SOURCE_RULES_VERSION,
         )
+
+        if group_of(result.outcome) not in _TERMINAL_GROUPS:
+            # Неудачная загрузка НЕ создаёт строку на полке (ответ 1, пункт 2):
+            # исходы групп «взять не удалось» и «извлечь не удалось» — не
+            # решение об адресе, а сообщение о том, что решения пока нет.
+            # Строка `fetch` и запись в журнале выше сохраняют факт попытки
+            # целиком, так что не теряется ничего; полка хранит материал, а
+            # не следы неудач. Попутно это обезвреживает `DO NOTHING` в
+            # `upsert`: строки-пустышки с чужим исходом и пустым
+            # `content_sha256`, которую нельзя переписать и которая навсегда
+            # закрывала бы адрес для ворот, больше не возникает.
+            return
 
         repo = PublicationRepository(session)
         await repo.upsert(

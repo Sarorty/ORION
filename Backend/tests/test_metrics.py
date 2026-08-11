@@ -167,10 +167,21 @@ async def test_generic_outcome_share_is_zero_when_every_outcome_is_specific(sess
 
 async def test_generic_outcome_share_catches_unknown_failure(session, source):
     """Одна строка ошибки, скрывавшая четыре состояния, — главная поломка
-    предшественника: одно решение из десяти с UNKNOWN_FAILURE → доля 0.1."""
+    предшественника: одно решение из десяти решений групп FETCH_FAILED/
+    EXTRACT_FAILED с UNKNOWN_FAILURE → доля 0.1.
+
+    Главный тест правки (решение Р6, ответ 4 сверки): знаменатель — решения
+    групп «взять не удалось» и «извлечь не удалось», а НЕ все решения окна.
+    Девять специфичных исходов здесь намеренно взяты из этих же групп
+    (TIMEOUT — FETCH_FAILED), а не из группы NOT_MATERIAL/TAKEN, — иначе тест
+    не отличал бы новый знаменатель от старого. Отличие проверяется ниже:
+    добавление успешных решений (TAKEN, NOT_MATERIAL) в то же окно при
+    старом знаменателе (все решения окна) уменьшило бы долю — здесь она
+    обязана остаться той же, потому что новый знаменатель эти решения не
+    видит вовсе."""
     journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
     await journal.record(
-        stage=PipelineStage.CLASSIFY,
+        stage=PipelineStage.FETCH,
         outcome=Outcome.UNKNOWN_FAILURE,
         reason="классификатор не смог присвоить типизированный исход",
         source_id=source.id,
@@ -179,9 +190,9 @@ async def test_generic_outcome_share_catches_unknown_failure(session, source):
     )
     for i in range(9):
         await journal.record(
-            stage=PipelineStage.CLASSIFY,
-            outcome=Outcome.OFF_TOPIC,
-            reason=f"не по теме источника #{i}",
+            stage=PipelineStage.FETCH,
+            outcome=Outcome.TIMEOUT,
+            reason=f"таймаут при скачивании #{i}",
             source_id=source.id,
             url_normalized=f"https://a.example/specific-{i}",
             source_rules_version=1,
@@ -189,6 +200,85 @@ async def test_generic_outcome_share_catches_unknown_failure(session, source):
 
     share = await generic_outcome_share(session, since=_WIDE_SINCE, until=_WIDE_UNTIL)
     assert share == pytest.approx(0.1)
+
+    # Добавляем в то же окно решения успешных групп — TAKEN и NOT_MATERIAL.
+    # При старом знаменателе (все решения окна) метрика упала бы до 1/25
+    # вместо 1/10: знаменатель вырос бы на 15 решений, которые к «взять/
+    # извлечь не удалось» отношения не имеют. Новый знаменатель их не видит,
+    # и доля обязана остаться прежней.
+    for i in range(10):
+        await journal.record(
+            stage=PipelineStage.CLASSIFY,
+            outcome=Outcome.ACCEPTED,
+            reason=f"прошёл классификацию #{i}",
+            source_id=source.id,
+            url_normalized=f"https://a.example/accepted-{i}",
+            source_rules_version=1,
+        )
+    for i in range(5):
+        await journal.record(
+            stage=PipelineStage.CLASSIFY,
+            outcome=Outcome.OFF_TOPIC,
+            reason=f"не по теме источника #{i}",
+            source_id=source.id,
+            url_normalized=f"https://a.example/off-topic-{i}",
+            source_rules_version=1,
+        )
+
+    share_after_successes = await generic_outcome_share(
+        session, since=_WIDE_SINCE, until=_WIDE_UNTIL
+    )
+    assert share_after_successes == pytest.approx(0.1)
+
+
+async def test_generic_outcome_share_denominator_empty_when_only_successful_groups(session, source):
+    """Окно содержит решения только успешных групп (TAKEN, NOT_MATERIAL) — ни
+    одного решения FETCH_FAILED/EXTRACT_FAILED. Знаменатель пуст → `0.0`, а не
+    исключение (то же правило полуоткрытого окна, что и в `refetch_ratio`)."""
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    await journal.record(
+        stage=PipelineStage.CLASSIFY,
+        outcome=Outcome.ACCEPTED,
+        reason="прошёл классификацию",
+        source_id=source.id,
+        url_normalized="https://a.example/1",
+        source_rules_version=1,
+    )
+    await journal.record(
+        stage=PipelineStage.CLASSIFY,
+        outcome=Outcome.OFF_TOPIC,
+        reason="не по теме источника",
+        source_id=source.id,
+        url_normalized="https://a.example/2",
+        source_rules_version=1,
+    )
+
+    share = await generic_outcome_share(session, since=_WIDE_SINCE, until=_WIDE_UNTIL)
+    assert share == 0.0
+
+
+async def test_generic_outcome_share_excludes_decisions_outside_window(session, source):
+    """Решение группы EXTRACT_FAILED, которое существует в базе, но не
+    попадает в запрошенное окно, не считается ни в числителе, ни в
+    знаменателе."""
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    await journal.record(
+        stage=PipelineStage.FETCH,
+        outcome=Outcome.UNKNOWN_FAILURE,
+        reason="исход не удалось определить",
+        source_id=source.id,
+        url_normalized="https://a.example/outside",
+        source_rules_version=1,
+    )
+
+    # Решение действительно записано и видно широкому окну.
+    wide_share = await generic_outcome_share(session, since=_WIDE_SINCE, until=_WIDE_UNTIL)
+    assert wide_share == 1.0
+
+    future_since = datetime.now(UTC) + timedelta(days=365)
+    future_until = future_since + timedelta(days=1)
+    share = await generic_outcome_share(session, since=future_since, until=future_until)
+    assert share == 0.0
 
 
 async def test_generic_outcome_share_returns_zero_for_an_empty_window(session):
