@@ -1,0 +1,47 @@
+[project]
+name = "orion-aggregator"
+version = "0.1.0"
+description = "ORION aggregator backend — threat-intelligence collection pipeline"
+requires-python = ">=3.13"
+dependencies = [
+    "alembic>=1.19.1",
+    "asyncpg>=0.31.0",
+    "fastapi>=0.141.1",
+    "feedparser>=6.0.14",
+    "httpx>=0.28.1",
+    "lxml>=6.1.1",
+    "pydantic-settings>=2.15.0",
+    "sqlalchemy[asyncio]>=2.0",
+    "uvicorn[standard]>=0.52.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orion_aggregator"]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.3.0",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "ruff>=0.16.2",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["migrations/versions", "docs"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+packages = ["orion_aggregator"]
+mypy_path = "src"
