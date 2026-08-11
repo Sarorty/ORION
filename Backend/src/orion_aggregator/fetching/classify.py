@@ -38,8 +38,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal
+from collections.abc import Iterable, Mapping
+from typing import Literal, NamedTuple
 
 import lxml.etree
 import lxml.html
@@ -139,8 +139,33 @@ def _token_patterns(markers: Iterable[str]) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(rf"\b{re.escape(marker)}\b") for marker in markers)
 
 
-_BOT_PROTECTION_PATTERNS = _token_patterns(_BOT_PROTECTION_MARKERS)
-_NOT_FOUND_PATTERNS = _token_patterns(_NOT_FOUND_MARKERS)
+class _MarkerFamily(NamedTuple):
+    """Семейство маркеров: словарь + одно свойство самих формулировок.
+
+    `continues_its_own_phrase` — продолжает ли заглушка фразу маркера
+    собственным текстом. У защиты от роботов — да: канонический заголовок
+    Cloudflare это незаконченная фраза, которую достраивает адрес самого
+    источника («Checking your browser before accessing <хост>»), и длина
+    этого продолжения принципиально не ограничена — она равна длине
+    домена. У «не найдено» — нет: там маркеры самодостаточны («404 Not
+    Found», «Страница не найдена»), а текст после них — уже другое
+    высказывание («Not found in VirusTotal: hash 8f3c…» — заметка
+    аналитика, а не заглушка), и его длину ограничивать правильно.
+
+    Это единственное различие между семействами: правило распознавания
+    (`_marker_constitutes_fragment`), область поиска и способ измерения
+    остатка у них общие."""
+
+    patterns: tuple[re.Pattern[str], ...]
+    continues_its_own_phrase: bool
+
+
+_BOT_PROTECTION_FAMILY = _MarkerFamily(
+    _token_patterns(_BOT_PROTECTION_MARKERS), continues_its_own_phrase=True
+)
+_NOT_FOUND_FAMILY = _MarkerFamily(
+    _token_patterns(_NOT_FOUND_MARKERS), continues_its_own_phrase=False
+)
 
 _TITLE_STRIP_CHARS = ".…!?:; \t\n\r"
 """Символы, отбрасываемые С ОБОИХ КРАЁВ заголовка, его фрагмента и его
@@ -181,30 +206,30 @@ _SENTENCE_BOUNDARY_PATTERN = re.compile(r"(?<=[.…])\s+")
 `!` и `?` границей сознательно НЕ считаются: в заголовке они почти всегда
 часть самой подписи (`Attention Required!`), а не конец предложения."""
 
-_HOST_LIKE_TOKEN_PATTERN = re.compile(r"\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b")
-"""Имя хоста в остатке подписи (`example.com`, `a.example`,
-`www.example.com`). При измерении остатка выбрасывается: его подставляет
-шаблон заглушки, и его длина ничего не говорит о том, заглушка это или
-статья. Иначе распознавание настоящего интерстишиала («Checking your
-browser before accessing <хост>») зависело бы от длины домена источника —
-короткий домен ловился бы, длинный нет."""
-
 _MARKER_REMAINDER_MAX_CHARS = 28
 """Сколько символов имеет право остаться во фрагменте подписи ПОМИМО
-маркера, чтобы маркер всё ещё считался подписью, а не цитатой внутри
-содержательной фразы. Ориентир снизу — известные настоящие заглушки:
-`Attention Required! | Cloudflare` (остаток 10), `Checking your browser ::
-Example CDN` (11), `Checking your browser before accessing example.com`
-(16 после выброса хоста), `404 Page Not Found` (3). Ориентир сверху —
-известные статьи, которые обязаны приниматься: `Checking your browser —
-разбор JS-челленджа Cloudflare` (30), `Bypassing Cloudflare Just a moment
-interstitial` (33), `Abusing HTTP 404 responses for command and control`
-(46).
+маркера, когда содержательный текст лежит в ДРУГОМ сегменте, чем маркер
+(второй случай `_marker_constitutes_fragment`). Ориентир снизу — известные
+настоящие заглушки: `404 Page Not Found` (остаток 3), `Attention Required!
+| Cloudflare` (10), `Checking your browser :: Example CDN` (11),
+`Ошибка. Страница не найдена на этом сервере.` (15), `Just a moment... |
+почта.пример.рф` (15), `404 – Not Found | example.com` (21). Ориентир
+сверху — известные статьи, которые обязаны приниматься: `Checking your
+browser — разбор JS-челленджа Cloudflare` (30), `Just a moment — почему
+проверки Cloudflare ломают сборщики` (42), `Not found in VirusTotal: hash
+8f3c…` (84).
 
 Взято ВЕРХНЕЕ значение допустимого окна (28 при ближайшей статье в 30), а
 не середина: при сомнении правило смещено к видимому отказу, поэтому
-порог поднят настолько, насколько позволяют известные статьи. Запас в
-сторону пропуска заглушки — 12 символов, в сторону отказа статье — 2."""
+порог поднят настолько, насколько позволяют известные статьи.
+
+Порог НЕ участвует там, где длина остатка ничего не значит: если заглушка
+продолжает фразу самого маркера собственным адресом («Checking your
+browser before accessing <хост>»), остаток равен длине домена и меряться
+не должен вовсе — иначе распознавание канонического интерстишиала зависело
+бы от того, насколько длинный домен у источника, и на длинном или
+кириллическом домене заглушка молча ложилась бы на полку как статья.
+Разделяет там структура, а не длина (см. `_marker_constitutes_fragment`)."""
 
 _NOT_FOUND_TEXT_LEAD_BYTES = 200
 """Сколько байт первой строки `text/plain` вообще участвует в сравнении.
@@ -368,60 +393,73 @@ def _segment_bounds(fragment: str) -> list[tuple[int, int]]:
 def _remainder_length(fragment: str, start: int, end: int) -> int:
     """Длина ВСЕГО, что осталось во фрагменте помимо найденного маркера.
     Разделители заменяются пробелом (чтобы дробление хвоста не сокращало
-    остаток), имя хоста выбрасывается (`_HOST_LIKE_TOKEN_PATTERN`),
-    пробелы схлопываются."""
+    остаток), пробелы схлопываются."""
     rest = f"{fragment[:start]} {fragment[end:]}"
     rest = _TITLE_SEGMENT_SEPARATOR_PATTERN.sub(" ", rest)
-    rest = _HOST_LIKE_TOKEN_PATTERN.sub(" ", rest)
     return len(_normalized(rest))
 
 
-def _marker_constitutes_fragment(fragment: str, patterns: Sequence[re.Pattern[str]]) -> bool:
+def _marker_constitutes_fragment(fragment: str, family: _MarkerFamily) -> bool:
     """ОБЩЕЕ ПРАВИЛО для обоих семейств маркеров: маркер засчитывается,
-    когда он СОСТАВЛЯЕТ подпись, а не просто встречается в ней. Составляет
-    — это два признака сразу:
+    когда он СОСТАВЛЯЕТ подпись, а не просто встречается в ней.
 
-    1. маркер найден отдельным токеном (`_token_patterns`) и начинает или
-       заканчивает один из сегментов фрагмента (`_segment_bounds`) —
-       у заглушки диагноз стоит на краю подписи (`404 Not Found`,
-       `Attention Required! | Cloudflare`, `Example CDN | 404 Not Found`),
-       у статьи маркер сидит внутри фразы (`Abusing HTTP 404 responses for
-       command and control`, `Bypassing Cloudflare Just a moment
-       interstitial`);
-    2. всё остальное в этом фрагменте В СУММЕ короче
-       `_MARKER_REMAINDER_MAX_CHARS` — то есть рядом с маркером помещается
-       имя сайта или короткий хвост шаблона, но не содержательное
-       продолжение заголовка (`Just a moment — почему проверки Cloudflare
-       ломают сборщики`).
+    Первое условие общее: маркер найден отдельным токеном
+    (`_token_patterns`) и стоит на КРАЮ одного из сегментов фрагмента
+    (`_segment_bounds`). У заглушки диагноз всегда на краю подписи
+    (`404 Not Found`, `Attention Required! | Cloudflare`, `Example CDN |
+    404 Not Found`), у статьи маркер сидит внутри фразы (`Abusing HTTP 404
+    responses for command and control`, `Bypassing Cloudflare Just a
+    moment interstitial` — эти принимаются, не доходя до второго условия).
 
-    Второй признак меряется по фрагменту ЦЕЛИКОМ, а не по каждому сегменту
-    отдельно: поштучная проверка «каждый прочий сегмент короткий»
-    обнулялась одним дефисом внутри слова.
+    Дальше разделяет СТРУКТУРА, а не длина, и случая ровно два:
 
-    Раньше этих правил было два разных: у защиты от роботов — точное
-    равенство сегмента маркеру при коротких соседях, у «не найдено» —
-    поиск подстроки по всей подписи. Асимметрия ничем не обоснована:
-    семейства различаются только словарём маркеров и тем, какой исход
-    возвращается, — но не тем, как узнаётся подпись."""
+    1. маркер — НАЧАЛО сегмента, и сегмент продолжается тем же куском без
+       разделителей: `checking your browser before accessing
+       почта.пример.рф`. Продолжение принадлежит фразе самого маркера
+       (заглушка достраивает её адресом источника), поэтому засчитывается
+       независимо от длины — но только для семейства, у которого это
+       свойство заявлено (`_MarkerFamily.continues_its_own_phrase`);
+    2. маркер составляет сегмент целиком (или заканчивает его), а
+       содержательный текст лежит в ДРУГОМ сегменте: `checking your
+       browser — разбор JS-челленджа Cloudflare`. Тогда и только тогда
+       работает порог: всё остальное во фрагменте В СУММЕ должно быть
+       короче `_MARKER_REMAINDER_MAX_CHARS`, иначе это не имя сайта, а
+       продолжение заголовка статьи.
+
+    Остаток во втором случае меряется по фрагменту ЦЕЛИКОМ, а не по
+    каждому сегменту отдельно: поштучная проверка «каждый прочий сегмент
+    короткий» обнулялась одним дефисом внутри слова.
+
+    Раньше правил было два разных: у защиты от роботов — точное равенство
+    сегмента маркеру при коротких соседях, у «не найдено» — поиск
+    подстроки по всей подписи. Асимметрия ничем не обоснована: семейства
+    различаются словарём маркеров, возвращаемым исходом и одним свойством
+    самих формулировок (см. `_MarkerFamily`), но не тем, как узнаётся
+    подпись."""
     bounds = _segment_bounds(fragment)
-    for pattern in patterns:
+    for pattern in family.patterns:
         for match in pattern.finditer(fragment):
-            at_segment_edge = any(
-                match.start() == start or match.end() == end for start, end in bounds
-            )
-            if not at_segment_edge:
-                continue
-            remainder = _remainder_length(fragment, match.start(), match.end())
-            if remainder <= _MARKER_REMAINDER_MAX_CHARS:
-                return True
+            for start, end in bounds:
+                starts_segment = match.start() == start
+                ends_segment = match.end() == end
+                if not (starts_segment or ends_segment):
+                    # Маркер внутри сегмента — цитата, а не подпись.
+                    continue
+                if starts_segment and not ends_segment and family.continues_its_own_phrase:
+                    # Сегмент продолжается тем же куском: это продолжение
+                    # фразы самого маркера, его длина ничего не решает.
+                    return True
+                remainder = _remainder_length(fragment, match.start(), match.end())
+                if remainder <= _MARKER_REMAINDER_MAX_CHARS:
+                    return True
     return False
 
 
-def _marker_is_the_caption(captions: Iterable[str], patterns: Sequence[re.Pattern[str]]) -> bool:
+def _marker_is_the_caption(captions: Iterable[str], family: _MarkerFamily) -> bool:
     """Применяет общее правило (`_marker_constitutes_fragment`) к каждому
     фрагменту каждой подписи."""
     return any(
-        _marker_constitutes_fragment(fragment, patterns)
+        _marker_constitutes_fragment(fragment, family)
         for caption in captions
         for fragment in _caption_fragments(caption)
     )
@@ -442,7 +480,7 @@ def _looks_like_bot_protection(headers: Mapping[str, str], captions: Iterable[st
     интерстишиалы — разделяет форма подписи."""
     if _BOT_PROTECTION_HEADER in _lowered_headers(headers):
         return True
-    return _marker_is_the_caption(captions, _BOT_PROTECTION_PATTERNS)
+    return _marker_is_the_caption(captions, _BOT_PROTECTION_FAMILY)
 
 
 def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> Outcome:
@@ -490,11 +528,11 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
         # рабочая конструкция вызова человека, а не проблема, которую надо
         # обойти терминальным исходом.
         return Outcome.UNKNOWN_FAILURE
-    if kind == "html" and _marker_is_the_caption(captions, _NOT_FOUND_PATTERNS):
+    if kind == "html" and _marker_is_the_caption(captions, _NOT_FOUND_FAMILY):
         # Ровно случай предшественника (§3.7): код 200, а подпись
         # страницы — «страница не найдена».
         return Outcome.PAGE_NOT_FOUND
-    if kind == "text" and _marker_is_the_caption(_plain_text_captions(body), _NOT_FOUND_PATTERNS):
+    if kind == "text" and _marker_is_the_caption(_plain_text_captions(body), _NOT_FOUND_FAMILY):
         # Тот же случай, но для text/plain: у него нет `<title>`, поэтому
         # подпись — открывающая строка (`_plain_text_captions`). Правило
         # сравнения — общее.

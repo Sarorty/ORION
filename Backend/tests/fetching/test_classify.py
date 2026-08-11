@@ -497,6 +497,38 @@ def test_title_remainder_one_char_over_the_threshold_is_accepted() -> None:
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
+# --- Заглушка, продолжающая фразу маркера собственным адресом ---
+
+
+def test_interstitial_with_a_long_hyphenated_host_is_bot_protection() -> None:
+    """Канонический заголовок Cloudflare — незаконченная фраза, которую
+    достраивает адрес источника, поэтому остаток у неё принципиально
+    неограничен: он равен длине домена. Проверка «остаток короткий» тут
+    неприменима — распознавание заглушки не имеет права зависеть от того,
+    насколько длинный домен у источника (дефисы в домене вдобавок дробят
+    его на сегменты). Разделяет структура: маркер начинает сегмент, и
+    сегмент продолжается тем же куском."""
+    title = (
+        "Checking your browser before accessing "
+        "very-long-subdomain-name.security-research.example.org"
+    )
+    assert classify_body(200, _HTML, _html_page(title, paragraphs=8)) is Outcome.BOT_PROTECTION
+
+
+def test_interstitial_with_a_cyrillic_host_is_bot_protection() -> None:
+    """Тот же случай с кириллическим доменом: письменность домена на
+    вердикт влиять не должна."""
+    title = "Checking your browser before accessing почта.пример.рф"
+    assert classify_body(200, _HTML, _html_page(title, paragraphs=8)) is Outcome.BOT_PROTECTION
+
+
+def test_interstitial_with_a_host_in_another_segment_is_bot_protection() -> None:
+    """Обратная сторона: когда имя хоста лежит в ДРУГОМ сегменте, а не
+    продолжает фразу маркера, работает обычная проверка остатка."""
+    body = _html_page("Just a moment... | почта.пример.рф", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
 # --- Ревью round 5, п.4: HTML-путь «не найдено» — та же дисциплина ---
 
 
