@@ -126,6 +126,61 @@ def test_repeated_query_keys_with_distinct_values_are_sorted():
     assert normalized.value == "https://example.com/a?a=1&a=2"
 
 
+def test_www_dot_is_only_stripped_when_remainder_looks_like_a_domain():
+    """§3.7: снятие ``www.`` без проверки остатка портит имя хоста —
+    ``www.com`` существующий домен, а не поддомен ``www`` домена ``com``."""
+    keeps_www = normalize_url("https://www.com/a")
+    assert keeps_www is not None
+    assert keeps_www.host == "www.com"
+    assert keeps_www.value == "https://www.com/a"
+
+    strips_www = normalize_url("https://www.example.com/a")
+    assert strips_www is not None
+    assert strips_www.host == "example.com"
+    assert strips_www.value == "https://example.com/a"
+
+    strips_www_multi_label_tld = normalize_url("https://www.co.uk/a")
+    assert strips_www_multi_label_tld is not None
+    assert strips_www_multi_label_tld.host == "co.uk"
+    assert strips_www_multi_label_tld.value == "https://co.uk/a"
+
+
+def test_percent_encoded_non_ascii_collapses_with_literal_form():
+    """§3.7: два ключа дедупликации на одну кириллическую статью — прямо
+    против цели нормализации (русские источники в объёме по §10.2)."""
+    literal = normalize_url("https://example.ru/статья")
+    percent = normalize_url("https://example.ru/%D1%81%D1%82%D0%B0%D1%82%D1%8C%D1%8F")
+    assert literal is not None
+    assert percent is not None
+    assert literal.value == percent.value == "https://example.ru/статья"
+
+
+def test_reserved_percent_sequences_stay_encoded_next_to_non_ascii_bytes():
+    """Зарезервированный ``%2F`` не должен раскрываться, даже когда стоит
+    вплотную к раскрываемой не-ASCII последовательности."""
+    normalized = normalize_url("https://example.com/a%2F%D1%81b")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/a%2Fсb"
+
+
+def test_invalid_utf8_percent_sequence_does_not_raise():
+    """Невалидная UTF-8 последовательность обязана остаться как есть, а не
+    уронить функцию — она вызывается на каждой ссылке, снятой с листинга."""
+    normalized = normalize_url("https://example.com/%FF%FE")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/%FF%FE"
+
+
+def test_repeated_slashes_collapse_before_dot_segments_are_resolved():
+    """``posixpath.normpath`` сохраняет ведущий ``//`` (особенность POSIX) —
+    схлопываем повторяющиеся слэши до нормализации точечных сегментов."""
+    a = normalize_url("https://example.com//a")
+    b = normalize_url("https://example.com/a")
+    assert a is not None
+    assert b is not None
+    assert a.value == b.value == "https://example.com/a"
+
+
 # Каждый абсолютный адрес, для которого где-либо в этом модуле ожидается
 # успешная нормализация (normalize_url возвращает не None). Заведомо
 # отклоняемые адреса (mailto:, javascript:, относительные, пустая строка)
@@ -152,6 +207,14 @@ ALL_NORMALIZABLE_URLS_IN_THIS_MODULE = [
     "https://[::1]:8080/a",
     "https://[2001:db8::1]/a",
     "https://example.com/a?a=2&a=1",
+    "https://www.com/a",
+    "https://www.example.com/a",
+    "https://www.co.uk/a",
+    "https://example.ru/статья",
+    "https://example.ru/%D1%81%D1%82%D0%B0%D1%82%D1%8C%D1%8F",
+    "https://example.com/a%2F%D1%81b",
+    "https://example.com/%FF%FE",
+    "https://example.com//a",
 ]
 
 

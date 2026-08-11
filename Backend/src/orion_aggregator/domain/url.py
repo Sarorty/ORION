@@ -37,7 +37,11 @@ TRACKING_PARAMS: frozenset[str] = frozenset(
 _DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-_PERCENT_ENCODED = re.compile(r"%[0-9A-Fa-f]{2}")
+# Прогон подряд идущих %XX — многобайтовая UTF-8-последовательность кодируется
+# именно так (каждый байт своей триадой без разделителей между ними).
+_PERCENT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+_HEX_BYTE = re.compile(r"%([0-9A-Fa-f]{2})")
+_REPEATED_SLASHES = re.compile(r"/{2,}")
 
 
 @dataclass(frozen=True)
@@ -51,21 +55,69 @@ class NormalizedUrl:
 
 
 def _decode_unreserved(path: str) -> str:
-    """Раскодирует %XX-последовательности, если байт — unreserved-символ
-    (RFC 3986: ALPHA / DIGIT / "-" / "." / "_" / "~"). Прочие последовательности
-    (в т.ч. кодирующие "/", которые меняют границы сегментов пути) не трогаем —
-    только приводим шестнадцатеричные цифры к верхнему регистру, как того
-    требует каноническая форма из того же RFC."""
+    """Раскодирует %XX-последовательности двух видов:
 
-    def _replace(match: re.Match[str]) -> str:
-        char = chr(int(match.group(0)[1:], 16))
-        return char if char in _UNRESERVED else match.group(0).upper()
+    1. Байт — unreserved-символ (RFC 3986: ALPHA / DIGIT / "-" / "." / "_" /
+       "~") — раскрывается всегда, как и раньше.
+    2. Максимальный прогон байт со старшим битом (0x80-0xFF), если он в
+       совокупности образует валидную UTF-8-последовательность непроблемных
+       (печатных) символов, — раскрывается в эти символы. Направление выбрано
+       намеренно раскрывающим (а не кодирующим): так процентная и буквенная
+       форма одного и того же кириллического адреса схлопываются в буквенную,
+       которая уже используется как каноническая для unreserved ASCII-набора
+       (см. пункт 1) — обе формы приводятся к одному стилю.
 
-    return _PERCENT_ENCODED.sub(_replace, path)
+    Зарезервированные символы (в т.ч. "/", "?", "#", "&", "=" — их коды все
+    ASCII, младше 0x80) в это раскрытие никогда не попадают, потому что
+    рассматриваются побайтово, а не в составе прогона: раскрытие меняло бы
+    смысл адреса. Невалидная UTF-8-последовательность (в т.ч. оборванная,
+    например прогон с валидным префиксом и мусорным хвостом) оставляется как
+    есть — decode здесь никогда не бросает наружу исключение.
+
+    Во всех случаях, где раскрытие не происходит, шестнадцатеричные цифры
+    приводятся к верхнему регистру — так того требует каноническая форма RFC
+    3986."""
+
+    def _replace_run(match: re.Match[str]) -> str:
+        byte_hexes = _HEX_BYTE.findall(match.group(0))
+        out: list[str] = []
+        index = 0
+        total = len(byte_hexes)
+        while index < total:
+            value = int(byte_hexes[index], 16)
+            if value < 0x80:
+                char = chr(value)
+                out.append(char if char in _UNRESERVED else f"%{byte_hexes[index].upper()}")
+                index += 1
+                continue
+            end = index
+            while end < total and int(byte_hexes[end], 16) >= 0x80:
+                end += 1
+            chunk = bytes(int(h, 16) for h in byte_hexes[index:end])
+            try:
+                decoded: str | None = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = None
+            if decoded is not None and decoded.isprintable():
+                out.append(decoded)
+            else:
+                out.extend(f"%{h.upper()}" for h in byte_hexes[index:end])
+            index = end
+        return "".join(out)
+
+    return _PERCENT_RUN.sub(_replace_run, path)
 
 
 def _normalize_host(hostname: str) -> str | None:
-    host = hostname.lower().removeprefix("www.")
+    host = hostname.lower()
+    # "www." снимаем, только если в остатке есть точка — то есть остаток сам
+    # похож на доменное имя (например, "www.example.com" -> "example.com").
+    # Без этой проверки "www.com" (существующий, разрешимый домен) портится
+    # до "com" — снимается не поддомен, а часть имени самого домена.
+    if host.startswith("www."):
+        remainder = host[len("www.") :]
+        if "." in remainder:
+            host = remainder
     if not host:
         return None
     if host.isascii():
@@ -83,7 +135,15 @@ def _normalize_path(path: str) -> str:
     # Приведение к нижнему регистру склеило бы разные страницы (см. тест
     # test_path_case_is_preserved). Здесь снимаем только точечные сегменты
     # и завершающий "/" (кроме корня).
-    return posixpath.normpath(_decode_unreserved(path))
+    #
+    # Повторяющиеся слэши схлопываем ДО posixpath.normpath: normpath — это
+    # POSIX-нормализация, а POSIX намеренно сохраняет ведущий "//" (это
+    # зарезервированный особый случай, реализация вправе трактовать его
+    # по-своему) — "//a" так и остаётся "//a", не схлопываясь с "/a". Наш
+    # путь — не файловая система, а компонент URL, где "//" и "/" всегда один
+    # и тот же адрес, поэтому схлопываем сами перед вызовом normpath.
+    collapsed = _REPEATED_SLASHES.sub("/", _decode_unreserved(path))
+    return posixpath.normpath(collapsed)
 
 
 def _is_tracking_param(name: str) -> bool:
