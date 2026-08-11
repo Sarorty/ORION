@@ -72,7 +72,11 @@ jobs:
         uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           enable-cache: true
-          cache-dependency-glob: "Backend/uv.lock"
+          # Путь считается относительно working-directory ниже, поэтому здесь
+          # именно "uv.lock", а не "Backend/uv.lock": с префиксом получалось бы
+          # Backend/Backend/uv.lock, файл не находился, и кэш никогда бы не
+          # инвалидировался.
+          cache-dependency-glob: "uv.lock"
           working-directory: Backend
 
       - name: Синхронизировать зависимости
