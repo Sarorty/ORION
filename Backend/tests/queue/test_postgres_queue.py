@@ -185,14 +185,22 @@ async def test_a_task_is_never_claimed_twice_concurrently(session_factory, sourc
 
 
 async def test_expired_lease_returns_the_task_to_ready(session, source):
-    """Ответ на «падение обработчика между скачиванием и коммитом» (решение Р1)."""
+    """Ответ на «падение обработчика между скачиванием и коммитом» (решение Р1).
+
+    host=None — намеренно: reap_expired не трогает host_gate (упавший воркер
+    трактуется так же, как явный fail(), без скидки по воротам хоста), так что
+    у этого теста, в отличие от test_host_gate_defers_the_next_task_of_the_same_host,
+    нет причин завязываться на политесс-тайминг. С реальным хостом второй
+    claim() ниже конкурировал бы с воротами, которые сам же первый claim()
+    выставил, — это было бы про host_gate, а не про аренду.
+    """
     q = PostgresTaskQueue(session)
     task_id = await q.enqueue(
         TaskSpec(
             kind=TaskKind.FETCH_PAGE,
             source_id=source.id,
             url_normalized="https://a.example/x",
-            host="a.example",
+            host=None,
             payload={},
         )
     )
@@ -280,6 +288,39 @@ async def test_different_hosts_are_claimed_together(session, source):
     claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
     assert len(claimed) == 2
     assert {c.host for c in claimed} == {"a.example", "b.example"}
+
+
+async def test_null_host_tasks_are_not_limited_to_one_per_claim(session, source):
+    """`host IS NULL` — единственная причина, по которой candidates в claim()
+    разбит на два CTE (решение 5 задачи): DISTINCT ON (host) схлопнул бы ВСЕ
+    задачи без хоста в одну группу (NULL = NULL для DISTINCT ON), выдав только
+    одну из них за вызов. `null_host_candidates` обходит это, не подчиняясь
+    ограничению «одна задача на хост за вызов» вовсе."""
+    q = PostgresTaskQueue(session)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://no-host.example/1",
+            host=None,
+            payload={},
+        )
+    )
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://no-host.example/2",
+            host=None,
+            payload={},
+        )
+    )
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert len(claimed) == 2
+    assert {c.url_normalized for c in claimed} == {
+        "https://no-host.example/1",
+        "https://no-host.example/2",
+    }
 
 
 async def test_queue_survives_a_restart(migrated_database, source_id):
@@ -377,3 +418,43 @@ async def test_payload_round_trips_as_a_dict_through_raw_sql_claim(session, sour
     claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
     assert isinstance(claimed[0].payload, dict)
     assert claimed[0].payload == payload
+
+
+async def test_claim_advances_updated_at(session, source):
+    """`task.updated_at` объявлен с `onupdate=clock_timestamp()` в ORM, но
+    каждая мутация задачи в PostgresTaskQueue идёт сырым `sa.text()` —
+    `onupdate` это ORM/Core-конструкция, сырой SQL её не видит и не запускает.
+    `claim()` обязан продвигать `updated_at` явным присваиванием в самом
+    UPDATE. Сравнение — не тавтология: `clock_timestamp()`, а не `now()`
+    (см. models/source.py) — время реального выполнения оператора, а не
+    момент начала транзакции, который в фикстуре `session` один и тот же для
+    enqueue и claim()."""
+    q = PostgresTaskQueue(session)
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/x",
+            host=None,
+            payload={},
+        )
+    )
+    before = await session.get(Task, task_id, populate_existing=True)
+    assert before is not None
+    original_updated_at = before.updated_at
+
+    await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+
+    after = await session.get(Task, task_id, populate_existing=True)
+    assert after is not None
+    assert after.updated_at > original_updated_at
+
+
+async def test_host_gate_min_interval_ms_defaults_from_settings(session):
+    """`HostGate.min_interval_ms` несёт Python-side default (models/host_gate.py)
+    для строк, создаваемых через ORM напрямую — в отличие от `gate_upsert`
+    в `_CLAIM_SQL`, который сам передаёт значение и этот default не проходит."""
+    gate = HostGate(host="orm-default.example", next_allowed_at=datetime.now(UTC))
+    session.add(gate)
+    await session.flush()
+    assert gate.min_interval_ms == get_settings().default_host_interval_ms

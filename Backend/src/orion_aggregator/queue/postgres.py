@@ -21,16 +21,26 @@
 дважды; на хост — не больше одной; хост станет кандидатом на следующем
 вызове).
 
-Р-reap — «упавший воркер не должен платить хосту за запрос, которого,
-возможно, не было». `claim()` продвигает `host_gate.next_allowed_at` в
-момент выдачи, как обещание «сейчас будет запрос к хосту». Если воркер
-падает ДО `complete`/`fail` и аренда истекает, это обещание не подтверждено
-— неизвестно, ушёл ли реальный HTTP-запрос. `reap_expired` поэтому
-откатывает `next_allowed_at` не позже текущего момента (`LEAST`, никогда не
-сдвигает вперёд) для хостов реанимированных задач. Без этого повторный
-`claim()` того же самого перезапущенного воркера был бы заблокирован
-воротами хоста, которые сам же и поставил, — на весь `min_interval_ms`,
-хотя реального запроса к хосту не было вовсе.
+Р-reap — `reap_expired` НЕ трогает `host_gate`. Соблазн был обратный:
+воркер, чья аренда истекла, мог упасть ДО реального запроса к хосту — мы
+не знаем, ушёл ли он. Ранняя версия на этом основании откатывала
+`next_allowed_at` реанимированных хостов назад (`LEAST(..., now)`), считая
+невыполненное обещание отменённым. Это неверно, и вот почему: ничто не
+связывает переданный вызывающим `lease` с `host_gate.min_interval_ms`, а
+схема нарочно допускает, что `min_interval_ms` конкретного хоста разойдётся
+с дефолтом (`gate_upsert` в `_CLAIM_SQL` читает именно
+`host_gate.min_interval_ms`, а не настройку — это ровно тот рычаг, которым
+более поздняя задача будет поднимать интервал в ответ на `RATE_LIMITED`/
+`BOT_PROTECTION`). Хост, которому подняли интервал до пяти минут после
+реального рейт-лимита, получает воркера с более короткой арендой, воркер
+падает по-настоящему — и `reap_expired` при каждом таком таймауте сбрасывает
+ворота обратно в «сейчас можно», обнуляя именно ту защиту, которая нужнее
+всего именно этому хосту. К тому же откат срабатывал и для задач, ушедших в
+DEAD при реанимации, — ослабляя ворота ради задачи, которая больше никогда
+не выполнится. Неотличимый от повисшего запроса упавший воркер обязан
+трактоваться так же, как явный `fail()`: без скидки по воротам хоста. Мы не
+можем отличить упавшего воркера от запроса, который действительно ушёл и
+завис, поэтому считаем, что он ушёл.
 """
 
 from __future__ import annotations
@@ -61,10 +71,25 @@ def backoff_for_attempt(attempts: int) -> timedelta:
 
 
 def _attempts_exhausted(attempts: int, max_attempts: int) -> bool:
-    """Один и тот же порог решает судьбу задачи и в `fail()`, и в
-    `reap_expired()` (решение 7 задачи: «уважать предел попыток так же, как
-    fail») — вынесен в функцию, чтобы эти два места не разошлись."""
+    """Порог, которым `fail()` решает READY или DEAD — читает одну строку,
+    поэтому решение принимается в Python и передаётся в SQL готовым булем.
+
+    `reap_expired()` уважает тот же порог (решение 7 задачи: «так же, как
+    fail»), но обрабатывает пакет строк ОДНИМ `UPDATE` — вызвать эту функцию
+    на каждую строку до применения апдейта означало бы читать их по одной
+    отдельным круговоротом, что противоречит идее пакетной операции.
+    Сравнение `attempts >= max_attempts` поэтому продублировано в SQL как
+    `_ATTEMPTS_EXHAUSTED_SQL` ниже — единая именованная константа вместо
+    инлайна, чтобы при изменении оператора было понятно, что менять оба
+    места."""
     return attempts >= max_attempts
+
+
+# Общий с _attempts_exhausted() порог (settings.task_max_attempts передаётся
+# как :max_attempts в обоих случаях), но не общий код: reap_expired не может
+# вызвать Python-функцию построчно внутри одного пакетного UPDATE. Меняя
+# оператор здесь, поменяйте и в _attempts_exhausted().
+_ATTEMPTS_EXHAUSTED_SQL = "attempts >= :max_attempts"
 
 
 # Кандидаты — без FOR UPDATE (DISTINCT ON несовместим с FOR UPDATE в PostgreSQL).
@@ -110,7 +135,8 @@ _CLAIM_SQL = sa.text(
             worker_id = :worker_id,
             claimed_at = clock_timestamp(),
             lease_until = clock_timestamp() + :lease,
-            attempts = task.attempts + 1
+            attempts = task.attempts + 1,
+            updated_at = clock_timestamp()
         FROM locked
         WHERE task.id = locked.id
         RETURNING task.id, task.kind, task.source_id, task.url_normalized, task.host,
@@ -135,22 +161,15 @@ _CLAIM_SQL = sa.text(
 ).bindparams(sa.bindparam("kinds", expanding=True))
 
 _REAP_SQL = sa.text(
-    """
-    WITH reaped AS (
-        UPDATE task
-        SET status = CASE WHEN attempts >= :max_attempts THEN 'dead' ELSE 'ready' END,
-            worker_id = NULL,
-            claimed_at = NULL,
-            lease_until = NULL
-        WHERE status = 'running' AND lease_until < :now
-        RETURNING id, host
-    ),
-    gate_release AS (
-        UPDATE host_gate
-        SET next_allowed_at = LEAST(next_allowed_at, :now)
-        WHERE host IN (SELECT DISTINCT host FROM reaped WHERE host IS NOT NULL)
-    )
-    SELECT id FROM reaped
+    f"""
+    UPDATE task
+    SET status = CASE WHEN {_ATTEMPTS_EXHAUSTED_SQL} THEN 'dead' ELSE 'ready' END,
+        worker_id = NULL,
+        claimed_at = NULL,
+        lease_until = NULL,
+        updated_at = clock_timestamp()
+    WHERE status = 'running' AND lease_until < :now
+    RETURNING id
     """
 )
 
@@ -164,16 +183,20 @@ _FAIL_UPDATE_SQL = sa.text(
         last_outcome = :outcome,
         worker_id = NULL,
         claimed_at = NULL,
-        lease_until = NULL
+        lease_until = NULL,
+        updated_at = clock_timestamp()
     WHERE id = :id
     """
 )
 
 _EXTEND_LEASE_SQL = sa.text(
-    "UPDATE task SET lease_until = clock_timestamp() + :lease WHERE id = :id AND status = 'running'"
+    "UPDATE task SET lease_until = clock_timestamp() + :lease, updated_at = clock_timestamp() "
+    "WHERE id = :id AND status = 'running'"
 )
 
-_COMPLETE_SQL = sa.text("UPDATE task SET status = 'done', lease_until = NULL WHERE id = :id")
+_COMPLETE_SQL = sa.text(
+    "UPDATE task SET status = 'done', lease_until = NULL, updated_at = clock_timestamp() WHERE id = :id"
+)
 
 
 class PostgresTaskQueue:
