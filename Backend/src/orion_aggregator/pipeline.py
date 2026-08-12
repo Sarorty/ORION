@@ -275,12 +275,22 @@ class Pipeline:
         """
         status = await self._queue.fail(task.id, Outcome.UNKNOWN_FAILURE, None)
         journal = DecisionJournal(session, self._config_snapshot_id)
-        died = status is TaskStatus.DEAD
-        fate = (
-            "попытки исчерпаны, задача переведена в dead и больше не будет выполнена"
-            if died
-            else "задача возвращена в очередь для повторной попытки"
-        )
+        if status is TaskStatus.DEAD:
+            fate = "попытки исчерпаны, задача переведена в dead и больше не будет выполнена"
+        elif status is TaskStatus.READY:
+            fate = "задача возвращена в очередь для повторной попытки"
+        else:
+            # `fail()` отказался трогать задачу: к моменту вызова она была уже
+            # не `running` — аренда истекла и её реанимировал `reap_expired`,
+            # её перехватил другой воркер или она уже завершена (см.
+            # queue/postgres.py, Р-владелец-задачи). Написать здесь
+            # «возвращена в очередь» значило бы соврать журналу, по которому
+            # считаются метрики, — ровно та болезнь предшественника, ради
+            # которой журнал и заведён.
+            fate = (
+                "отказ в очередь не записан: задача уже не принадлежала этому "
+                f"воркеру (статус {status.value})"
+            )
         await journal.record(
             stage=_TASK_STAGES[task.kind],
             outcome=Outcome.UNKNOWN_FAILURE,
