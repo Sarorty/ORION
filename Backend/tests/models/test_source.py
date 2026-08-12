@@ -101,3 +101,28 @@ async def test_unnormalizable_home_url_raises_value_error(session):
             entry_point_url="https://example.com/feed/",
             next_crawl_at=datetime.now(UTC),
         )
+
+
+async def test_unnormalizable_entry_point_url_raises_value_error(session):
+    """Аудит этапа 0, находка 4.1: валидацию имел только `home_url`, хотя
+    запрос уходит по `entry_point_url`. Куратор заводил источник с адресом,
+    который не является адресом, реестр его молча принимал, а падало это
+    позже и в другом месте — в `Downloader.fetch` посреди обработки пачки
+    задач. Проверка на том же месте, что и у `home_url`: ненормализуемый
+    адрес — баг, а не состояние, которое можно сохранить."""
+    with pytest.raises(ValueError, match="notaport"):
+        Source(
+            name="Broken Entry Point",
+            home_url="https://broken-entry-point.example/",
+            type=SourceType.FEED,
+            entry_point_url="http://example.com:notaport/x",
+            next_crawl_at=datetime.now(UTC),
+        )
+
+
+async def test_entry_point_url_is_stored_as_given(session):
+    """Нормализация — функция сравнения, а не адрес запроса (сверка 3.2):
+    валидация обязана ОТКЛОНЯТЬ ненормализуемое, но не переписывать то, что
+    прошло, — в сеть уходит именно исходная форма."""
+    source = await make_source(session, entry_point_url="https://unit42.example/feed/?ref=rss")
+    assert source.entry_point_url == "https://unit42.example/feed/?ref=rss"

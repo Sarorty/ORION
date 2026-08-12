@@ -108,3 +108,45 @@ async def test_read_timeout_maps_to_timeout(make_downloader) -> None:
     downloader = make_downloader(handler)
     result = await downloader.fetch("https://a.example/slow-to-respond")
     assert result.outcome is Outcome.TIMEOUT
+
+
+async def test_an_unparsable_port_does_not_escape_as_an_exception(make_downloader) -> None:
+    """Аудит этапа 0, находка 4.1 (перепроверено прогоном — заявленной в
+    аудите таблицы адресов не существует, реальная поверхность узкая).
+
+    `httpx.InvalidURL` — НЕ подкласс `httpx.RequestError`, поэтому ни одна из
+    веток перехвата `Downloader.fetch` его не видела, и исключение уходило
+    наружу — в `Pipeline.run_once`, где до правки убивало всю пачку задач.
+    Из шестнадцати проверенных кривых адресов наружу уходят ровно два: с
+    нечитаемым портом (здесь) и с незакрытой скобкой IPv6 (тест ниже);
+    остальные (`'не адрес вовсе'`, `'http://exa mple.com/x'`, `'ftp://…'`,
+    пустая строка) уже давали корректный `source_unreachable`.
+
+    Исход — группа «взять не удалось», а не «извлечь не удалось»: адрес,
+    который не является адресом, — это ровно то, при чём мы до источника не
+    дошли, и остальные шесть кривых адресов дают тот же самый исход. Ошибка
+    при этом остаётся ВИДИМОЙ (правило `fetching/classify.py`): публикация не
+    создаётся, адрес берётся на следующем обходе, отказ записан в журнал.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - не вызывается
+        raise AssertionError("до транспорта дело не доходит: адрес не разбирается")
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("http://example.com:notaport/x")
+    assert result.outcome is Outcome.SOURCE_UNREACHABLE
+    assert result.blob is None
+    assert result.status_code is None
+
+
+async def test_an_unclosed_ipv6_bracket_does_not_escape_as_an_exception(make_downloader) -> None:
+    """Второй из двух реально роняющих адресов: `httpx` разбирает остаток
+    `::1/x` как порт и бросает тот же `httpx.InvalidURL: Invalid port`."""
+
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - не вызывается
+        raise AssertionError("до транспорта дело не доходит: адрес не разбирается")
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("http://[::1/x")
+    assert result.outcome is Outcome.SOURCE_UNREACHABLE
+    assert result.blob is None
