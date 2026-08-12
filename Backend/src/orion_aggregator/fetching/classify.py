@@ -445,28 +445,54 @@ def _parse_html(body: bytes, encoding: str) -> lxml.etree._Element | None:
         return None
 
 
-def _element_text(tree: lxml.etree._Element, path: str) -> str:
-    """Текст первого узла по пути, в нижнем регистре.
+def _element_captions(tree: lxml.etree._Element, path: str) -> tuple[str, ...]:
+    """Текст первого узла по пути, в нижнем регистре, в ДВУХ формах склейки
+    кусков `itertext()` — без разделителя и через пробел.
 
     `.find(path)`, а не `.xpath(path)`: `xpath()` в заглушках lxml
     типизирован широким объединением (`_XPathObject` — может быть узлом,
     строкой, числом...), на котором дальнейшая работа с текстом статически
     не разрешается. `find()` даёт однозначно `_Element | None`.
 
-    `"".join(element.itertext())`, а не `.text` и не `.text_content()`:
-    первый отдаёт текст только ДО первого вложенного узла, второй
-    существует лишь у `lxml.html.HtmlElement` в рантайме, тогда как
-    `.find()` типизирован базовым `_Element` (lxml.etree). Заглушки
-    типизируют `itertext()` как `Iterator[str | bytes]` — на практике для
-    `lxml.html.fromstring(str)` всегда `str`, но статически это не
-    гарантировано."""
+    `element.itertext()`, а не `.text` и не `.text_content()`: первый отдаёт
+    текст только ДО первого вложенного узла, второй существует лишь у
+    `lxml.html.HtmlElement` в рантайме, тогда как `.find()` типизирован
+    базовым `_Element` (lxml.etree). Заглушки типизируют `itertext()` как
+    `Iterator[str | bytes]` — на практике для `lxml.html.fromstring(str)`
+    всегда `str`, но статически это не гарантировано.
+
+    ФОРМ ДВЕ, потому что ни одна из них по отдельности не годится, и
+    промахи у них в РАЗНЫХ популяциях — обе воспроизведены прогоном:
+
+    * склейка без разделителя рвёт токен. Текстовые узлы, разделённые
+      разметкой без собственных пробелов, слипаются в одно слово, и граница
+      `\\b` не срабатывает: `<h1>404<br>Not Found</h1>` даёт `404not
+      found`, `<span>Just a</span><span>moment...</span>` — `just
+      amoment...`. Оба уходили в терминальный `ACCEPTED`;
+    * склейка пробелом чинит ровно это и ломает соседнее: слипшееся имя
+      сайта перестаёт быть ОДНИМ токеном. `404 Not Found |
+      <span>Cyber</span>…<span>Portal</span>` сейчас даёт остаток
+      `cyberthreatintelligenceonlineportal` — без пробелов, а значит имя
+      сайта при любой длине (`_remainder_is_a_site_name`); пробельная
+      склейка превращает его в многословный остаток в 39 символов, длиннее
+      `_MARKER_REMAINDER_MAX_CHARS`, маркер не засчитывается, и заглушка
+      уходит в тот же терминальный `ACCEPTED`.
+
+    Поэтому считаются ОБЕ, и маркер признаётся, если нашёлся в ЛЮБОЙ
+    (`_marker_is_the_caption` — это `any` по подписям). Направление у такого
+    сложения одно и оно дешёвое: лишняя форма способна только ДОБАВИТЬ
+    отказ, но никогда не отменить уже найденный маркер.
+
+    Дублирующая форма отбрасывается: у подписи без разметки внутри — то
+    есть у подавляющего большинства — обе склейки совпадают."""
     element = tree.find(path)
     if element is None:
-        return ""
-    return "".join(
+        return ()
+    parts = [
         part if isinstance(part, str) else part.decode("utf-8", errors="replace")
         for part in element.itertext()
-    ).lower()
+    ]
+    return tuple(dict.fromkeys(joiner.join(parts).lower() for joiner in ("", " ")))
 
 
 def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
@@ -484,12 +510,15 @@ def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
 
     Подписи не склеиваются в одну строку: остаток меряется в пределах
     одной подписи, а склейка `<title>` и `<h1>` делала бы остаток каждой
-    из них равным длине другой."""
+    из них равным длине другой.
+
+    Каждая подпись может дать ДВЕ строки — две формы склейки кусков текста,
+    см. `_element_captions`."""
     tree = _parse_html(body, _body_encoding(headers, body))
     if tree is None:
         return ()
-    captions = (_element_text(tree, ".//title"), _element_text(tree, ".//h1"))
-    return tuple(caption for caption in captions if caption)
+    captions = _element_captions(tree, ".//title") + _element_captions(tree, ".//h1")
+    return tuple(caption for caption in captions if caption.strip())
 
 
 def _plain_text_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:

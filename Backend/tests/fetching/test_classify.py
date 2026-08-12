@@ -982,3 +982,67 @@ def test_text_plain_not_found_stub_stays_page_not_found() -> None:
     for lead in ("404 Not Found", "Страница не найдена"):
         body = (lead + _TEXT_TAIL).encode()
         assert classify_body(200, _TEXT, body) is Outcome.PAGE_NOT_FOUND
+
+
+# --- Аудит этапа 0, находка 1.1: разметка внутри подписи рвёт токен ---
+
+
+def test_a_marker_split_by_a_line_break_inside_the_heading_is_page_not_found() -> None:
+    """Куски `itertext()` склеивались ПУСТОЙ строкой, поэтому текстовые узлы,
+    разделённые разметкой без собственных пробелов, слипались в один токен
+    (`404not found`) и граница `\\b` не срабатывала. Заглушка, у которой
+    вёрстка переносит вторую половину диагноза на новую строку, уходила в
+    терминальный `ACCEPTED`."""
+    body = _html_page("Портал", heading="404<br>Not Found")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_marker_split_by_nested_elements_is_page_not_found() -> None:
+    """Тот же механизм на вложенных элементах — обычная вёрстка страницы
+    ошибки, где половинки диагноза стилизуются по-разному."""
+    body = _html_page("Портал", heading="<span>404</span><span>Not Found</span>")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_bot_protection_marker_split_by_nested_elements_is_bot_protection() -> None:
+    """Разрыв токена бьёт и по защите от роботов — то есть по семейству, у
+    которого цена пропуска выше."""
+    body = _html_page("Портал", heading="<span>Just a</span><span>moment...</span>")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+_GLUED_SITE_NAME = (
+    "<span>Cyber</span><span>Threat</span><span>Intelligence</span>"
+    "<span>Online</span><span>Portal</span>"
+)
+"""Имя сайта, разложенное вёрсткой по элементам. Склейкой без разделителя
+оно даёт ОДИН токен-домен (`cyberthreatintelligenceonlineportal`, 35
+символов без пробелов — имя сайта при любой длине), склейкой пробелом —
+многословный остаток в 39 символов, то есть длиннее
+`_MARKER_REMAINDER_MAX_CHARS`."""
+
+
+def test_a_stub_with_a_glued_site_name_stays_page_not_found() -> None:
+    """Контроль в дорогую сторону, ради которого подпись считается ОБОИМИ
+    способами, а не одним только пробельным: замена склейки на пробельную
+    чинит разрыв токена, но вносит свой класс промахов — слипшееся имя
+    сайта перестаёт быть одним токеном, остаток превышает порог, и заглушка
+    уходит в терминальный `ACCEPTED`. Маркер засчитывается, если нашёлся в
+    ЛЮБОЙ из двух форм, поэтому обе популяции закрыты сразу."""
+    body = _html_page("Портал", heading=f"404 Not Found | {_GLUED_SITE_NAME}")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_an_interstitial_with_a_glued_site_name_stays_bot_protection() -> None:
+    """Тот же контроль для семейства защиты от роботов."""
+    body = _html_page("Портал", heading=f"{_GLUED_SITE_NAME} | Just a moment...")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_an_article_whose_heading_is_split_by_markup_is_still_accepted() -> None:
+    """Обратная сторона обеих форм: вёрстка внутри заголовка настоящей
+    статьи не создаёт маркера ни в склеенной, ни в пробельной форме —
+    маркер там внутри фразы, а не на краю сегмента."""
+    heading = "Abusing HTTP <code>404</code> responses for command and control"
+    body = _html_page("Портал", heading=heading, paragraphs=8)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
