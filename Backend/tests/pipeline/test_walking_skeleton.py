@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import func, select
 
 from orion_aggregator.domain.outcomes import Outcome
@@ -19,6 +20,8 @@ from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
+from orion_aggregator.models.task import Task
+from orion_aggregator.queue.protocol import TaskKind, TaskStatus
 
 pytestmark = pytest.mark.asyncio
 
@@ -42,6 +45,18 @@ async def test_one_source_goes_through_the_whole_pipeline(session, queue, pipeli
     publications = await _all_publications(session)
     assert len(publications) == 3
     assert all(p.content_sha256 for p in publications)
+
+    # Аудит этапа 0, находка 7.3: `complete()` можно было заставить писать
+    # `status='dead'` или `'failed'` вместо `'done'`, и весь набор оставался
+    # зелёным — ни один тест не читал статус задачи после `run_once`. Статус
+    # задачи — это ровно то, чем очередь отчитывается о проделанной работе:
+    # `dead` вместо `done` означал бы, что успешно обработанные задачи
+    # считаются мёртвыми, а цикл `while n := await run_once(...)` этого не
+    # видит, потому что задача из очереди в любом случае уходит.
+    tasks = await session.execute(select(Task.status))
+    statuses = list(tasks.scalars().all())
+    assert len(statuses) == 4  # одна COLLECT_LIST плюс три FETCH_PAGE
+    assert set(statuses) == {TaskStatus.DONE}
 
 
 async def test_every_step_writes_a_typed_outcome_to_the_journal(session, pipeline, source):
@@ -189,10 +204,16 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     записью в хранилище и коммитом строк БД.
 
     Падение здесь настоящее: `blob_store.armed=True` заставляет обёртку
-    хранилища (`_CrashOnceBlobStore`, см. `conftest.py`) реально записать
+    хранилища (`_CrashingBlobStore`, см. `conftest.py`) реально записать
     содержимое на диск и ТОЛЬКО ПОСЛЕ ЭТОГО бросить `RuntimeError` — само
     исключение рождается внутри `Downloader.fetch`, вызванного из
     `Pipeline._process_fetch_page`, а не подменяется отключённым no-op'ом.
+
+    Обработка исключения изменилась вместе с правкой находки 4.2 аудита:
+    `run_once` больше не выпускает его наружу и не бросает пачку, а
+    возвращает упавшую задачу в очередь через `fail()`. Проверяемое
+    свойство при этом то же самое и проверяется тем же способом — строка
+    `fetch` на один адрес обязана остаться ровно одна.
     """
     await pipeline.enqueue_source(source)
     # COLLECT_LIST: пишет 3 RawItem, ставит 3 FETCH_PAGE. Хранилище пока не
@@ -201,25 +222,55 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     assert first == 1
 
     blob_store.armed = True
-    with pytest.raises(RuntimeError, match="симулированное падение"):
-        await pipeline.run_once("w1")
+    # Ровно одна задача за вызов: все три статьи на одном хосте, а claim()
+    # выдаёт не больше одной задачи на хост (`DISTINCT ON (host)`).
+    assert await pipeline.run_once("w1") == 1
     # Обёртка срабатывает один раз и сама себя разоружает — следующая
     # попытка записи того же (или любого другого) содержимого обязана
     # пройти без исключения.
     assert blob_store.armed is False
 
     # Аренда, выданная claim() внутри упавшего run_once(), закоммичена
-    # НЕЗАВИСИМО от обработки (см. докстринг pipeline.py) — задача реально
-    # висит в RUNNING, а не тихо вернулась в READY через откат целиком.
-    # `now` — заведомо в будущем относительно аренды, чтобы не зависеть от
-    # реального хода часов теста.
+    # НЕЗАВИСИМО от обработки (см. докстринг pipeline.py): откат обработки
+    # НЕ откатывает сам факт выдачи, поэтому сожжённая попытка остаётся
+    # сожжённой (attempts=1), а не обнуляется вместе с записями задачи.
+    crashed = await session.execute(
+        # Единственная задача статьи, которую вообще выдавали: две остальные
+        # ещё ни разу не захватывались (attempts=0) — ворота хоста отдают не
+        # больше одной задачи на хост за вызов.
+        select(Task)
+        .where(Task.kind == TaskKind.FETCH_PAGE, Task.attempts > 0)
+        .execution_options(populate_existing=True)
+    )
+    crashed_task = crashed.scalar_one()
+    assert crashed_task.attempts == 1
+    assert crashed_task.last_outcome == Outcome.UNKNOWN_FAILURE
+    # В RUNNING задача больше не висит: до правки 4.2 её оттуда доставал
+    # только `reap_expired` по истечении аренды, и до тех пор она была
+    # неотличима от задачи по-настоящему умершего воркера. Реанимация по
+    # истёкшей аренде осталась ровно для этого случая — настоящей смерти
+    # процесса (`tests/queue/test_postgres_queue.py`), а не для исключения
+    # внутри обработки.
+    assert crashed_task.status == TaskStatus.READY
     far_future = datetime.now(UTC) + timedelta(seconds=settings.task_lease_s + 3600)
-    reaped = await queue.reap_expired(far_future)
-    assert reaped == 1  # именно упавшая задача, и только она
+    assert await queue.reap_expired(far_future) == 0
 
+    # Бэкофф после отказа отодвинул `run_after` на минуту вперёд — двигаем
+    # его обратно, чтобы не ждать реального времени: тест про повторное
+    # скачивание, а не про длительность паузы.
+    await session.execute(
+        sa.update(Task)
+        .where(Task.status == TaskStatus.READY)
+        .values(run_after=sa.func.clock_timestamp())
+    )
     processed = 0
     while n := await pipeline.run_once("w2"):
         processed += n
+        await session.execute(
+            sa.update(Task)
+            .where(Task.status == TaskStatus.READY)
+            .values(run_after=sa.func.clock_timestamp())
+        )
     assert processed >= 1
 
     # Число строк fetch НА ОДИН url_normalized остаётся 1 — для ВСЕХ

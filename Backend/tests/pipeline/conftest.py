@@ -209,19 +209,33 @@ def settings() -> Settings:
 
 
 @dataclass
-class _CrashOnceBlobStore:
-    """Обёртка над реальным `BlobStore`: `put()` пишет содержимое
-    ПО-НАСТОЯЩЕМУ (файл физически попадает на диск), а если `armed`
-    выставлен, сразу вслед за этим бросает исключение и сам себя
-    разоружает. Это и есть «настоящее падение посреди обработки» из
+class _CrashingBlobStore:
+    """Обёртка над реальным `BlobStore` с двумя независимыми способами
+    уронить обработку.
+
+    `armed` — падение ОДИН раз: `put()` пишет содержимое ПО-НАСТОЯЩЕМУ (файл
+    физически попадает на диск), а сразу вслед за этим бросает исключение и
+    сам себя разоружает. Это и есть «настоящее падение посреди обработки» из
     решения 8 задачи — не заглушка без действия: содержимое к моменту
-    исключения уже лежит в хранилище, только строки БД ещё не
-    закоммичены."""
+    исключения уже лежит в хранилище, только строки БД ещё не закоммичены.
+
+    `poison_marker` — падение ПОВТОРЯЕМОЕ: `put()` бросает `OSError` на
+    каждом содержимом, где встречается маркер, и не разоружается никогда.
+    Одноразового падения для аудитовой находки 4.2 недостаточно: отравленная
+    задача обязана падать на КАЖДОМ обходе, иначе она проходит со второй
+    попытки и «хвост пачки» не успевает состариться до `dead`. `OSError`, а
+    не `ValueError`: ошибка файловой системы в хранилище — ровно тот класс
+    настоящего бага, о котором говорит находка, и она не должна случайно
+    попасть под перехват `ValueError` в `Downloader.fetch` (находка 4.1).
+    """
 
     inner: BlobStore
     armed: bool = False
+    poison_marker: bytes | None = None
 
     async def put(self, content: bytes) -> BlobRef:
+        if self.poison_marker is not None and self.poison_marker in content:
+            raise OSError("симулированный отказ файловой системы при записи blob")
         ref = await self.inner.put(content)
         if self.armed:
             self.armed = False
@@ -239,13 +253,13 @@ class _CrashOnceBlobStore:
 
 
 @pytest.fixture
-def blob_store(tmp_path: Path) -> _CrashOnceBlobStore:
-    return _CrashOnceBlobStore(FilesystemBlobStore(tmp_path))
+def blob_store(tmp_path: Path) -> _CrashingBlobStore:
+    return _CrashingBlobStore(FilesystemBlobStore(tmp_path))
 
 
 @pytest_asyncio.fixture
 async def downloader(
-    http_client: httpx.AsyncClient, settings: Settings, blob_store: _CrashOnceBlobStore
+    http_client: httpx.AsyncClient, settings: Settings, blob_store: _CrashingBlobStore
 ) -> Downloader:
     return Downloader(http_client, settings, blob_store)
 
@@ -290,7 +304,7 @@ def pipeline_session_factory(session: AsyncSession) -> Callable[[], SessionConte
 def pipeline(
     pipeline_session_factory: Callable[[], SessionContext],
     queue: PostgresTaskQueue,
-    blob_store: _CrashOnceBlobStore,
+    blob_store: _CrashingBlobStore,
     downloader: Downloader,
     config_snapshot_id: int,
     settings: Settings,

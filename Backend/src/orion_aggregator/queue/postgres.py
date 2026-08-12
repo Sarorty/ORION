@@ -225,6 +225,7 @@ _FAIL_UPDATE_SQL = sa.text(
         lease_until = NULL,
         updated_at = clock_timestamp()
     WHERE id = :id
+    RETURNING status
     """
 )
 
@@ -296,12 +297,29 @@ class PostgresTaskQueue:
 
     async def fail(
         self, task_id: uuid.UUID, outcome: Outcome, retry_after: timedelta | None
-    ) -> None:
+    ) -> TaskStatus:
+        """Возвращает статус, В КОТОРОМ задача оказалась: READY (будет
+        повторена) или DEAD (попытки исчерпаны).
+
+        Возврат статуса добавлен вместе с правкой находки 4.2 аудита и нужен
+        ровно одному вызывающему — `Pipeline.run_once`, который обязан
+        записать в журнал решений ПРИЧИНУ СМЕРТИ задачи. Иначе переход в
+        `dead` не оставляет следа нигде, кроме `task.status`, который не
+        читает ни одна строка рабочего кода вне этого модуля: задача
+        исчезает из обработки навсегда и молча. Порог попыток при этом
+        остаётся здесь, в очереди, — вызывающий не пересчитывает его сам
+        (иначе `task_max_attempts` сравнивался бы в двух местах и мог бы
+        разъехаться), а узнаёт ответ у того, кто его применил.
+
+        Статус читается из `RETURNING`, а не берётся из локальной переменной
+        `dead`: возвращается то, что реально записано в строку, а не то, что
+        мы собирались записать.
+        """
         current = await self._session.execute(_FAIL_READ_ATTEMPTS_SQL, {"id": task_id})
         attempts: int = current.scalar_one()
         dead = _attempts_exhausted(attempts, self._settings.task_max_attempts)
         delay = retry_after if retry_after is not None else backoff_for_attempt(attempts)
-        await self._session.execute(
+        updated = await self._session.execute(
             _FAIL_UPDATE_SQL,
             {
                 "status": TaskStatus.DEAD.value if dead else TaskStatus.READY.value,
@@ -311,6 +329,7 @@ class PostgresTaskQueue:
                 "id": task_id,
             },
         )
+        return TaskStatus(updated.scalar_one())
 
     async def extend_lease(self, task_id: uuid.UUID, lease: timedelta) -> None:
         await self._session.execute(_EXTEND_LEASE_SQL, {"id": task_id, "lease": lease})

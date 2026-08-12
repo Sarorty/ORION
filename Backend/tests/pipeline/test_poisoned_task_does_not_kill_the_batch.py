@@ -1,0 +1,242 @@
+"""Аудит этапа 0, находка 4.2: одна упавшая задача убивала хвост пачки.
+
+`run_once` захватывает пачку (`_CLAIM_BATCH_SIZE = 8`) и обрабатывает задачи
+одну за другой. При исключении внутри обработки он делал `rollback` и
+`raise`: задачи, стоявшие в пачке ДО отравленной, уже закоммичены и не
+страдают, а задачи ПОСЛЕ не обрабатываются вовсе — хотя `claim()` уже сжёг
+им попытку.
+
+Прогон до правки (5 задач на 5 хостах, отравлена вторая):
+
+    после одного run_once:  t1 done, t2..t5 running attempts=1,
+                            строк fetch = 1, decision = 1, публикаций = 1
+    после 7 раундов:        t2..t5 status=dead attempts=5 last_outcome=None,
+                            строк fetch по-прежнему 1
+
+`run_after` при этом не сдвигался ни разу (`fail()` не вызывался вообще),
+поэтому порядок выдачи от раунда к раунду один и тот же и отравленная задача
+каждый раз оказывается впереди — хвост стареет детерминированно.
+
+ПОЧЕМУ ЭТО ДОРОГО. У хвоста не остаётся ни строки `fetch`, ни записи в
+журнале решений, ни публикации: четыре страницы теряются, не оставив следа
+нигде, кроме `task.status`, который не читает ни одна строка рабочего кода
+вне `queue/postgres.py`. Значит потерянное не входит НИ В ЧИСЛИТЕЛЬ, НИ В
+ЗНАМЕНАТЕЛЬ приёмочных метрик: выборка, на которой считается вердикт
+приёмки, становится выжившей, и метрика улучшается ровно тем, что мы
+потеряли материал. Это та же по устройству молчаливая потеря, против которой
+написано правило `fetching/classify.py` («при сомнении выбирай видимый
+отказ») — отказ обязан быть виден в журнале и метриках, а не только в
+статусе строки очереди.
+
+Отравление здесь настоящее и ПОВТОРЯЕМОЕ: `blob_store.poison_marker`
+заставляет хранилище бросать `OSError` на каждой попытке записать тело
+отравленной ленты (см. `_CrashingBlobStore` в `conftest.py`). Сетевые отказы
+триггером быть не могут — `Downloader` превращает их в типизированные
+исходы, а не в исключения.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import select
+
+from orion_aggregator.config import Settings
+from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
+from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.models.decision import Decision
+from orion_aggregator.models.fetch import Fetch
+from orion_aggregator.models.publication import Publication
+from orion_aggregator.models.source import Source
+from orion_aggregator.models.task import Task
+from orion_aggregator.queue.protocol import TaskKind, TaskStatus
+
+from .conftest import _load_fixture, _Route
+
+pytestmark = pytest.mark.asyncio
+
+_HTML = "text/html; charset=utf-8"
+_ATOM = "application/atom+xml; charset=utf-8"
+
+_POISON_MARKER = b"OTRAVLENNAYA-LENTA"
+"""Маркер, по которому хранилище отказывает. Стоит в `<title>` ленты
+отравленного источника и больше нигде — ленты остальных источников
+записываются как обычно."""
+
+
+def _feed(host: str, *, poisoned: bool = False) -> bytes:
+    title = _POISON_MARKER.decode() if poisoned else f"Лента {host}"
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        f"<title>{title}</title>"
+        f"<id>https://{host}/feed/</id>"
+        "<updated>2026-08-01T12:00:00Z</updated>"
+        "<entry>"
+        f"<title>Статья {host}</title>"
+        f'<link href="https://{host}/article/" rel="alternate"/>'
+        f"<id>https://{host}/article/</id>"
+        "<published>2026-08-01T09:00:00Z</published>"
+        "</entry>"
+        "</feed>"
+    ).encode()
+
+
+async def _host_source(session, host: str) -> Source:
+    """Источник на СВОЁМ хосте: `claim()` выдаёт не больше одной задачи на
+    хост за вызов (`DISTINCT ON (host)`), поэтому пачка из пяти задач
+    возможна только на пяти разных хостах."""
+    source = Source(
+        name=f"Источник {host}",
+        home_url=f"https://{host}/",
+        type=SourceType.FEED,
+        entry_point_url=f"https://{host}/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(source)
+    await session.flush()
+    return source
+
+
+async def _batch_of_five(session, http_routes, blob_store, poisoned_index: int) -> list[Source]:
+    """Пять источников на пяти хостах; у источника с номером `poisoned_index`
+    (считая с нуля) лента отравлена. Возвращает источники в том порядке, в
+    котором они поставлены в очередь."""
+    sources: list[Source] = []
+    for number in range(5):
+        host = f"h{number + 1}.example"
+        poisoned = number == poisoned_index
+        http_routes[f"https://{host}/feed/"] = _Route(
+            200, _ATOM, body=_feed(host, poisoned=poisoned)
+        )
+        http_routes[f"https://{host}/article/"] = _Route(
+            200, _HTML, body=_load_fixture("unit42_article_1.html")
+        )
+        sources.append(await _host_source(session, host))
+    blob_store.poison_marker = _POISON_MARKER
+    return sources
+
+
+async def _collect_task(session, source: Source) -> Task:
+    row = await session.execute(
+        select(Task)
+        .where(Task.source_id == source.id, Task.kind == TaskKind.COLLECT_LIST)
+        .execution_options(populate_existing=True)
+    )
+    return row.scalar_one()
+
+
+async def _decisions_of(session, source: Source) -> list[Decision]:
+    rows = await session.execute(select(Decision).where(Decision.source_id == source.id))
+    return list(rows.scalars().all())
+
+
+async def test_a_poisoned_task_does_not_kill_the_rest_of_the_batch(
+    session, pipeline, http_routes, blob_store
+):
+    """Хвост пачки обязан быть обработан, а не потерян молча."""
+    sources = await _batch_of_five(session, http_routes, blob_store, poisoned_index=1)
+    poisoned = sources[1]
+    healthy = [s for s in sources if s is not poisoned]
+
+    for source in sources:
+        await pipeline.enqueue_source(source)
+
+    # Одна пачка — все пять задач: пять хостов, `_CLAIM_BATCH_SIZE = 8`.
+    # До правки этот вызов бросал OSError отравленной задачи наружу.
+    processed = await pipeline.run_once("w1")
+    assert processed == 5
+
+    while await pipeline.run_once("w1"):
+        pass
+
+    # Хвост дошёл до полки: четыре здоровых источника дали по публикации.
+    publications = await session.execute(select(Publication))
+    assert {p.source_id for p in publications.scalars().all()} == {s.id for s in healthy}
+
+    # У каждого здорового источника есть строки слоя загрузок (лента и
+    # статья) и записи в журнале — то, чего у хвоста не было вовсе.
+    for source in healthy:
+        fetches = await session.execute(select(Fetch).where(Fetch.source_id == source.id))
+        assert len(list(fetches.scalars().all())) == 2
+        assert await _decisions_of(session, source)
+
+    # У отравленного источника — ни строки загрузки (исключение случилось
+    # раньше, чем она пишется), ни публикации.
+    poisoned_fetches = await session.execute(select(Fetch).where(Fetch.source_id == poisoned.id))
+    assert list(poisoned_fetches.scalars().all()) == []
+
+
+async def test_a_failed_task_records_its_outcome_and_returns_to_the_queue(
+    session, pipeline, http_routes, blob_store
+):
+    """Аудит, находка 7.4: `fail()` можно было заставить не писать
+    `last_outcome`, и ни один тест этого не замечал (grep по `tests/` давал
+    ноль вхождений). После правки 4.2 у `fail()` появился рабочий
+    вызывающий, и `last_outcome` стал ЕДИНСТВЕННЫМ местом, где хранится
+    причина отказа: `task.last_error` сигнатурой `fail()` не принимается
+    вовсе.
+
+    Заодно проверяется вторая половина: задача не остаётся висеть в
+    `running` до истечения аренды, а возвращается в очередь с отложенным
+    `run_after` (экспоненциальный бэкофф), пока не исчерпаны попытки.
+    """
+    sources = await _batch_of_five(session, http_routes, blob_store, poisoned_index=1)
+    for source in sources:
+        await pipeline.enqueue_source(source)
+
+    before = datetime.now(UTC)
+    await pipeline.run_once("w1")
+
+    task = await _collect_task(session, sources[1])
+    assert task.status == TaskStatus.READY
+    assert task.attempts == 1
+    assert task.last_outcome == Outcome.UNKNOWN_FAILURE
+    assert task.run_after > before  # бэкофф, а не немедленный повтор
+
+
+async def test_a_task_that_dies_writes_the_reason_to_the_journal(
+    session, pipeline, http_routes, blob_store, settings: Settings
+):
+    """Вторая половина находки 4.2: переход в `dead` не писал решения нигде.
+
+    Задача, исчерпавшая попытки, исчезала из обработки навсегда, и причина
+    её смерти не оставалась ни в журнале решений, ни в метриках — только в
+    `task.status`, который не читает ни одна строка рабочего кода вне
+    `queue/postgres.py`. Здесь проверяется, что смерть задачи — событие
+    ВИДИМОЕ: типизированный исход, непустая причина и признак смерти в
+    `details`.
+    """
+    sources = await _batch_of_five(session, http_routes, blob_store, poisoned_index=0)
+    poisoned = sources[0]
+    await pipeline.enqueue_source(poisoned)
+
+    for _ in range(settings.task_max_attempts):
+        assert await pipeline.run_once("w1") == 1
+        # Время идёт: бэкофф, выставленный `fail()`, отодвигает `run_after` на
+        # минуту вперёд, и следующий `claim()` иначе не нашёл бы задачу
+        # готовой. Двигаем именно `run_after`, а не системные часы.
+        await session.execute(
+            sa.update(Task)
+            .where(Task.status == TaskStatus.READY)
+            .values(run_after=sa.func.clock_timestamp())
+        )
+        await session.commit()
+
+    task = await _collect_task(session, poisoned)
+    assert task.status == TaskStatus.DEAD
+    assert task.attempts == settings.task_max_attempts
+
+    deaths = [
+        d for d in await _decisions_of(session, poisoned) if d.details.get("task_status") == "dead"
+    ]
+    assert len(deaths) == 1
+    death = deaths[0]
+    assert death.outcome == Outcome.UNKNOWN_FAILURE
+    assert death.outcome_group == OutcomeGroup.EXTRACT_FAILED
+    assert death.stage == "collect"
+    assert death.reason.strip()
+    assert death.details["attempts"] == settings.task_max_attempts
+    assert str(task.id) == death.details["task_id"]

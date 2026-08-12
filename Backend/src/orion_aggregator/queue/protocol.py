@@ -95,9 +95,15 @@ class TaskQueue(Protocol):
 
     async def complete(self, task_id: uuid.UUID) -> None: ...
 
+    # Возвращает статус, в котором задача оказалась: READY (будет повторена)
+    # или DEAD (попытки исчерпаны). Блок Interfaces задачи 6 объявляет
+    # `fail(task_id, outcome, retry_after)` — набор параметров не изменился;
+    # добавлен только ответ, без которого вызывающий не может отличить
+    # отложенный повтор от смерти задачи и записать причину смерти в журнал
+    # решений (аудит этапа 0, находка 4.2).
     async def fail(
         self, task_id: uuid.UUID, outcome: Outcome, retry_after: timedelta | None
-    ) -> None: ...
+    ) -> TaskStatus: ...
 
     async def extend_lease(self, task_id: uuid.UUID, lease: timedelta) -> None: ...
 
