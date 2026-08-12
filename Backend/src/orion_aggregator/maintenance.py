@@ -61,12 +61,17 @@ _Done = TypeVar("_Done")
 
 
 class CrawlScheduler(Protocol):
-    """Планировщик обхода — задача 6. Здесь объявлена ровно та его часть,
-    которой пользуется такт обслуживания; до задачи 6 `Maintenance`
-    конструируется с `scheduler=None`, и шаг пропускается целиком."""
+    """Планировщик обхода (`scheduler.CrawlScheduler`). Здесь объявлена ровно
+    та его часть, которой пользуется такт обслуживания, — протоколом, а не
+    импортом: обслуживанию нужен один метод, и знать про очередь, журнал и
+    реестр источников, из которых планировщик собран, оно не обязано.
+
+    `scheduler=None` остаётся законным значением: тесты такта, которым
+    планирование мешает, конструируют обслуживание без него, и шаг
+    пропускается целиком."""
 
     async def schedule_due(
-        self, session: AsyncSession, now: datetime, limit: int
+        self, session: AsyncSession, *, now: datetime, limit: int
     ) -> Sequence[object]: ...
 
 
@@ -162,7 +167,7 @@ class Maintenance:
             self._reap_at = now
             requeued, dead = await self._in_own_transaction("сторож аренды", self._reap, (0, 0))
         if self._scheduler is not None and (
-            force or self._is_due(self._scheduler_at, now, self.settings.maintenance_interval_s)
+            force or self._is_due(self._scheduler_at, now, self.settings.scheduler_interval_s)
         ):
             self._scheduler_at = now
             scheduled = await self._in_own_transaction("планировщик обхода", self._schedule, 0)
@@ -255,10 +260,22 @@ class Maintenance:
         return result.requeued, len(result.dead)
 
     async def _schedule(self, session: AsyncSession) -> int:
-        """Постановка задач обхода по расписанию — задача 6. До неё
-        `self._scheduler` всегда `None`, и сюда управление не доходит."""
+        """Постановка задач обхода по расписанию (`scheduler.CrawlScheduler`).
+
+        Своя транзакция и свой перехват — по общему правилу такта, и здесь оно
+        особенно существенно: отбор источников и постановка их задач обязаны
+        стать фактом ВМЕСТЕ (продвинутый срок без задачи теряет обход на целый
+        интервал), а упавшая постановка обязана откатить продвижение срока, но
+        не должна ни ронять воркера, ни отменять работу соседних дел такта.
+
+        Возвращается ЧИСЛО ОТОБРАННЫХ источников, включая те, чья постановка
+        пропущена по Р4 (живая задача уже стоит): и в том, и в другом случае
+        источник взят этим тактом и его срок продвинут, а различает эти два
+        случая `ScheduledCrawl.task_id` — знание планировщика, которое такту
+        обслуживания не принадлежит (у него на руках `Sequence[object]`).
+        """
         assert self._scheduler is not None
         scheduled = await self._scheduler.schedule_due(
-            session, datetime.now(UTC), self.settings.worker_batch_size
+            session, now=datetime.now(UTC), limit=self.settings.scheduler_batch_size
         )
         return len(scheduled)

@@ -45,11 +45,12 @@ from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.db.session import make_engine, make_sessionmaker
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
-from orion_aggregator.journal import ConfigSnapshotRegistry
+from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal
 from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.pipeline import LeaseHolder, Pipeline, RoundResult, SessionContext
 from orion_aggregator.queue.postgres import PostgresTaskQueue
 from orion_aggregator.queue.protocol import TaskQueue
+from orion_aggregator.scheduler import CrawlScheduler
 from orion_aggregator.storage.filesystem import FilesystemBlobStore
 
 logger = logging.getLogger(__name__)
@@ -392,8 +393,20 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 settings,
                 lease_keeper=lease_keeper,
             )
+            # Планировщик обхода собирается ЗДЕСЬ и передаётся обслуживанию:
+            # пока на его месте стоял `None`, задачи в очередь ставили только
+            # тест и `Pipeline.enqueue_source` — то есть в проде обход по
+            # расписанию не начинался никогда. Фабрики те же, что у конвейера:
+            # очередь и журнал строятся из сессии, которую откроет такт
+            # обслуживания, и попадают в ту же транзакцию, что и продвижение
+            # `next_crawl_at`.
+            scheduler = CrawlScheduler(
+                queue_factory,
+                lambda session: DecisionJournal(session, config_snapshot_id),
+                settings,
+            )
             maintenance = Maintenance(
-                session_factory, queue_factory, None, config_snapshot_id, settings
+                session_factory, queue_factory, scheduler, config_snapshot_id, settings
             )
             stop = asyncio.Event()
             uninstall = install_stop_handlers(asyncio.get_running_loop(), stop)

@@ -106,7 +106,11 @@ uv run python -m orion_aggregator.worker --rounds 5 # ровно пять кру
 1. **Обслуживание** (`maintenance.Maintenance`), у каждого дела свой дроссель:
    партиции журнала (при смене месяца), возврат зависших задач
    `reap_expired` (раз в `ORION_REAP_INTERVAL_S`, по монотонным часам процесса),
-   планировщик обхода (этап 1, задача 6) и ретенция журнала — отцепление
+   планировщик обхода (`scheduler.CrawlScheduler` — раз в
+   `ORION_SCHEDULER_INTERVAL_S` (30 с) отбирает до `ORION_SCHEDULER_BATCH_SIZE`
+   (64) просроченных источников и ставит им задачи обхода; планирует КАЖДЫЙ
+   воркер, право на постановку разыгрывается в базе через `FOR UPDATE SKIP
+   LOCKED`, пропущенные обходы не навёрстываются) и ретенция журнала — отцепление
    партиций старше `ORION_DECISION_RETENTION_MONTHS` (18) раз в
    `ORION_RETENTION_INTERVAL_S` (час) и ОТДЕЛЬНОЙ транзакцией, потому что
    `DETACH PARTITION` берёт `ACCESS EXCLUSIVE` на родителе.

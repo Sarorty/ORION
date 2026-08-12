@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -203,6 +204,69 @@ class Source(Base):
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class DueSource:
+    """Источник, ОТОБРАННЫЙ к обходу: право на его обход уже разыграно, срок
+    уже продвинут. Не строка `Source`, а ровно то, что нужно планировщику для
+    постановки одной задачи, — и `was_due_at`, которого в строке уже нет.
+    """
+
+    id: uuid.UUID
+    entry_point_url: str
+    crawl_interval_s: int
+    was_due_at: dt.datetime
+    """Значение `next_crawl_at` ДО продвижения — из него считается отставание."""
+    next_crawl_at: dt.datetime
+    overdue_s: float
+
+
+# Отбор и продвижение срока — ОДИН оператор (решение задачи 6). Между
+# `SELECT` и `UPDATE`, разнесёнными на два запроса, есть окно, в которое
+# второй воркер видит тот же источник готовым: ровно то
+# time-of-check-to-time-of-use окно, что нагрузочный прогон этапа 0 поймал в
+# `claim()` как Critical на 75% дублей. Планирует КАЖДЫЙ воркер, отдельного
+# процесса-планировщика нет, поэтому окно здесь не гипотетическое.
+#
+# Старое значение `next_crawl_at` проносится через `FROM due`: в `RETURNING`
+# попадают НОВЫЕ значения обновлённых колонок, и «когда был должен» после
+# `UPDATE` взять уже неоткуда.
+#
+# `next_crawl_at = clock_timestamp() + интервал`, а НЕ `was_due_at + интервал`:
+# пропущенные обходы не навёрстываются. Обход — опрос состояния, а не
+# событийный поток (пять пропущенных обходов дали бы пять одинаковых опросов и
+# пять штурмов одного хоста); продвижение от старого значения после суток
+# простоя оставило бы срок в прошлом, а выдача сортируется по `next_crawl_at`
+# — отставший источник стал бы вечно первым и уморил бы остальные голодом.
+# Само отставание не выбрасывается, а уезжает в `overdue_s` (payload задачи и
+# наблюдение задачи 7).
+#
+# Состояния — ПАРАМЕТРОМ из `_SCHEDULABLE_STATES`, а не списком литералов в
+# тексте: читающий `due_for_crawl` и этот оператор обязаны отбирать одно и то
+# же, а две копии перечня разъехались бы молча — и разъехались бы в ту
+# сторону, где выведенный из обращения источник снова начинают обходить.
+_CLAIM_DUE_SQL = sa.text(
+    """
+    WITH due AS (
+        SELECT id, next_crawl_at AS was_due_at
+        FROM sources
+        WHERE state IN :states
+          AND next_crawl_at <= :now
+        ORDER BY next_crawl_at
+        FOR UPDATE SKIP LOCKED
+        LIMIT :limit
+    )
+    UPDATE sources s
+    SET next_crawl_at = clock_timestamp() + (s.crawl_interval_s * interval '1 second'),
+        updated_at = clock_timestamp()
+    FROM due
+    WHERE s.id = due.id
+    RETURNING s.id, s.entry_point_url, s.crawl_interval_s, s.next_crawl_at,
+              due.was_due_at,
+              EXTRACT(EPOCH FROM (clock_timestamp() - due.was_due_at)) AS overdue_s
+    """
+).bindparams(sa.bindparam("states", expanding=True))
+
+
 class SourceRepository:
     """Запросы к реестру источников."""
 
@@ -211,7 +275,13 @@ class SourceRepository:
 
     async def due_for_crawl(self, now: dt.datetime, limit: int) -> list[Source]:
         """Источники, готовые к обходу: state планируемый и next_crawl_at
-        уже наступил, ближайшие — первыми."""
+        уже наступил, ближайшие — первыми.
+
+        ЧИТАЮЩИЙ запрос: он ничего не занимает и ничего не продвигает, и
+        планировщик им не пользуется — ему нужен `claim_due_for_crawl` ниже.
+        Оставлен для отчётов и тестов, которым нужен именно вопрос «кто сейчас
+        просрочен», не меняющий ответа самим фактом вопроса.
+        """
         stmt = (
             select(Source)
             .where(Source.state.in_(_SCHEDULABLE_STATES))
@@ -221,3 +291,41 @@ class SourceRepository:
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def claim_due_for_crawl(self, now: dt.datetime, limit: int) -> list[DueSource]:
+        """АТОМАРНО отбирает готовые к обходу источники и тем же оператором
+        продвигает их `next_crawl_at`. Разбор оператора — над ним.
+
+        Право на обход разыгрывается блокировкой строки (`FOR UPDATE SKIP
+        LOCKED`), а не договорённостью процессов: планирует каждый воркер, и
+        конкурент, не успевший взять строку, просто уходит без неё.
+
+        Коммит — за вызывающим, и это существенно: продвинутый срок и
+        поставленная задача обязаны стать фактом ВМЕСТЕ. Продвинуть срок и не
+        поставить задачу значит потерять обход на целый интервал; поставить и
+        не продвинуть — ставить его каждый тик.
+        """
+        result = await self._session.execute(
+            _CLAIM_DUE_SQL,
+            {
+                "states": [state.value for state in _SCHEDULABLE_STATES],
+                "now": now,
+                "limit": limit,
+            },
+        )
+        return [
+            DueSource(
+                id=row["id"],
+                entry_point_url=row["entry_point_url"],
+                crawl_interval_s=row["crawl_interval_s"],
+                was_due_at=row["was_due_at"],
+                next_crawl_at=row["next_crawl_at"],
+                # `EXTRACT(EPOCH FROM ...)` в PostgreSQL — `numeric`, то есть
+                # `Decimal` на стороне Python. Приведение здесь, а не у
+                # вызывающего: отставание уезжает в `payload` задачи, а
+                # `Decimal` в JSON не сериализуется вовсе — постановка падала бы
+                # на первом же просроченном источнике.
+                overdue_s=float(row["overdue_s"]),
+            )
+            for row in result.mappings()
+        ]
