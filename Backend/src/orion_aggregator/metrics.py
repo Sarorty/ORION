@@ -35,6 +35,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.domain.outcomes import GENERIC_OUTCOMES, Outcome, OutcomeGroup
+from orion_aggregator.journal import PipelineStage
 from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.fetch import Fetch
 
@@ -106,6 +107,24 @@ async def generic_outcome_share(
     из `GENERIC_OUTCOMES` (`domain/outcomes.py`), а не зашивается строкой
     `"unknown_failure"` — по той же причине.
 
+    Решения стадии `QUEUE` не считаются НИ В ЧИСЛИТЕЛЕ, НИ В ЗНАМЕНАТЕЛЕ, и
+    фильтр здесь один на оба конца дроби. Стадия `queue` описывает не исход
+    очередной попытки, а СУДЬБУ ЗАДАЧИ (`Pipeline._record_task_death`), и по
+    построению повторяет исход уже посчитанной попытки: последний известный
+    исход умершей задачи — тот самый, с которым её последняя попытка уже
+    записана стадией загрузки. Посчитанные здесь, эти строки удвоили бы одну и
+    ту же неудачу сразу в двух концах дроби, а порог метрики — 1%, запаса на
+    двойной счёт у него нет.
+
+    ЧЕСТНАЯ ОГОВОРКА про второй путь смерти (сторож аренды, задача 5). У него
+    записи о попытке нет вовсе — задача умерла, ни разу не сообщив об исходе, —
+    и обобщённый исход в его записи не дубль, а единственное свидетельство. Этот
+    фильтр его тоже не считает: стадия у обеих смертей одна (`queue`), и
+    различать их здесь нечем, кроме как заглядывая в `details`, то есть считая
+    метрику по JSONB-полю. Выбор сделан в сторону НЕДОсчёта: лишняя строка в
+    метрике с порогом 1% стоит ложной приёмки, а зависший обработчик остаётся
+    виден по «попыткам на страницу» и по `task.status`.
+
     Окно полуоткрытое: `since <= decided_at < until`.
 
     Возвращает `0.0`, если в окне нет ни одного решения групп `FETCH_FAILED`/
@@ -120,6 +139,7 @@ async def generic_outcome_share(
         Decision.decided_at >= since,
         Decision.decided_at < until,
         Decision.outcome_group.in_((OutcomeGroup.FETCH_FAILED, OutcomeGroup.EXTRACT_FAILED)),
+        Decision.stage != PipelineStage.QUEUE,
     )
     row = (await session.execute(stmt)).one()
     total = int(row.total)

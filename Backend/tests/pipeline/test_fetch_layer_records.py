@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy import select
 
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.fetch import Fetch
@@ -125,12 +126,23 @@ async def test_the_entry_point_fetch_row_records_where_the_request_really_went(
     assert rows[0].outcome == Outcome.ACCEPTED
 
 
-async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(session, pipeline):
+async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(
+    session, pipeline, settings: Settings
+):
     """Строка слоя загрузок пишется ВСЕГДА — до и независимо от исхода,
     ровно как на стадии FETCH_PAGE. Слой загрузок хранит попытки, а не
     успехи: `elapsed_ms` и заголовки неудавшейся загрузки ленты для здоровья
     источника значат не меньше удавшейся, а «писать только при успехе»
-    вернуло бы слепоту ровно там, где отказ и надо видеть."""
+    вернуло бы слепоту ровно там, где отказ и надо видеть.
+
+    Строк здесь СТОЛЬКО ЖЕ, СКОЛЬКО ПОПЫТОК, и это следствие задачи 4: исход
+    группы «взять не удалось» больше не закрывает задачу через `complete()`, а
+    возвращает её в очередь с растущей задержкой, пока не исчерпаются попытки.
+    До той правки строка была ровно одна — не потому, что слой загрузок так
+    устроен, а потому, что повтора не случалось вовсе. Число названо через
+    `settings.task_max_attempts`, а не константой: «сколько попыток» — вопрос к
+    настройке, а «каждая попытка оставила строку» — к слою загрузок.
+    """
     protected = "https://a.example/bot-protected"
     source = Source(
         name="Protected Entry Point",
@@ -145,7 +157,7 @@ async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(session, pi
     await _crawl(pipeline, session, source)
 
     rows = await _fetches(session, protected)
-    assert [row.outcome for row in rows] == [Outcome.BOT_PROTECTION]
+    assert [row.outcome for row in rows] == [Outcome.BOT_PROTECTION] * settings.task_max_attempts
     assert rows[0].content_sha256 is None  # тело не принято — в хранилище ничего нет
     assert rows[0].status_code == 403
     assert rows[0].response_headers

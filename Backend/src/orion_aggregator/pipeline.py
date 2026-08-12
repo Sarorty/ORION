@@ -65,7 +65,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.collectors.feed import collect_feed
 from orion_aggregator.config import Settings
-from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
+from orion_aggregator.domain.outcomes import Outcome, closes_the_address, closes_the_task
 from orion_aggregator.domain.url import normalize_url
 from orion_aggregator.fetching.downloader import Downloader, FetchResult
 from orion_aggregator.journal import DecisionJournal, PipelineStage
@@ -75,6 +75,7 @@ from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
 from orion_aggregator.queue.protocol import (
     ClaimedTask,
+    DeadTask,
     FailResult,
     TaskKind,
     TaskQueue,
@@ -110,22 +111,17 @@ _MAX_ERROR_CHARS = 300
 нечитаемым, не добавляя к диагнозу ничего сверх типа исключения и первой
 строки сообщения."""
 
-_TERMINAL_GROUPS: frozenset[OutcomeGroup] = frozenset(
-    {OutcomeGroup.TAKEN, OutcomeGroup.NOT_MATERIAL}
+_ADDRESS_CLOSING_OUTCOMES: tuple[Outcome, ...] = tuple(
+    outcome for outcome in Outcome if closes_the_address(outcome)
 )
-"""Группы исходов, на которых разбор адреса ОКОНЧЕН: «материал взят» и
-«материал оказался не тем». Группы 3-4 («взять не удалось», «извлечь не
-удалось») терминальными НЕ являются — §3 плана называет группу 3
-«изменился внешний мир, повод посмотреть», а не «отбросить окончательно»
-(сверка 3.1, ответ 1)."""
-
-_TERMINAL_OUTCOMES: tuple[Outcome, ...] = tuple(
-    outcome for outcome in Outcome if group_of(outcome) in _TERMINAL_GROUPS
-)
-"""Множество терминальных исходов ВЫЧИСЛЯЕТСЯ из `domain.outcomes`, а не
-перечисляется здесь строками: список исходов уже дважды дрейфовал (последним
-добавился `response_too_large`), и перечисление разошлось бы с ним молча —
-новый исход просто не попал бы ни под одну ветку."""
+"""Исходы, на которых разбор АДРЕСА СТРАНИЦЫ окончен, — форма для SQL-фильтра
+`IN` (см. `_is_settled`). Берётся из таблицы маршрутизации
+(`domain.outcomes.OUTCOME_ROUTING`), а не перечисляется здесь строками и не
+выводится из групп: раньше здесь стояли `_TERMINAL_GROUPS`/`_TERMINAL_OUTCOMES`,
+и вывод из группы означал, что 404 и «запрещено robots.txt» закрывают адрес
+заодно с задачей, — то есть на полку ложилась бы пустышка, которую `upsert` со
+своим `DO NOTHING` переписать не может (сверка 3.1). Столбцов в таблице два
+именно поэтому."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,11 +143,12 @@ class RoundResult:
     исчерпании попыток. Отличается от `claimed` на те, что ушли в повтор.
 
     Считается по СУДЬБЕ задачи, а не по группе исхода, и разница не
-    словесная: «терминальный исход» (`_TERMINAL_GROUPS` выше) — суждение о
-    МАТЕРИАЛЕ, и страница, ответившая 503, даёт исход нетерминальной группы,
-    хотя задача завершена и из очереди ушла. Определение через группу отдало
-    бы этот счётчик маршрутизации исходов, которая меняется отдельно и
-    смысл счётчика менять не должна.
+    словесная: «терминальный исход» — суждение о МАТЕРИАЛЕ, и страница,
+    ответившая 503, даёт исход нетерминальной группы, хотя задача может
+    завершиться и уйти из очереди (по исчерпании попыток). Определение через
+    группу отдало бы этот счётчик маршрутизации исходов
+    (`domain.outcomes.OUTCOME_ROUTING`), которая меняется отдельно и смысл
+    счётчика менять не должна.
 
     «ПО ДЕЙСТВИЮ САМОГО КРУГА» — вторая половина определения, и она столь же
     существенна. Очередь вправе ОТКАЗАТЬ кругу: `complete()` возвращает
@@ -298,26 +295,52 @@ class Pipeline:
                 journal = DecisionJournal(session, self._config_snapshot_id)
                 try:
                     if task.kind is TaskKind.COLLECT_LIST:
-                        await self._process_collect_list(session, journal, task)
+                        outcome = await self._process_collect_list(session, journal, task)
                     else:
-                        await self._process_fetch_page(session, journal, task)
-                    completed = await self._queue.complete(task.id, worker_id)
-                    # complete() — В ТОЙ ЖЕ транзакции, что и записи этой
-                    # задачи (см. докстринг модуля, п.2): один
-                    # `session.commit()` на весь блок.
-                    await session.commit()
-                    # Задача покинула очередь — считается ПОСЛЕ коммита, а не
-                    # до: незакоммиченное завершение задачи не факт. `False`
-                    # от `complete()` (задача уже не наша — Р2) считается
-                    # несостоявшимся завершением: очередь эту задачу не
-                    # отпускала, и `settled` расти не имеет права. Записи
-                    # задачи при этом остаются закоммиченными и потерей не
-                    # являются — повторная обработка того же адреса
-                    # идемпотентна (`PublicationRepository.upsert`, адресация
-                    # копий по SHA-256). Запись такого случая в журнал
-                    # появляется в задаче 4 вместе со стадией QUEUE.
-                    if completed:
-                        settled += 1
+                        outcome = await self._process_fetch_page(session, journal, task)
+                    # Судьбу задачи решает ТАБЛИЦА исходов (Р5), а не ветвление
+                    # по коду и не группа: до этой правки любой исход закрывал
+                    # задачу через `complete()`, а `fail()` вызывался
+                    # единственный раз — из перехвата исключения ниже, то есть
+                    # механизм повторов был мёртв и одна временная сетевая
+                    # ошибка стоила адреса навсегда.
+                    if closes_the_task(outcome):
+                        completed = await self._queue.complete(task.id, worker_id)
+                        # complete() — В ТОЙ ЖЕ транзакции, что и записи этой
+                        # задачи (см. докстринг модуля, п.2): один
+                        # `session.commit()` на весь блок.
+                        await session.commit()
+                        # Задача покинула очередь — считается ПОСЛЕ коммита, а
+                        # не до: незакоммиченное завершение задачи не факт.
+                        # `False` от `complete()` (задача уже не наша — Р2)
+                        # считается несостоявшимся завершением: очередь эту
+                        # задачу не отпускала, и `settled` расти не имеет
+                        # права. Записи задачи при этом остаются
+                        # закоммиченными и потерей не являются — повторная
+                        # обработка того же адреса идемпотентна
+                        # (`PublicationRepository.upsert`, адресация копий по
+                        # SHA-256).
+                        if completed:
+                            settled += 1
+                    else:
+                        # `retry_after=None` — «взять растущую задержку из
+                        # очереди». Отдельный срок из заголовка `Retry-After`
+                        # появится вместе с исходом `RATE_LIMITED` в задаче 8;
+                        # заводить сейчас поле, которое некому заполнить, — та
+                        # же «заведено впрок, значит не проверено», от которой
+                        # этап 0 уже отбивался.
+                        failed = await self._queue.fail(task.id, worker_id, outcome, None)
+                        died = failed.recorded and failed.status is TaskStatus.DEAD
+                        if died:
+                            # Запись о смерти коммитится ВМЕСТЕ с самим
+                            # отказом: смерть без причины в журнале — та же
+                            # молчаливая потеря, только на один шаг позже.
+                            await self._record_task_death(
+                                session, journal, _dead_task_of(task, outcome)
+                            )
+                        await session.commit()
+                        if died:
+                            settled += 1
                 except Exception as error:  # noqa: BLE001
                     # Перехват намеренно слепой, и `noqa` выше стоит именно
                     # поэтому: любое исключение обработки одной задачи — это
@@ -350,7 +373,6 @@ class Pipeline:
                     outcome_of_failure = await self._record_task_failure(
                         session, task, worker_id, error
                     )
-                    await session.commit()
                     # Умершая задача очередь ПОКИНУЛА, вернувшаяся в повтор —
                     # нет. Судьба берётся у очереди (`fail()` применяет порог
                     # попыток), а не пересчитывается здесь. Отказ, который
@@ -359,7 +381,22 @@ class Pipeline:
                     # считается ничем: сама по себе `dead` в этом случае
                     # означает лишь, что задача умерла раньше и не в этом
                     # круге.
-                    if outcome_of_failure.recorded and outcome_of_failure.status is TaskStatus.DEAD:
+                    died = (
+                        outcome_of_failure.recorded and outcome_of_failure.status is TaskStatus.DEAD
+                    )
+                    if died:
+                        # Смерть пишется ТОЙ ЖЕ функцией, что и на пути
+                        # маршрутизации выше: два места, пишущие о смерти
+                        # задачи, разъедутся молча — и разъедутся в журнале,
+                        # по которому считаются приёмочные метрики. Исход
+                        # здесь `UNKNOWN_FAILURE` не по умолчанию, а потому,
+                        # что он и есть последний известный исход этой задачи:
+                        # ровно его только что записал `_record_task_failure`.
+                        await self._record_task_death(
+                            session, journal, _dead_task_of(task, Outcome.UNKNOWN_FAILURE)
+                        )
+                    await session.commit()
+                    if died:
                         settled += 1
                     continue
 
@@ -467,9 +504,87 @@ class Pipeline:
         # местах и мог бы разъехаться.
         return result
 
+    async def _record_task_death(
+        self, session: AsyncSession, journal: DecisionJournal, dead: DeadTask
+    ) -> None:
+        """Решение о СУДЬБЕ ЗАДАЧИ: попытки исчерпаны, задача больше не будет
+        выполнена. Общая запись для ОБОИХ путей смерти — `fail()`, вернувшего
+        `DEAD` (этот модуль), и `ReapResult.dead` сторожа аренды (задача 5).
+
+        Вход единственный — `DeadTask`, и второй сигнатуры у этой функции не
+        существует. Это не вкусовщина: у обслуживания нет ни `ClaimedTask`, ни
+        `worker_id` — оно получает готовые `DeadTask` в `ReapResult.dead`, — и
+        функцию, требующую захваченную задачу, ему просто нечем позвать. Путь
+        `fail()` строит `DeadTask` сам (`_dead_task_of`) из того, что уже
+        держит в руках. Общей эта запись может быть только по общему входу, а
+        общей она быть обязана: два места, пишущие о смерти задачи, разъедутся
+        молча — и разъедутся в журнале, по которому считаются приёмочные
+        метрики.
+
+        Стадия — `QUEUE`, не стадия задачи: разбор причины — в докстринге
+        `journal.PipelineStage.QUEUE`. Коротко: одна и та же неудачная попытка
+        иначе попала бы в счёт дважды — как отказ загрузки и как смерть задачи,
+        — раздув «попыток на страницу» и долю обобщённых исходов, у которой
+        порог 1%.
+
+        Исход — ПОСЛЕДНИЙ ИЗВЕСТНЫЙ исход задачи, а не выдуманный новый:
+        задача, пять раз подряд получившая «источник не отвечает», так и
+        записывается. `UNKNOWN_FAILURE` ставится ТОЛЬКО при
+        `dead.last_outcome is None` — когда задача умерла по истечении аренды,
+        ни разу не сообщив, что с ней случилось. Там он честен: зависший
+        обработчик — ровно тот случай, ради которого метрика обобщённых
+        исходов заведена. Поставленный же на месте известного исхода, он съел
+        бы её бюджет на задаче, про которую нам как раз всё известно.
+
+        `session` в подписи — та транзакция, в которой запись обязана
+        оказаться; `journal` вызывающий строит поверх неё сам (у обслуживания
+        задачи 5 сессия своя, не сессия круга). Телом функции `session` не
+        используется — журнал уже связан с ней вызывающим и сам делает
+        `flush()`, — но параметр назван в «Интерфейсах» и оставлен намеренно:
+        он называет владельца транзакции, а журнал, собранный на чужой сессии,
+        закоммитился бы не с тем `fail()`, ради которого пишется.
+        """
+        await journal.record(
+            stage=PipelineStage.QUEUE,
+            outcome=(
+                dead.last_outcome if dead.last_outcome is not None else Outcome.UNKNOWN_FAILURE
+            ),
+            reason=(
+                f"попытки исчерпаны ({dead.attempts} из "
+                f"{self._settings.task_max_attempts}), задача больше не будет выполнена"
+            ),
+            source_id=dead.source_id,
+            url_normalized=dead.url_normalized,
+            url_raw=dead.url_raw,
+            source_rules_version=_SOURCE_RULES_VERSION,
+            details={
+                "task_id": str(dead.id),
+                "task_kind": dead.kind.value,
+                "attempts": dead.attempts,
+                # Признак смерти для тестов и будущих метрик — отдельное поле,
+                # а не текст причины: причина для человека.
+                "task_status": TaskStatus.DEAD.value,
+            },
+        )
+
     async def _process_collect_list(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
-    ) -> None:
+    ) -> Outcome:
+        """Обходит ленту источника и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
+        обхода (`run_once` спрашивает у него `closes_the_task`).
+
+        Исход — тот, с которым загрузилась сама точка входа. Лента, ответившая
+        503, обязана дать повтор: до маршрутизации таблицей источник в этом
+        случае закрывался через `complete()` и не опрашивался до следующего
+        планового обхода — одна сетевая ошибка стоила ему целого цикла.
+
+        Про АДРЕС здесь не спрашивается ничего, и это граница, а не упущение
+        (см. `domain.outcomes.closes_the_address` и сторож
+        `test_no_outcome_at_all_closes_the_address_of_an_entry_point`): 25-й
+        исход «нового нет» (задача 9) ляжет в группу «материал оказался не тем»
+        и по формуле закроет адрес — спрошенная здесь, она означала бы
+        источник, обойдённый ровно один раз в жизни.
+        """
         entry_point_url = str(task.payload["entry_point_url"])
         result = await self._downloader.fetch(entry_point_url)
         entry_point_normalized = normalize_url(entry_point_url)
@@ -520,7 +635,7 @@ class Pipeline:
             source_rules_version=_SOURCE_RULES_VERSION,
         )
         if result.outcome is not Outcome.ACCEPTED or result.blob is None:
-            return
+            return result.outcome
 
         content = await self._blobs.get(result.blob.sha256)
         collected = collect_feed(content, result.final_url)
@@ -592,8 +707,8 @@ class Pipeline:
             # уже «известен» и отклоняется как дубль. `raw_item` — сырой
             # слой, запись факта появления ссылки; вопрос ворот другой:
             # «мы уже разобрались с этим адресом окончательно?» Ответ на него
-            # живёт в `publication`, и только у исходов ТЕРМИНАЛЬНЫХ групп
-            # (см. `_TERMINAL_OUTCOMES`): публикация с исходом групп 3-4
+            # живёт в `publication`, и только у исходов, ЗАКРЫВАЮЩИХ АДРЕС
+            # (см. `_ADDRESS_CLOSING_OUTCOMES`): публикация с исходом групп 3-4
             # означает «адрес ещё не разобран», и адрес ставится в очередь
             # заново. Проверка исхода дублирует условие, при котором
             # публикация вообще создаётся (см. `_process_fetch_page`), — это
@@ -681,13 +796,15 @@ class Pipeline:
                     source_rules_version=_SOURCE_RULES_VERSION,
                 )
 
-    async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
-        """Разобран ли адрес окончательно — есть ли публикация с исходом
-        терминальной группы. Это и есть предикат ворот (см. вызов выше).
+        return result.outcome
 
-        Фильтр по `_TERMINAL_OUTCOMES` НЕ избыточен, хотя и выглядит таковым:
+    async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
+        """Разобран ли адрес окончательно — есть ли публикация с исходом,
+        закрывающим адрес. Это и есть предикат ворот (см. вызов выше).
+
+        Фильтр по `_ADDRESS_CLOSING_OUTCOMES` НЕ избыточен, хотя и выглядит таковым:
         живого пути к нетерминальной публикации сегодня нет (его закрывает
-        проверка группы в `_process_fetch_page`), но схема такую строку
+        тот же вопрос `closes_the_address` в `_process_fetch_page`), но схема такую строку
         принимает молча — CHECK на `publication.outcome` перечисляет весь
         словарь исходов, а не только терминальные, — и создать её может любой
         другой путь (более поздний этап, ручной ввод, ремонтный скрипт). Как
@@ -707,7 +824,7 @@ class Pipeline:
             select(Publication.id)
             .where(
                 Publication.url_normalized == url_normalized,
-                Publication.outcome.in_(_TERMINAL_OUTCOMES),
+                Publication.outcome.in_(_ADDRESS_CLOSING_OUTCOMES),
             )
             .limit(1)
         )
@@ -715,7 +832,18 @@ class Pipeline:
 
     async def _process_fetch_page(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
-    ) -> None:
+    ) -> Outcome:
+        """Скачивает одну страницу и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
+        (`run_once` спрашивает у него `closes_the_task`).
+
+        Здесь же — и единственный на весь конвейер вопрос об АДРЕСЕ
+        (`closes_the_address`): полка получает строку только тогда, когда
+        вердикт о СТРАНИЦЕ вынесен. Два вопроса расходятся ровно на
+        `TERMINAL_DESPITE_GROUP`: 404 закрывает задачу (повторять нечего), но
+        публикации не создаёт — иначе на полке оказалась бы пустышка с чужим
+        исходом и пустым `content_sha256`, которую `upsert` со своим
+        `DO NOTHING` переписать не может.
+        """
         url = task.url_normalized
         if url is None:
             # Контракт очереди это гарантирует (FETCH_PAGE всегда ставится
@@ -752,17 +880,20 @@ class Pipeline:
             source_rules_version=_SOURCE_RULES_VERSION,
         )
 
-        if group_of(result.outcome) not in _TERMINAL_GROUPS:
+        if not closes_the_address(result.outcome):
             # Неудачная загрузка НЕ создаёт строку на полке (ответ 1, пункт 2):
             # исходы групп «взять не удалось» и «извлечь не удалось» — не
             # решение об адресе, а сообщение о том, что решения пока нет.
+            # Сюда же попадают 404 и «запрещено robots.txt»: они закрывают
+            # ЗАДАЧУ, но вердикта о материале не выносят, и по таблице
+            # маршрутизации адрес не закрывают (`TERMINAL_DESPITE_GROUP`).
             # Строка `fetch` и запись в журнале выше сохраняют факт попытки
             # целиком, так что не теряется ничего; полка хранит материал, а
             # не следы неудач. Попутно это обезвреживает `DO NOTHING` в
             # `upsert`: строки-пустышки с чужим исходом и пустым
             # `content_sha256`, которую нельзя переписать и которая навсегда
             # закрывала бы адрес для ворот, больше не возникает.
-            return
+            return result.outcome
 
         repo = PublicationRepository(session)
         await repo.upsert(
@@ -774,6 +905,7 @@ class Pipeline:
             fetch_id=fetch_row.id,
             content_sha256=result.blob.sha256 if result.blob is not None else None,
         )
+        return result.outcome
 
 
 def _fetch_row(*, source_id: uuid.UUID | None, url_normalized: str, result: FetchResult) -> Fetch:
@@ -818,6 +950,32 @@ def _short_error(error: Exception) -> str:
     if len(first) > _MAX_ERROR_CHARS:
         return first[:_MAX_ERROR_CHARS] + "…"
     return first
+
+
+def _dead_task_of(task: ClaimedTask, outcome: Outcome) -> DeadTask:
+    """`DeadTask` для задачи, которую только что похоронил НАШ `fail()`.
+
+    Существует ровно потому, что вход у `_record_task_death` один и второй
+    сигнатуры у неё нет (см. её докстринг): у пути `fail()` на руках
+    `ClaimedTask`, у пути обслуживания — готовый `DeadTask` из
+    `ReapResult.dead`, и сводит их эта функция, а не развилка внутри записи.
+
+    Всё берётся из захваченной задачи, ничего не перечитывается из БД:
+    `attempts` — число попыток НА МОМЕНТ ОБРАБОТКИ (`claim` увеличивает
+    счётчик, поэтому первая обработка видит `1`), `url_raw` — ИЗ КОЛОНКИ
+    `task.url_raw` (Р4), той же самой, что читает `reap_expired`, а не разбором
+    `payload`. `last_outcome` — тот самый исход, с которым только что позвали
+    `fail()`: последний известный, а не выдуманный новый.
+    """
+    return DeadTask(
+        id=task.id,
+        kind=task.kind,
+        source_id=task.source_id,
+        url_raw=task.url_raw,
+        url_normalized=task.url_normalized,
+        attempts=task.attempts,
+        last_outcome=outcome,
+    )
 
 
 def _task_raw_item_id(task: ClaimedTask) -> uuid.UUID | None:

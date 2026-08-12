@@ -428,6 +428,65 @@ async def test_generic_outcome_share_excludes_decisions_outside_window(session, 
     assert share == 0.0
 
 
+async def test_a_dead_task_does_not_inflate_the_generic_outcome_share(session, source):
+    """Та же арифметика для второй приёмочной метрики: `generic_outcome_share`
+    делит обобщённые исходы на решения групп 3-4 БЕЗ фильтра по стадии, и
+    записи стадии QUEUE (по построению — повтор уже посчитанной попытки)
+    исказили бы и числитель, и знаменатель. Порог метрики 1%, запаса на
+    двойной счёт у неё нет.
+
+    Исключение — смерть по истечении аренды: там записи о попытке нет вовсе, и
+    обобщённый исход честен («Интерфейсы»). Её считает задача 5, которая и
+    вызывает `reap_expired`.
+
+    Четыре решения стадии загрузки, из них одно обобщённое, дают 0.25. Две
+    записи стадии QUEUE повторяют по одной из них — обобщённую и именованную,
+    ровно как это делает `_record_task_death`, ставя ПОСЛЕДНИЙ ИЗВЕСТНЫЙ исход
+    задачи. Результат численно различает все четыре реализации: фильтр в обоих
+    концах дроби — 0.25, без фильтра вовсе — 2/6, фильтр только в знаменателе
+    — 2/4, фильтр только в числителе — 1/6.
+    """
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    await journal.record(
+        stage=PipelineStage.FETCH,
+        outcome=Outcome.UNKNOWN_FAILURE,
+        reason="исход попытки назвать не удалось",
+        source_id=source.id,
+        url_normalized="https://a.example/generic",
+        source_rules_version=1,
+    )
+    for i in range(3):
+        await journal.record(
+            stage=PipelineStage.FETCH,
+            outcome=Outcome.SOURCE_UNREACHABLE,
+            reason=f"источник не отвечает #{i}",
+            source_id=source.id,
+            url_normalized=f"https://a.example/specific-{i}",
+            source_rules_version=1,
+        )
+
+    assert await generic_outcome_share(
+        session, since=_WIDE_SINCE, until=_WIDE_UNTIL
+    ) == pytest.approx(0.25)
+
+    for outcome in (Outcome.UNKNOWN_FAILURE, Outcome.SOURCE_UNREACHABLE):
+        await journal.record(
+            stage=PipelineStage.QUEUE,
+            outcome=outcome,
+            reason="попытки исчерпаны (5 из 5), задача больше не будет выполнена",
+            source_id=source.id,
+            url_normalized=f"https://a.example/dead-{outcome.value}",
+            source_rules_version=1,
+        )
+
+    assert await generic_outcome_share(
+        session, since=_WIDE_SINCE, until=_WIDE_UNTIL
+    ) == pytest.approx(0.25), (
+        "смерть задачи посчитана как ещё одна попытка: та же неудача попала в "
+        "метрику дважды, а запаса на двойной счёт у порога в 1% нет"
+    )
+
+
 # Здесь стоял `test_generic_outcome_share_returns_zero_for_an_empty_window`:
 # вызов метрики на окне, в котором нет ни одной строки вообще. Единственная
 # ветка, которую он исполнял, — защита пустого знаменателя (`total == 0 ->

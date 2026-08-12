@@ -239,12 +239,17 @@ async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outco
     await pipeline.enqueue_source(source)
     await drain(pipeline, session)
 
-    fetch_row = await session.execute(
+    # Строк здесь столько, сколько было попыток: с задачи 4 `response_too_large`
+    # (группа «взять не удалось») не закрывает задачу, а возвращает её в очередь
+    # до исчерпания попыток. Проверяются ВСЕ строки, а не первая: подмена исхода
+    # на одной из попыток — ровно тот дрейф, ради которого этот тест написан.
+    fetch_rows = await session.execute(
         select(Fetch).where(Fetch.url_normalized == "https://a.example/huge")
     )
-    fetch = fetch_row.scalar_one()
-    assert fetch.outcome == "response_too_large"
-    assert fetch.content_sha256 is None  # ничего не сохранено в хранилище
+    fetches = list(fetch_rows.scalars().all())
+    assert fetches
+    assert {f.outcome for f in fetches} == {"response_too_large"}
+    assert all(f.content_sha256 is None for f in fetches)  # ничего не сохранено в хранилище
 
     publication_row = await session.execute(
         select(Publication).where(Publication.url_normalized == "https://a.example/huge")

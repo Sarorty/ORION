@@ -261,14 +261,23 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
     assert task.status == TaskStatus.DEAD
     assert task.attempts == settings.task_max_attempts
 
-    deaths = [
-        d for d in await _decisions_of(session, poisoned) if d.details.get("task_status") == "dead"
-    ]
+    decisions = await _decisions_of(session, poisoned)
+    # Записи о ПОПЫТКАХ остаются на стадии задачи и в прежнем числе: это
+    # единственный след каждой из них, и вынести их из знаменателя Р9 значило
+    # бы улучшать метрику потерей материала (задача 4, шаг 6).
+    attempts_recorded = [d for d in decisions if d.stage == "collect"]
+    assert len(attempts_recorded) == settings.task_max_attempts
+
+    # Признак смерти по-прежнему `details["task_status"]`, а не текст причины
+    # (он для человека), — но с задачи 4 смерть пишется ОТДЕЛЬНОЙ записью
+    # стадии `queue`, и последняя попытка сообщает тот же фактический статус
+    # из `FailResult`. Стадия в фильтре разделяет эти две строки: «исход
+    # попытки» и «судьба задачи» — разные высказывания.
+    deaths = [d for d in decisions if d.details.get("task_status") == "dead" and d.stage == "queue"]
     assert len(deaths) == 1
     death = deaths[0]
     assert death.outcome == Outcome.UNKNOWN_FAILURE
     assert death.outcome_group == OutcomeGroup.EXTRACT_FAILED
-    assert death.stage == "collect"
     assert death.reason.strip()
     assert death.details["attempts"] == settings.task_max_attempts
     assert str(task.id) == death.details["task_id"]

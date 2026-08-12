@@ -25,6 +25,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy import func, select
 
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
@@ -124,13 +125,22 @@ def _requested(recorded: list[httpx.Request], url: str) -> int:
 
 
 async def test_a_transient_fetch_failure_does_not_lose_the_publication(
-    session, pipeline, http_routes, recorded_requests
+    session, pipeline, http_routes, recorded_requests, settings: Settings
 ):
     """Прогон из 3.1 сверки: статья отдаёт 503 на первом обходе и 200 на
     втором. До правки второй обход не доходил до сети вовсе — адрес уже был
     в `raw_item`, ворота отклоняли его как дубль, и на полке навсегда
     оставалась строка с исходом `source_unreachable` и пустым
-    `content_sha256`."""
+    `content_sha256`.
+
+    С задачи 4 первый обход стоит не одной попытки, а всех отпущенных:
+    `source_unreachable` больше не закрывает задачу, и она возвращается в
+    очередь с растущей задержкой, пока не умрёт по исчерпании попыток. Это и
+    есть ожившие повторы, поэтому числа ниже названы через
+    `settings.task_max_attempts`. Проверяемое свойство от этого не меняется:
+    ВТОРОЙ обход обязан снова дойти до сети — ворота не считают адрес
+    разобранным, пока на полке нет публикации.
+    """
     article = "https://a.example/flaky"
     http_routes["https://a.example/flaky-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     http_routes[article] = _Route(503, _HTML, body=_load_fixture("unit42_article_1.html"))
@@ -139,13 +149,16 @@ async def test_a_transient_fetch_failure_does_not_lose_the_publication(
     await _crawl(pipeline, session, source)
 
     first_attempt = await _fetches(session, article)
-    assert [f.outcome for f in first_attempt] == [Outcome.SOURCE_UNREACHABLE]
+    assert [f.outcome for f in first_attempt] == [
+        Outcome.SOURCE_UNREACHABLE
+    ] * settings.task_max_attempts
 
     # Сервер починился.
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
     await _crawl(pipeline, session, source)
 
-    assert _requested(recorded_requests, article) == 2  # второй обход реально дошёл до сети
+    # Второй обход реально дошёл до сети: попытки первого плюс одна удачная.
+    assert _requested(recorded_requests, article) == settings.task_max_attempts + 1
     publication = await _publication(session, article)
     assert publication is not None
     assert publication.outcome == Outcome.ACCEPTED
@@ -271,11 +284,17 @@ async def test_a_non_terminal_publication_does_not_close_the_address_at_the_gate
 
 
 async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
-    session, pipeline, http_routes
+    session, pipeline, http_routes, settings: Settings
 ):
     """Ответ 1, пункт 2: полка хранит материал, а не следы неудач. Строка
     `fetch` и решение в журнале пишутся всегда — теряться не должно ничего,
-    но на полку неудачная загрузка не попадает."""
+    но на полку неудачная загрузка не попадает.
+
+    Строк и решений столько, сколько было попыток (задача 4: `bot_protection`
+    не закрывает задачу, она возвращается в очередь до исчерпания попыток), —
+    и решения стадии `fetch` считаются ОТДЕЛЬНО от записи о смерти задачи,
+    которая живёт на стадии `queue` ровно затем, чтобы не раздувать величину
+    «попыток на страницу»."""
     article = "https://a.example/bot-protected"
     http_routes["https://a.example/protected-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     source = await _feed_source(session, "protected", "https://a.example/protected-feed/")
@@ -284,9 +303,11 @@ async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
 
     assert await _publication(session, article) is None
     fetches = await _fetches(session, article)
-    assert [f.outcome for f in fetches] == [Outcome.BOT_PROTECTION]
+    assert [f.outcome for f in fetches] == [Outcome.BOT_PROTECTION] * settings.task_max_attempts
     fetch_decisions = [d for d in await _decisions(session, article) if d.stage == "fetch"]
-    assert [d.outcome for d in fetch_decisions] == [Outcome.BOT_PROTECTION]
+    assert [d.outcome for d in fetch_decisions] == [
+        Outcome.BOT_PROTECTION
+    ] * settings.task_max_attempts
     assert all(d.reason for d in fetch_decisions)
 
 

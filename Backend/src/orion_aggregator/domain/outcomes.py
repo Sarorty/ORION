@@ -6,6 +6,7 @@
 """
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
 
@@ -85,3 +86,111 @@ GENERIC_OUTCOMES = frozenset({Outcome.UNKNOWN_FAILURE})
 
 def group_of(outcome: Outcome) -> OutcomeGroup:
     return OUTCOME_GROUP[outcome]
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeRouting:
+    """Два ответа об исходе, а не один признак «терминальности».
+
+    Вопросов действительно два, и ответы на них расходятся ровно на
+    `TERMINAL_DESPITE_GROUP`: «страница не найдена» закрывает ЗАДАЧУ (повторять
+    её бессмысленно), но НЕ закрывает АДРЕС (вердикта о материале нет — на полку
+    класть нечего). Слитый в один признак, этот случай обязательно уедет в одну
+    из двух сторон, и обе стороны дорогие: либо пять походов к чужому хосту за
+    404, либо строка-пустышка на полке, которую `upsert` со своим `DO NOTHING`
+    переписать уже не может, — адрес закрыт навсегда и молча (сверка 3.1).
+    """
+
+    closes_the_task: bool
+    """Задача уходит в `complete()`, а не в `fail()` (Р5): повторять её нечего.
+    Вопрос о СУДЬБЕ ЗАДАЧИ в очереди, не о материале."""
+    closes_the_address: bool
+    """Разбор адреса ОКОНЧЕН: по нему создаётся строка публикации, и ворота
+    статей (`Pipeline._is_settled`) больше этот адрес не возьмут. Вопрос о
+    СТРАНИЦЕ, не о задаче."""
+
+
+TERMINAL_DESPITE_GROUP: frozenset[Outcome] = frozenset(
+    {Outcome.PAGE_NOT_FOUND, Outcome.ROBOTS_DISALLOWED}
+)
+"""Пара исходов, на которой два столбца таблицы расходятся: группа у них третья
+(«взять не удалось»), но повторять их бессмысленно — страница не появится от
+повтора, а запрет не снимется.
+
+ИМЯ для этой пары, а не её источник: таблица ниже перечисляет обоих поимённо и
+не выводится отсюда, а сторож
+`test_closing_the_task_and_closing_the_address_are_two_different_columns`
+сверяет таблицу с этим множеством. Вывод таблицы отсюда сделал бы сверку
+проверкой выражения самого с собой."""
+
+# Каждый исход назван ПОИМЁННО: ни comprehension по `Outcome`, ни вывода из
+# группы. Иначе новый исход получал бы маршрут сам собой, а тест тотальности
+# сверял бы перечисление с самим собой и не мог бы упасть никогда (см.
+# `test_every_outcome_has_a_row_in_the_routing_table`). Цена — двадцать четыре
+# строки, которые надо дописать руками; ровно этого мы и добиваемся.
+# Столбцы: закрывает задачу / закрывает адрес.
+#
+# Проверка группы (`group_of`) в объявлении не участвует вовсе: номера групп в
+# комментариях — для человека, а согласие таблицы с группировкой закреплено
+# тестами `test_groups_one_and_two_close_the_task` и
+# `test_groups_three_and_four_send_the_task_back_for_another_try`. Расхождение
+# между таблицей и группами обязано быть видно тестом, а не скрыто общим
+# выражением.
+OUTCOME_ROUTING: Mapping[Outcome, OutcomeRouting] = MappingProxyType(
+    {
+        # Группа 1 — материал взят
+        Outcome.ACCEPTED: OutcomeRouting(True, True),
+        Outcome.DISPUTED_TO_ANALYST: OutcomeRouting(True, True),
+        # Группа 2 — материал оказался не тем
+        Outcome.NOT_AN_ARTICLE: OutcomeRouting(True, True),
+        Outcome.DUPLICATE_BY_URL: OutcomeRouting(True, True),
+        Outcome.DUPLICATE_BY_CONTENT: OutcomeRouting(True, True),
+        Outcome.REPRINT: OutcomeRouting(True, True),
+        Outcome.TRANSLATION: OutcomeRouting(True, True),
+        Outcome.TOO_OLD: OutcomeRouting(True, True),
+        Outcome.FUTURE_DATE: OutcomeRouting(True, True),
+        Outcome.OFF_TOPIC: OutcomeRouting(True, True),
+        # Группа 3 — взять не удалось: повтор с растущей задержкой…
+        Outcome.SOURCE_UNREACHABLE: OutcomeRouting(False, False),
+        Outcome.REDIRECT_OFFSITE: OutcomeRouting(False, False),
+        Outcome.BOT_PROTECTION: OutcomeRouting(False, False),
+        Outcome.PAYWALL: OutcomeRouting(False, False),
+        Outcome.RATE_LIMITED: OutcomeRouting(False, False),
+        Outcome.TIMEOUT: OutcomeRouting(False, False),
+        Outcome.RESPONSE_TOO_LARGE: OutcomeRouting(False, False),
+        # …кроме двух: повторять их бессмысленно, но АДРЕС они не закрывают
+        # (`TERMINAL_DESPITE_GROUP` — ровно эта пара и ничего больше).
+        Outcome.PAGE_NOT_FOUND: OutcomeRouting(True, False),
+        Outcome.ROBOTS_DISALLOWED: OutcomeRouting(True, False),
+        # Группа 4 — извлечь не удалось (сломались мы): повтор
+        Outcome.TEXT_NOT_EXTRACTED: OutcomeRouting(False, False),
+        Outcome.DATE_NOT_PARSED: OutcomeRouting(False, False),
+        Outcome.SOURCE_RULES_FAILED: OutcomeRouting(False, False),
+        Outcome.LANGUAGE_UNSUPPORTED: OutcomeRouting(False, False),
+        Outcome.UNKNOWN_FAILURE: OutcomeRouting(False, False),
+    }
+)
+
+
+def closes_the_task(outcome: Outcome) -> bool:
+    """Закрыта ли ЗАДАЧА этим исходом (Р5): `True` — `complete()`, `False` —
+    `fail()` с растущей задержкой, пока не исчерпаны попытки.
+
+    Вопрос про очередь, а не про материал: страница, ответившая 503, даёт исход
+    нетерминальной группы и в очередь возвращается, а 404 задачу закрывает,
+    оставаясь исходом той же третьей группы."""
+    return OUTCOME_ROUTING[outcome].closes_the_task
+
+
+def closes_the_address(outcome: Outcome) -> bool:
+    """Разобран ли АДРЕС СТРАНИЦЫ окончательно — то есть создаётся ли по нему
+    строка публикации и отвечают ли ворота статей «этот адрес уже разобран».
+
+    Область вопроса названа прямо и она узкая: это вердикт О СТРАНИЦЕ,
+    спрашиваемый воротами статей (`Pipeline._is_settled`) и загрузкой страницы
+    (`Pipeline._process_fetch_page`). Он НЕ задаётся ни о точке входа
+    источника, ни о самом источнике. Причина не стилистическая: 25-й исход
+    «нового нет» (задача 9) ляжет в группу «материал оказался не тем» — там же,
+    где «дубль по адресу», — и по этой формуле закроет адрес. Спрошенный на
+    точке входа, он означал бы источник, обойдённый ровно один раз в жизни."""
+    return OUTCOME_ROUTING[outcome].closes_the_address
