@@ -40,7 +40,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-import sqlalchemy as sa
 from sqlalchemy import select
 
 from orion_aggregator.config import Settings
@@ -53,7 +52,7 @@ from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
 
-from .conftest import _load_fixture, _Route
+from .conftest import _load_fixture, _Route, advance_clock_to, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -147,10 +146,13 @@ async def test_a_poisoned_task_does_not_kill_the_rest_of_the_batch(
     # Одна пачка — все пять задач: пять хостов, `_CLAIM_BATCH_SIZE = 8`.
     # До правки этот вызов бросал OSError отравленной задачи наружу.
     processed = await pipeline.run_once("w1")
-    assert processed == 5
+    assert processed.claimed == 5
+    # Четыре здоровых задачи очередь покинули, отравленная ушла в повтор —
+    # ровно та разница между `claimed` и `settled`, ради которой заведён
+    # второй счётчик (Р1).
+    assert processed.settled == 4
 
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
     # Хвост дошёл до полки: четыре здоровых источника дали по публикации.
     publications = await session.execute(select(Publication))
@@ -223,17 +225,26 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
     poisoned = sources[0]
     await pipeline.enqueue_source(poisoned)
 
-    for _ in range(settings.task_max_attempts):
-        assert await pipeline.run_once("w1") == 1
+    for attempt in range(1, settings.task_max_attempts + 1):
+        result = await pipeline.run_once("w1")
+        assert result.claimed == 1
+        assert result.settled == (1 if attempt == settings.task_max_attempts else 0), (
+            "очередь покидает только умершая задача, а не каждая упавшая"
+        )
+        if attempt == settings.task_max_attempts:
+            break
         # Время идёт: бэкофф, выставленный `fail()`, отодвигает `run_after` на
         # минуту вперёд, и следующий `claim()` иначе не нашёл бы задачу
-        # готовой. Двигаем именно `run_after`, а не системные часы.
-        await session.execute(
-            sa.update(Task)
-            .where(Task.status == TaskStatus.READY)
-            .values(run_after=sa.func.clock_timestamp())
-        )
+        # готовой. Двигаем именно срок, а не системные часы, — и ровно тот,
+        # который круг САМ назвал (прежний ручной `UPDATE` двигал все готовые
+        # задачи без разбора).
+        assert result.next_ready_at is not None
+        await advance_clock_to(session, result.next_ready_at)
         await session.commit()
+
+    # Задача умерла — будить больше некого, и это тоже часть контракта:
+    # `None` означает «готовых задач нет вовсе».
+    assert result.next_ready_at is None
 
     task = await _collect_task(session, poisoned)
     assert task.status == TaskStatus.DEAD

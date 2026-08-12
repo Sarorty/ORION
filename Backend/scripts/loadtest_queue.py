@@ -814,9 +814,13 @@ async def _worker(
             queue = PostgresTaskQueue(session, settings)
 
             async def _do_claim(q: PostgresTaskQueue = queue) -> list[ClaimedTask]:
+                # `claim()` возвращает `ClaimResult` (задача 1 этапа 1, Р1):
+                # прогон меряет пропускную способность выдачи, поэтому берёт
+                # из него список задач и не спрашивает `next_ready_at` —
+                # холостой цикл здесь и так закрыт `_EMPTY_CLAIM_BACKOFF_S`.
                 claimed_inner = await q.claim(worker_id, kinds, limit=batch, lease=lease)
                 await session.commit()
-                return claimed_inner
+                return claimed_inner.tasks
 
             deadlocks_before_this_call = result.claim_deadlocks
             t0 = time.perf_counter()

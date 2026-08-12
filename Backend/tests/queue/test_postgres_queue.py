@@ -19,7 +19,13 @@ from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.postgres import PostgresTaskQueue, backoff_for_attempt
-from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskSpec, TaskStatus
+from orion_aggregator.queue.protocol import (
+    ClaimedTask,
+    ClaimResult,
+    TaskKind,
+    TaskSpec,
+    TaskStatus,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -111,7 +117,9 @@ async def test_claim_returns_a_ready_task(session, source):
             payload={},
         )
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert [c.url_normalized for c in claimed] == ["https://a.example/x"]
 
 
@@ -162,11 +170,15 @@ async def test_a_task_is_never_claimed_twice_concurrently(session_factory, sourc
     try:
         q1 = PostgresTaskQueue(s1)
         q2 = PostgresTaskQueue(s2)
-        claimed1 = await q1.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
-        claimed2 = await asyncio.wait_for(
-            q2.claim("w2", [TaskKind.FETCH_PAGE], limit=2, lease=timedelta(seconds=60)),
-            timeout=5,
-        )
+        claimed1 = (
+            await q1.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+        ).tasks
+        claimed2 = (
+            await asyncio.wait_for(
+                q2.claim("w2", [TaskKind.FETCH_PAGE], limit=2, lease=timedelta(seconds=60)),
+                timeout=5,
+            )
+        ).tasks
         await s1.commit()
         await s2.commit()
     finally:
@@ -257,9 +269,14 @@ async def test_claim_never_hands_the_same_task_to_two_of_n_concurrent_workers(
             s = session_factory()
             try:
                 q = PostgresTaskQueue(s)
-                claimed = await q.claim(
-                    worker_id, [TaskKind.FETCH_PAGE], limit=claim_limit, lease=timedelta(seconds=60)
-                )
+                claimed = (
+                    await q.claim(
+                        worker_id,
+                        [TaskKind.FETCH_PAGE],
+                        limit=claim_limit,
+                        lease=timedelta(seconds=60),
+                    )
+                ).tasks
                 await s.commit()
                 return [c.id for c in claimed]
             finally:
@@ -324,7 +341,7 @@ async def test_expired_lease_returns_the_task_to_ready(session, source):
     )
     await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
     assert await q.reap_expired(datetime.now(UTC)) == 1
-    again = await q.claim("w2", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    again = (await q.claim("w2", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))).tasks
     assert again[0].id == task_id
     assert again[0].attempts == 2
 
@@ -347,7 +364,9 @@ async def test_attempts_are_capped_and_the_task_dies(session, source):
     )
 
     for _ in range(settings.task_max_attempts):
-        claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+        claimed = (
+            await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+        ).tasks
         assert len(claimed) == 1
         assert claimed[0].id == task_id
         # retry_after=0, а не None: дефолтный экспоненциальный бэкофф увёл бы
@@ -358,7 +377,7 @@ async def test_attempts_are_capped_and_the_task_dies(session, source):
     assert task is not None
     assert task.status == TaskStatus.DEAD
 
-    again = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    again = (await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))).tasks
     assert again == []
 
 
@@ -375,9 +394,13 @@ async def test_host_gate_defers_the_next_task_of_the_same_host(session, source):
                 payload={},
             )
         )
-    first = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    first = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert len(first) == 1  # второй адрес того же хоста отложен воротами хоста
-    second = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    second = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert second == []
 
 
@@ -403,7 +426,9 @@ async def test_different_hosts_are_claimed_together(session, source):
             payload={},
         )
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert len(claimed) == 2
     assert {c.host for c in claimed} == {"a.example", "b.example"}
 
@@ -433,7 +458,9 @@ async def test_null_host_tasks_are_not_limited_to_one_per_claim(session, source)
             payload={},
         )
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert len(claimed) == 2
     assert {c.url_normalized for c in claimed} == {
         "https://no-host.example/1",
@@ -506,7 +533,9 @@ async def test_extend_lease_pushes_the_deadline_forward(session, source):
             payload={},
         )
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=5))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=5))
+    ).tasks
     original_lease_until = claimed[0].lease_until
 
     await q.extend_lease(task_id, timedelta(seconds=120))
@@ -533,7 +562,9 @@ async def test_payload_round_trips_as_a_dict_through_raw_sql_claim(session, sour
             payload=payload,
         )
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    ).tasks
     assert isinstance(claimed[0].payload, dict)
     assert claimed[0].payload == payload
 
@@ -674,7 +705,9 @@ async def test_fail_does_not_resurrect_a_finished_task(session, source):
             payload={},
         )
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert [c.id for c in claimed] == [task_id]
     await q.complete(task_id)
     await session.flush()
@@ -806,9 +839,10 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
         return target
 
     async def claim_once() -> list[ClaimedTask]:
-        return await PostgresTaskQueue(worker).claim(
+        result = await PostgresTaskQueue(worker).claim(
             "w-epq", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60)
         )
+        return result.tasks
 
     async def claim_is_active(pid: int) -> bool:
         state = (
@@ -997,13 +1031,17 @@ async def test_a_task_with_run_after_in_the_future_is_not_claimed_until_it_comes
     )
     task_id = await q.enqueue(spec)
 
-    assert await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60)) == []
+    assert (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks == []
 
     # Срок настал — двигаем сам срок, а не системные часы.
     await session.execute(
         sa.update(Task).where(Task.id == task_id).values(run_after=sa.func.clock_timestamp())
     )
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert [c.id for c in claimed] == [task_id]
 
 
@@ -1054,7 +1092,9 @@ async def test_the_gate_of_a_known_host_advances_by_the_interval_stored_in_its_r
         )
     )
 
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert len(claimed) == 1  # иначе ворота не трогались и проверка ниже вакуумна
 
     gate = await session.get(HostGate, host, populate_existing=True)
@@ -1100,7 +1140,7 @@ async def test_a_gate_closed_under_a_running_claim_is_not_rolled_back_by_it(
     worker = session_factory()
     check = session_factory()
     task_id: uuid.UUID | None = None
-    claim_task: asyncio.Task[list[ClaimedTask]] | None = None
+    claim_task: asyncio.Task[ClaimResult] | None = None
     try:
         q_setup = PostgresTaskQueue(setup)
         task_id = await q_setup.enqueue(
@@ -1143,7 +1183,7 @@ async def test_a_gate_closed_under_a_running_claim_is_not_rolled_back_by_it(
         await rival.commit()
         claimed = await asyncio.wait_for(claim_task, timeout=10)
         await worker.commit()
-        assert [c.id for c in claimed] == [task_id]
+        assert [c.id for c in claimed.tasks] == [task_id]
 
         gate = await check.get(HostGate, host)
         assert gate is not None
@@ -1213,7 +1253,9 @@ async def test_a_deferred_task_does_not_shadow_a_ready_task_of_the_same_host(ses
         )
     )
 
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
 
     assert [c.id for c in claimed] == [ready_id]
 
@@ -1247,7 +1289,9 @@ async def test_claim_returns_only_the_kinds_it_was_asked_for(session, source):
         )
     )
 
-    claimed = await q.claim("w1", [TaskKind.COLLECT_LIST], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.COLLECT_LIST], limit=10, lease=timedelta(seconds=60))
+    ).tasks
 
     assert [(c.id, c.kind) for c in claimed] == [(collect_id, TaskKind.COLLECT_LIST)]
 
@@ -1274,7 +1318,9 @@ async def test_claim_hands_out_no_more_tasks_than_the_limit(session, source):
             )
         )
 
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=2, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=2, lease=timedelta(seconds=60))
+    ).tasks
 
     assert len(claimed) == 2
 
@@ -1312,7 +1358,9 @@ async def test_the_urgent_task_of_a_host_is_the_one_claimed(session, source):
         )
     )
 
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
 
     assert [c.id for c in claimed] == [urgent_id]
 
@@ -1345,7 +1393,9 @@ async def test_the_urgent_task_wins_the_last_place_in_the_batch(session, source)
         )
     )
 
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    ).tasks
 
     assert [c.id for c in claimed] == [urgent_id]
 
@@ -1394,7 +1444,9 @@ async def test_finishing_a_task_releases_its_lease(session, source):
         )
     )
 
-    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    ).tasks
     assert {c.id for c in claimed} == {done_id, failed_id}
     for task_id in (done_id, failed_id):
         running = await session.get(Task, task_id, populate_existing=True)
@@ -1505,7 +1557,9 @@ async def test_reap_kills_a_task_that_has_exhausted_its_attempts(session, source
     )
 
     for attempt in range(1, settings.task_max_attempts + 1):
-        claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
+        claimed = (
+            await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
+        ).tasks
         assert [c.id for c in claimed] == [task_id]
         assert claimed[0].attempts == attempt
         await q.reap_expired(datetime.now(UTC))
@@ -1514,7 +1568,9 @@ async def test_reap_kills_a_task_that_has_exhausted_its_attempts(session, source
     assert task is not None
     assert task.attempts == settings.task_max_attempts
     assert task.status == TaskStatus.DEAD
-    assert await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60)) == []
+    assert (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    ).tasks == []
 
 
 async def test_extend_lease_does_not_revive_a_task_the_reaper_took_back(session, source):
@@ -1551,3 +1607,228 @@ async def test_extend_lease_does_not_revive_a_task_the_reaper_took_back(session,
     assert task is not None
     assert task.status == TaskStatus.READY
     assert task.lease_until is None, "extend_lease выдал аренду задаче, которую никто не ведёт"
+
+
+# ---------------------------------------------------------------------------
+# Время пробуждения: `next_ready_at`. Ноль захваченных задач и пустая очередь —
+# разные состояния, и различает их только этот метод (задача 1 этапа 1, Р1).
+# ---------------------------------------------------------------------------
+
+
+async def _clock(session: AsyncSession) -> datetime:
+    """Часы БАЗЫ, а не Python: и ворота, и сроки задач выставляются
+    `clock_timestamp()` внутри SQL, и сравнивать их с `datetime.now()`
+    процесса значило бы сравнивать двое разных часов."""
+    moment: datetime = (await session.execute(sa.text("SELECT clock_timestamp()"))).scalar_one()
+    return moment
+
+
+async def test_a_claim_that_took_nothing_because_of_the_gate_is_not_an_empty_queue(session, source):
+    """СТОРОЖ решения Р1 и долга этапа 0 («`run_once` не различает пустую
+    очередь и закрытые ворота хоста»). Измерено: при боевом интервале
+    документированный цикл `while (n := await run_once(...))` обрабатывает одну
+    задачу и останавливается, оставив полку пустой. Ноль захваченных задач
+    обязан отличаться от пустой очереди — и различает их не `claim`, а
+    `next_ready_at`."""
+    q = PostgresTaskQueue(session)
+    host = "gate-vs-empty.example"
+    for path in ("x", "y"):
+        await q.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source.id,
+                url_normalized=f"https://{host}/{path}",
+                host=host,
+                payload={},
+            )
+        )
+
+    first = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert len(first.tasks) == 1, "вторая задача того же хоста обязана быть отложена воротами"
+
+    before = await _clock(session)
+    second = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+
+    assert second.tasks == []
+    wake_up = await q.next_ready_at([TaskKind.FETCH_PAGE])
+    assert wake_up is not None, (
+        "очередь названа пустой, хотя в ней стоит готовая задача, отсеянная воротами хоста"
+    )
+    assert wake_up > before
+
+
+async def test_an_empty_queue_reports_no_wake_up_time_at_all(session, source):
+    """Обратная половина того же сторожа: `None` означает «готовых задач нет
+    вовсе», и только это. Без пары к тесту выше реализация, возвращающая время
+    всегда, прошла бы первый тест и обманула цикл воркера."""
+    q = PostgresTaskQueue(session)
+
+    assert await q.next_ready_at([TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE]) is None
+
+
+async def test_the_wake_up_time_is_when_a_task_becomes_claimable_not_earlier(session, source):
+    """Раздел «Интерфейсы» задаёт минимум ПО ЗАДАЧАМ от
+    `GREATEST(run_after, ворота хоста)`. Минимум двух минимумов — отдельно по
+    срокам и отдельно по воротам — назвал бы момент, в который не готова ни
+    одна задача: задача с ранним `run_after` на закрытом хосте и задача с
+    поздним `run_after` на открытом дают именно такую пару."""
+    q = PostgresTaskQueue(session)
+    now = await _clock(session)
+    open_host = "wake-open.example"
+    closed_host = "wake-closed.example"
+    gate_opens_at = now + timedelta(seconds=5)
+    late = now + timedelta(hours=1)
+    session.add(HostGate(host=open_host, next_allowed_at=now - timedelta(hours=1)))
+    session.add(HostGate(host=closed_host, next_allowed_at=gate_opens_at))
+    await session.flush()
+    # A: срок далеко в будущем, ворота открыты.
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{open_host}/late",
+            host=open_host,
+            payload={},
+            run_after=late,
+        )
+    )
+    # B: срок уже настал, но ворота закрыты ещё пять секунд.
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{closed_host}/soon",
+            host=closed_host,
+            payload={},
+            run_after=now - timedelta(minutes=1),
+        )
+    )
+
+    wake_up = await q.next_ready_at([TaskKind.FETCH_PAGE])
+
+    assert wake_up == gate_opens_at, (
+        "минимум взят не по задачам: «сейчас» означает минимум двух минимумов "
+        "(ранний срок одной задачи и открытые ворота другой), а в этот момент "
+        "не готова ни одна из них"
+    )
+    assert wake_up != late
+
+
+async def test_the_wake_up_time_ignores_kinds_the_worker_did_not_ask_for(session, source):
+    """Фильтр по `kinds` — часть сигнатуры: воркер, обслуживающий только
+    FETCH_PAGE, не должен просыпаться из-за COLLECT_LIST, которую он всё равно
+    не возьмёт. Это не экономия, а разница между сном и вечным холостым
+    циклом."""
+    q = PostgresTaskQueue(session)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.COLLECT_LIST,
+            source_id=source.id,
+            url_normalized=None,
+            host="kinds-only.example",
+            payload={"entry_point_url": "https://kinds-only.example/feed/"},
+        )
+    )
+
+    assert await q.next_ready_at([TaskKind.FETCH_PAGE]) is None
+    # Иначе проверка выше вакуумна: «None» могло бы означать и то, что метод
+    # не видит вообще ничего.
+    assert await q.next_ready_at([TaskKind.COLLECT_LIST]) is not None
+
+
+async def test_the_wake_up_time_sees_the_gate_the_claim_just_moved(session, source):
+    """Измеренная ловушка реализации, названная и в «Интерфейсах»: соседний CTE
+    НЕ видит эффектов `UPDATE`-CTE того же оператора (проверено на PG 17 —
+    `nxt` видит 3 готовых там, где после оператора их 2). Значит расчёт нельзя
+    втащить внутрь `_CLAIM_SQL`: он вернул бы старое время ворот. Вызов в той
+    же транзакции сразу после захвата обязан видеть уже сдвинутые ворота."""
+    q = PostgresTaskQueue(session)
+    interval = timedelta(milliseconds=get_settings().default_host_interval_ms)
+    assert interval > timedelta(0), "с нулевым интервалом тест ничего не проверяет"
+    host = "just-moved.example"
+    for path in ("x", "y"):
+        await q.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source.id,
+                url_normalized=f"https://{host}/{path}",
+                host=host,
+                payload={},
+            )
+        )
+
+    before = await _clock(session)
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    assert len(claimed.tasks) == 1
+
+    wake_up = await q.next_ready_at([TaskKind.FETCH_PAGE])
+
+    assert wake_up is not None
+    assert wake_up >= before + interval, (
+        f"время пробуждения {wake_up} назначено раньше, чем ворота, сдвинутые "
+        f"только что состоявшимся захватом ({before} + {interval})"
+    )
+
+
+async def test_the_wake_up_time_does_not_count_tasks_that_are_already_running(session, source):
+    """Вторая половина той же ловушки: только что захваченная задача больше не
+    готова. Расчёт, считающий её, вернул бы «сейчас», и воркер крутился бы
+    вхолостую ровно столько, сколько длится обработка пачки."""
+    q = PostgresTaskQueue(session)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://running-only.example/x",
+            host="running-only.example",
+            payload={},
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert len(claimed.tasks) == 1
+
+    assert await q.next_ready_at([TaskKind.FETCH_PAGE]) is None
+
+
+async def test_a_task_without_a_host_is_reported_by_its_run_after_alone(session, source):
+    """Задачи без хоста идут отдельным CTE `null_host_candidates` и воротам не
+    подчиняются вовсе (`queue/postgres.py`). Их время пробуждения — ровно их
+    `run_after`; `LEFT JOIN host_gate` не имеет права превратить его в NULL.
+
+    ПРОСРОЧЕННАЯ задача проверяется отдельно, и это не дубль ради симметрии:
+    заглушка `COALESCE(hg.next_allowed_at, clock_timestamp())` вместо
+    `COALESCE(hg.next_allowed_at, t.run_after)` на задаче со сроком в будущем
+    неотличима (`GREATEST` всё равно выберет срок), а на просроченной
+    подменяет её срок на «сейчас» — то есть `LEFT JOIN` начинает сообщать не
+    то время, которое задача назвала. Проверено мутационным прогоном при
+    подготовке задачи: без второй половины теста подмена выживает.
+    """
+    q = PostgresTaskQueue(session)
+    upcoming = datetime.now(UTC) + timedelta(seconds=30)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://no-host.example/deferred",
+            host=None,
+            payload={},
+            run_after=upcoming,
+        )
+    )
+
+    assert await q.next_ready_at([TaskKind.FETCH_PAGE]) == upcoming
+
+    overdue = datetime.now(UTC) - timedelta(minutes=1)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://no-host.example/overdue",
+            host=None,
+            payload={},
+            run_after=overdue,
+        )
+    )
+
+    assert await q.next_ready_at([TaskKind.FETCH_PAGE]) == overdue

@@ -38,7 +38,7 @@ from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
 
-from .conftest import _load_fixture, _Route
+from .conftest import _load_fixture, _Route, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -53,10 +53,16 @@ _FEED_NORMALIZED = "https://a.example/feed"
 _ARTICLE_NORMALIZED = "https://a.example/blog/campaign-one"
 
 
-async def _crawl(pipeline, source: Source) -> None:
+async def _crawl(pipeline, session, source: Source) -> None:
+    """Полный обход источника: цикл воркера в форме, которую предписывает Р1
+    (круг, сон до названного им `next_ready_at`, остановка по `None`).
+
+    Прежний `while await pipeline.run_once("w1"): pass` при боевом интервале
+    ворот заканчивался после первого круга — до стадии FETCH_PAGE дело не
+    доходило вовсе, потому что статья живёт на одном хосте с лентой.
+    """
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
 
 async def _fetches(session, url_normalized: str) -> list[Fetch]:
@@ -69,7 +75,7 @@ async def test_the_entry_point_download_leaves_a_fetch_row(session, pipeline, so
     владелец в БД. Проверяется не только существование строки, но и то, что
     её `content_sha256` реально разрешается в хранилище: строка `fetch` без
     этого — не ссылка на тело, а обещание."""
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     rows = await _fetches(session, _FEED_NORMALIZED)
     assert len(rows) == 1
@@ -110,7 +116,7 @@ async def test_the_entry_point_fetch_row_records_where_the_request_really_went(
     session.add(source)
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     rows = await _fetches(session, "https://a.example/moved-feed")
     assert len(rows) == 1
@@ -136,7 +142,7 @@ async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(session, pi
     session.add(source)
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     rows = await _fetches(session, protected)
     assert [row.outcome for row in rows] == [Outcome.BOT_PROTECTION]
@@ -164,7 +170,7 @@ async def test_a_publication_points_at_the_fetch_that_produced_it(session, pipel
     в строке загрузки и на полке — одна и та же, то есть публикация ссылается на
     ТУ загрузку, из которой выросла, а не на любую строку подходящего типа.
     """
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     publications = list((await session.execute(select(Publication))).scalars().all())
     assert publications  # непусто — иначе цикл ниже проходит вакуумно
@@ -187,7 +193,7 @@ async def test_both_stages_keep_the_headers_elapsed_and_cascade_step(session, pi
     честное значение — ноль. Мутацию это ловит всё равно: незаполненное
     поле остаётся NULL, а не нулём.
     """
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     rows = list((await session.execute(select(Fetch))).scalars().all())
     by_url = {row.url_normalized: row for row in rows}

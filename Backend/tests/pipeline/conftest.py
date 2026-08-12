@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.config import Settings, get_settings
@@ -24,9 +25,12 @@ from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.journal import ConfigSnapshotRegistry
+from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
+from orion_aggregator.models.task import Task
 from orion_aggregator.pipeline import Pipeline, SessionContext
 from orion_aggregator.queue.postgres import PostgresTaskQueue
+from orion_aggregator.queue.protocol import TaskStatus
 from orion_aggregator.storage.filesystem import FilesystemBlobStore
 from orion_aggregator.storage.protocol import BlobRef, BlobStore
 
@@ -191,24 +195,20 @@ async def http_client(
 
 @pytest.fixture
 def settings() -> Settings:
-    """`default_host_interval_ms=0` — единственная причина: `claim()`
-    воротами по хосту ограничивает выдачу ОДНОЙ задачей на хост за вызов, а
-    все задачи этого пакета тестов — на одном хосте (`a.example`). С
-    дефолтным интервалом (2000мс) плотный цикл
-    `while (n := await pipeline.run_once(...))` без ожидания между
-    вызовами не успевал бы обойти ворота и завершался бы преждевременно,
-    не обработав все задачи. Ноль эмпирически проверен ПРИ ПОДГОТОВКЕ
-    задачи: реальные часы `clock_timestamp()` между двумя последовательными
-    вызовами в одном тесте всегда успевают продвинуться (см. отчёт по
-    задаче) — гонки по времени здесь нет.
+    """Боевой интервал ворот, а не ноль (Р1).
 
-    `max_response_bytes=4096` — тестовые фикстуры (страницы по 0.4-1.8 КБ)
-    комфортно укладываются в этот потолок; тест потолка размера
-    (`test_downloader_stops_at_the_response_size_cap`) использует тело
-    заведомо больше него, оставаясь при этом маленьким и быстрым.
+    Ноль был поставлен этапом 0 ради плотного цикла `while (n := await
+    run_once(...))` и ровно этим скрывал поломку: при боевом значении падают
+    18 тестов конвейера из 36 (измерено при подготовке задачи 1). Значение
+    берётся из умолчания самого `Settings`, а не константой 2000: иначе
+    расхождение теста с боевой настройкой снова стало бы невидимым, а `.env`
+    разработчика молча меняло бы смысл всех тестов пакета.
     """
     return get_settings().model_copy(
-        update={"default_host_interval_ms": 0, "max_response_bytes": 4096}
+        update={
+            "default_host_interval_ms": Settings.model_fields["default_host_interval_ms"].default,
+            "max_response_bytes": 4096,
+        }
     )
 
 
@@ -334,3 +334,69 @@ async def source(session: AsyncSession) -> Source:
     session.add(src)
     await session.flush()
     return src
+
+
+# ---------------------------------------------------------------------------
+# Цикл воркера в тестах: круг, ожидание до названного круга срока, остановка.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class DrainResult:
+    claimed: int
+    settled: int
+    rounds: int
+
+
+async def advance_clock_to(session: AsyncSession, moment: datetime) -> None:
+    """Перевод часов вперёд для тестов: сроки, назначенные НЕ ПОЗЖЕ `moment`,
+    отматываются на «сейчас».
+
+    Почему не `asyncio.sleep(...)` до `moment`. Круг выдаёт по одной задаче на
+    хост, все задачи пакета живут на одном хосте, интервал боевой — честное
+    ожидание стоит 2 с на задачу. Полный срез (4 задачи) — 8 с вместо
+    измеренных 0.48 с, а тест смерти задачи (5 попыток на бэкоффе до часа) не
+    уложится и в потолок 30 с на тест из `pyproject.toml`, то есть перестанет
+    падать по делу и начнёт падать по таймауту.
+
+    Почему это не обход контракта. Отматывается ровно тот срок, который круг
+    САМ назвал в `next_ready_at`, и только он: фильтр `<= moment` оставляет на
+    месте задачу, отложенную дальше (бэкофф повтора). Приём не новый — этап 0
+    уже двигал `run_after` вместо системных часов в
+    `test_a_task_that_dies_writes_the_reason_to_the_journal`; здесь к нему
+    добавлены ворота хоста, потому что ворота — вторая половина того же срока.
+    """
+    await session.execute(
+        sa.update(HostGate)
+        .where(HostGate.next_allowed_at <= moment)
+        .values(next_allowed_at=sa.func.clock_timestamp())
+    )
+    await session.execute(
+        sa.update(Task)
+        .where(Task.status == TaskStatus.READY, Task.run_after <= moment)
+        .values(run_after=sa.func.clock_timestamp())
+    )
+
+
+async def drain(
+    pipeline: Pipeline, session: AsyncSession, worker_id: str = "w1", max_rounds: int = 64
+) -> DrainResult:
+    """Цикл воркера в форме, которую предписывает Р1: круг, затем сон до
+    `next_ready_at`, и остановка только когда его нет.
+
+    Помощник — не обёртка ради краткости, а НЕПРЕРЫВНАЯ проверка контракта:
+    вечно непустой `next_ready_at` упирается в `max_rounds` и падает с
+    внятным текстом, преждевременный `None` оставляет задачи необработанными
+    и роняет утверждения самого теста.
+    """
+    claimed = settled = 0
+    for rounds in range(1, max_rounds + 1):
+        result = await pipeline.run_once(worker_id)
+        claimed += result.claimed
+        settled += result.settled
+        if result.next_ready_at is None:
+            return DrainResult(claimed, settled, rounds)
+        await advance_clock_to(session, result.next_ready_at)
+    raise AssertionError(
+        f"очередь не сошлась за {max_rounds} кругов: next_ready_at не становится None"
+    )

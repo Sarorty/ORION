@@ -192,7 +192,7 @@ async def test_a_crash_after_the_fetch_row_leaves_no_half_written_task(
     monkeypatch.setattr(blob_store, "get", refuses_to_read)
 
     await pipeline.enqueue_source(source)
-    assert await pipeline.run_once("w1") == 1
+    assert (await pipeline.run_once("w1")).claimed == 1
 
     assert await _rows(session, Fetch) == [], (
         "строка слоя загрузок упавшей задачи осталась зафиксированной — "
@@ -231,7 +231,7 @@ async def test_a_failure_to_complete_the_task_rolls_back_the_rows_it_wrote(
     monkeypatch.setattr(queue, "complete", refuses_to_complete)
 
     await pipeline.enqueue_source(source)
-    assert await pipeline.run_once("w1") == 1
+    assert (await pipeline.run_once("w1")).claimed == 1
 
     assert await _rows(session, Fetch) == []
     assert await _rows(session, RawItem) == []

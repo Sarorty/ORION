@@ -55,7 +55,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Protocol
 from urllib.parse import urljoin
 
@@ -118,6 +119,28 @@ _TERMINAL_OUTCOMES: tuple[Outcome, ...] = tuple(
 перечисляется здесь строками: список исходов уже дважды дрейфовал (последним
 добавился `response_too_large`), и перечисление разошлось бы с ним молча —
 новый исход просто не попал бы ни под одну ветку."""
+
+
+@dataclass(frozen=True, slots=True)
+class RoundResult:
+    """Исход одного круга обработчика (Р1).
+
+    Число захваченных задач само по себе не отвечает на вопрос, ради
+    которого воркер его спрашивает: ноль означает и «очередь пуста», и «все
+    готовые задачи отсеяны воротами хоста». Цикл
+    `while (n := await run_once(...))`, стоявший в документах этапа 0 как
+    критерий готовности, при боевом интервале ворот (2000 мс) обрабатывает
+    одну задачу и останавливается, оставив полку пустой.
+    """
+
+    claimed: int
+    settled: int
+    """Сколько задач круга дошло до терминального исхода. Отличается от
+    `claimed` на те, что ушли в повтор."""
+    next_ready_at: datetime | None
+    """Считается в КОНЦЕ круга, вызовом `TaskQueue.next_ready_at` — после
+    того, как круг поставил порождённые им задачи. Значение, взятое при
+    захвате, устарело бы к этому моменту."""
 
 
 class SessionContext(Protocol):
@@ -184,18 +207,31 @@ class Pipeline:
             await session.commit()
             return task_id
 
-    async def run_once(self, worker_id: str) -> int:
-        """Захватывает пачку задач и обрабатывает их одну за другой.
+    async def run_once(self, worker_id: str) -> RoundResult:
+        """Захватывает пачку задач, обрабатывает их одну за другой и
+        возвращает ИСХОД круга (Р1).
 
-        Возвращает число ЗАХВАЧЕННЫХ задач — включая те, что упали: пачка
+        Цикл `while (n := await pipeline.run_once(...)):`, который документы
+        этапа 0 приводили как критерий готовности, НЕВЕРЕН и здесь отменён.
+        Ноль захваченных задач не означает пустую очередь: `claim()` отбирает
+        кандидатов с предикатом `hg.next_allowed_at <= clock_timestamp()`,
+        поэтому ноль возвращается и тогда, когда все готовые задачи отсеяны
+        воротами хоста. При боевом интервале (2000 мс) такой цикл
+        обрабатывает одну задачу и останавливается, оставив полку пустой.
+        Вместо него — цикл, который спит до `RoundResult.next_ready_at` и
+        останавливается только на `None`.
+
+        `claimed` считает ВСЕ выданные задачи, включая упавшие: пачка
         обработана до конца в любом случае, а исход каждой задачи виден в
-        журнале решений и в её `last_outcome`, а не в этом числе. Ноль
-        означает пустую очередь и завершает цикл
-        `while (n := await pipeline.run_once(...)):` (критерий готовности
-        этапа 0).
+        журнале решений и в её `last_outcome`, а не в этом числе. `settled`
+        считает только те, что ПОКИНУЛИ очередь, — успешно завершённые и
+        умершие по исчерпании попыток; ушедшая в повтор задача не считается.
+        Определение задано СУДЬБОЙ задачи, а не группой исхода: маршрутизация
+        исходов меняется отдельно и смысл этого счётчика менять не должна.
         """
+        settled = 0
         async with self._session_factory() as session:
-            claimed = await self._queue.claim(
+            claim_result = await self._queue.claim(
                 worker_id,
                 _CLAIM_KINDS,
                 limit=_CLAIM_BATCH_SIZE,
@@ -206,7 +242,7 @@ class Pipeline:
             # не должно откатывать сам факт того, что она была выдана.
             await session.commit()
 
-            for task in claimed:
+            for task in claim_result.tasks:
                 journal = DecisionJournal(session, self._config_snapshot_id)
                 try:
                     if task.kind is TaskKind.COLLECT_LIST:
@@ -218,6 +254,9 @@ class Pipeline:
                     # задачи (см. докстринг модуля, п.2): один
                     # `session.commit()` на весь блок.
                     await session.commit()
+                    # Задача покинула очередь — считается ПОСЛЕ коммита, а не
+                    # до: незакоммиченное завершение задачи не факт.
+                    settled += 1
                 except Exception as error:  # noqa: BLE001
                     # Перехват намеренно слепой, и `noqa` выше стоит именно
                     # поэтому: любое исключение обработки одной задачи — это
@@ -247,14 +286,29 @@ class Pipeline:
                     # вместе, одной транзакцией: отказ без причины в журнале
                     # — та же молчаливая потеря, только на один шаг позже.
                     await session.rollback()
-                    await self._record_task_failure(session, task, error)
+                    status = await self._record_task_failure(session, task, error)
                     await session.commit()
+                    # Умершая задача очередь ПОКИНУЛА, вернувшаяся в повтор —
+                    # нет. Судьба берётся у очереди (`fail()` применяет порог
+                    # попыток), а не пересчитывается здесь.
+                    if status is TaskStatus.DEAD:
+                        settled += 1
                     continue
-            return len(claimed)
+
+            # ПОСЛЕ обработки пачки и последнего коммита, а не при захвате:
+            # круг сам порождает задачи (обход листинга ставит FETCH_PAGE), и
+            # значение, взятое в начале, отчиталось бы о пустой очереди при
+            # непочатых задачах — см. `TaskQueue.next_ready_at`.
+            next_ready_at = await self._queue.next_ready_at(_CLAIM_KINDS)
+            return RoundResult(
+                claimed=len(claim_result.tasks),
+                settled=settled,
+                next_ready_at=next_ready_at,
+            )
 
     async def _record_task_failure(
         self, session: AsyncSession, task: ClaimedTask, error: Exception
-    ) -> None:
+    ) -> TaskStatus:
         """Отказ задачи, упавшей с исключением: возврат в очередь (или смерть
         по исчерпании попыток) плюс запись причины в журнал решений.
 
@@ -324,6 +378,12 @@ class Pipeline:
                 "error_type": type(error).__name__,
             },
         )
+        # Судьба задачи возвращается вызывающему: `run_once` считает по ней
+        # `RoundResult.settled` (задача, ушедшая в повтор, очередь не
+        # покинула), и пересчитывать порог попыток на своей стороне он не
+        # имеет права — иначе `task_max_attempts` сравнивался бы в двух
+        # местах и мог бы разъехаться.
+        return status
 
     async def _process_collect_list(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask

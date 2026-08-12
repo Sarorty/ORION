@@ -187,7 +187,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.models.task import Task
-from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskSpec, TaskStatus
+from orion_aggregator.queue.protocol import (
+    ClaimedTask,
+    ClaimResult,
+    TaskKind,
+    TaskSpec,
+    TaskStatus,
+)
 
 _BACKOFF_BASE_S = 60
 _BACKOFF_CAP_S = 3600
@@ -318,6 +324,34 @@ _CLAIM_SQL = sa.text(
     """
 ).bindparams(sa.bindparam("kinds", expanding=True))
 
+# Ближайший момент, когда появится пригодная к выдаче задача (Р1). Три вещи
+# здесь существенны:
+#
+# 1. ОТДЕЛЬНЫЙ оператор, а не CTE внутри `_CLAIM_SQL`. Соседние CTE одного
+#    оператора видят один снапшот и не видят эффектов друг друга (измерено на
+#    PG 17: расчёт рядом с `updated` видит 3 готовых задачи там, где после
+#    оператора их 2). Внутри `_CLAIM_SQL` он вернул бы старое время ворот и
+#    посчитал бы только что захваченные задачи готовыми.
+# 2. `GREATEST` ПО ЗАДАЧЕ, а не минимум двух минимумов отдельно по срокам и
+#    отдельно по воротам: задача с ранним `run_after` на закрытом хосте и
+#    задача с поздним `run_after` на открытом дали бы момент, в который не
+#    готова ни одна.
+# 3. `COALESCE(hg.next_allowed_at, t.run_after)`, а не `COALESCE(…, now())`:
+#    задача без хоста воротам не подчиняется вовсе (`null_host_candidates` в
+#    `_CLAIM_SQL`), и `LEFT JOIN` не имеет права ни занулить, ни ускорить её
+#    срок.
+#
+# Предиката `t.run_after <= clock_timestamp()` здесь нет и быть не должно:
+# оператор спрашивает про будущее, а не про то, что готово сейчас.
+_NEXT_READY_SQL = sa.text(
+    """
+    SELECT min(GREATEST(t.run_after, COALESCE(hg.next_allowed_at, t.run_after)))
+    FROM task t
+    LEFT JOIN host_gate hg ON hg.host = t.host
+    WHERE t.status = 'ready' AND t.kind IN :kinds
+    """
+).bindparams(sa.bindparam("kinds", expanding=True))
+
 _REAP_SQL = sa.text(
     f"""
     UPDATE task
@@ -391,7 +425,14 @@ class PostgresTaskQueue:
 
     async def claim(
         self, worker_id: str, kinds: list[TaskKind], limit: int, lease: timedelta
-    ) -> list[ClaimedTask]:
+    ) -> ClaimResult:
+        """Захватывает до `limit` задач под аренду `lease`.
+
+        Пустой `ClaimResult.tasks` НЕ означает пустую очередь: готовые задачи
+        могли быть отсеяны воротами хоста (`hg.next_allowed_at <=
+        clock_timestamp()` в CTE `candidates`). Различает эти два случая
+        только `next_ready_at` — см. его докстринг и Р1.
+        """
         result = await self._session.execute(
             _CLAIM_SQL,
             {
@@ -416,7 +457,24 @@ class PostgresTaskQueue:
                     lease_until=row["lease_until"],
                 )
             )
-        return claimed
+        return ClaimResult(tasks=claimed)
+
+    async def next_ready_at(self, kinds: list[TaskKind]) -> datetime | None:
+        """Ближайший момент, когда появится задача, пригодная к выдаче, —
+        контракт целиком в `queue/protocol.py`.
+
+        Одна SQL-константа на обе двери (прямой вызов и вызов из конца круга
+        конвейера), чтобы формула не разъехалась между копиями, как уже
+        раздваивался `_ATTEMPTS_EXHAUSTED_SQL`. Цена — ещё один проход по
+        готовым задачам, того же порядка, что уже делает `DISTINCT ON (host)`
+        в `_CLAIM_SQL`.
+
+        `min()` по пустой выборке в PostgreSQL — NULL, и это ровно тот ответ,
+        который нужен: готовых задач нет вовсе.
+        """
+        result = await self._session.execute(_NEXT_READY_SQL, {"kinds": [k.value for k in kinds]})
+        moment: datetime | None = result.scalar_one()
+        return moment
 
     async def complete(self, task_id: uuid.UUID) -> None:
         """Переводит в `done` задачу, которая СЕЙЧАС в работе.

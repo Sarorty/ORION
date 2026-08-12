@@ -34,7 +34,7 @@ from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind
 
-from .conftest import _load_fixture, _Route
+from .conftest import _load_fixture, _Route, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -83,10 +83,16 @@ async def _feed_source(session, name: str, entry_point_url: str) -> Source:
     return source
 
 
-async def _crawl(pipeline, source: Source) -> None:
+async def _crawl(pipeline, session, source: Source) -> None:
+    """Полный обход источника: цикл воркера в форме, которую предписывает Р1
+    (круг, сон до названного им `next_ready_at`, остановка по `None`).
+
+    Прежний `while await pipeline.run_once("w1"): pass` при боевом интервале
+    ворот заканчивался после первого круга — ни одна статья до полки не
+    доезжала, потому что все они живут на одном хосте с лентой.
+    """
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
 
 async def _publication(session, url_normalized: str) -> Publication | None:
@@ -129,14 +135,14 @@ async def test_a_transient_fetch_failure_does_not_lose_the_publication(
     http_routes[article] = _Route(503, _HTML, body=_load_fixture("unit42_article_1.html"))
     source = await _feed_source(session, "flaky", "https://a.example/flaky-feed/")
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     first_attempt = await _fetches(session, article)
     assert [f.outcome for f in first_attempt] == [Outcome.SOURCE_UNREACHABLE]
 
     # Сервер починился.
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     assert _requested(recorded_requests, article) == 2  # второй обход реально дошёл до сети
     publication = await _publication(session, article)
@@ -164,7 +170,7 @@ async def test_an_address_settled_with_a_terminal_outcome_is_rejected_by_the_gat
     )
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     gate = [d for d in await _decisions(session, settled) if d.stage == "gate"]
     assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
@@ -254,7 +260,7 @@ async def test_a_non_terminal_publication_does_not_close_the_address_at_the_gate
     )
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     gate = [d for d in await _decisions(session, unsettled) if d.stage == "gate"]
     assert [d.outcome for d in gate] == []
@@ -273,7 +279,7 @@ async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
     http_routes["https://a.example/protected-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     source = await _feed_source(session, "protected", "https://a.example/protected-feed/")
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     assert await _publication(session, article) is None
     fetches = await _fetches(session, article)
@@ -311,7 +317,7 @@ async def test_a_terminal_not_material_outcome_reaches_the_shelf_under_its_own_n
     http_routes[article] = _Route(200, "application/pdf", body=b"%PDF-1.7\n" + b"x" * 200)
     source = await _feed_source(session, "pdf", "https://a.example/pdf-feed/")
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     publication = await _publication(session, article)
     assert publication is not None, "терминальный исход обязан оседать на полке"
@@ -323,7 +329,7 @@ async def test_a_terminal_not_material_outcome_reaches_the_shelf_under_its_own_n
 
     # И этот исход терминален по-настоящему: второй обход не идёт в сеть.
     requested_once = _requested(recorded_requests, article)
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
     assert _requested(recorded_requests, article) == requested_once
     gate = [d for d in await _decisions(session, article) if d.stage == "gate"]
     assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
@@ -343,7 +349,7 @@ async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
     source = await _feed_source(session, "twice", "https://a.example/twice-feed/")
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     tasks = await session.execute(
         select(func.count())
@@ -383,7 +389,7 @@ async def test_the_downloader_is_given_the_raw_address_not_the_normalized_one(
     http_routes[raw_ref] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
     source = await _feed_source(session, "raw", "https://a.example/raw-feed/")
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     requested = {str(r.url) for r in recorded_requests}
     assert raw_slash in requested
@@ -422,7 +428,7 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     )
     source = await _feed_source(session, "relative", "https://a.example/relative-feed/")
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     assert _requested(recorded_requests, "https://a.example/relative/article/") == 1
     publication = await _publication(session, "https://a.example/relative/article")
@@ -460,7 +466,7 @@ async def test_a_moved_feed_resolves_its_relative_links_against_the_address_it_l
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
     source = await _feed_source(session, "moved-section", configured)
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     assert _requested(recorded_requests, article) == 1
     # Достройка от адреса из реестра дала бы вот это — раздел, которого больше
@@ -500,7 +506,7 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     http_routes[feed] = _Route(200, _ATOM, body=_atom_feed("ftp://a.example/archive.zip"))
     source = await _feed_source(session, "broken-links", feed)
 
-    await _crawl(pipeline, source)
+    await _crawl(pipeline, session, source)
 
     rows = await session.execute(
         select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
