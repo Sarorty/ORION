@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -30,7 +31,6 @@ _BROKEN_LINK_FEED = """<?xml version="1.0" encoding="UTF-8"?>
   <updated>2026-08-01T12:00:00Z</updated>
   <entry>
     <title>Без ссылки вовсе</title>
-    <id>tag:a.example,2026:no-link</id>
   </entry>
   <entry>
     <title>Неподдерживаемая схема</title>
@@ -44,6 +44,28 @@ _BROKEN_LINK_FEED = """<?xml version="1.0" encoding="UTF-8"?>
   </entry>
 </feed>
 """.encode()
+"""У первой записи нет НИ `<link>`, НИ `<id>` — и это существенно, а не
+небрежность фикстуры. `feedparser` подставляет в `entry.link` атомный `<id>`,
+если своей ссылки у записи нет: пока `<id>` здесь стоял, `entry.link` был равен
+`'tag:a.example,2026:no-link'`, запись уходила по ветке «ссылка не
+нормализовалась», а ветка «ссылки нет вовсе» (`if not link`) не исполнялась ни
+разу за весь прогон — при верном итоговом `skipped == 2`, который держался на
+двух срабатываниях ОДНОЙ ветки."""
+
+_EMPTY_LINK_HREF_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Лента с пустым href</title>
+  <id>https://a.example/feed/</id>
+  <updated>2026-08-01T12:00:00Z</updated>
+  <entry>
+    <title>Ссылка есть, но пустая</title>
+    <link href="" rel="alternate"/>
+    <id>tag:a.example,2026:empty-href</id>
+  </entry>
+</feed>
+""".encode()
+"""`<link href=""/>` — не то же самое, что отсутствующая ссылка: `feedparser`
+отдаёт для неё `entry.link == ''` (а не `None` и не подстановку `<id>`)."""
 
 
 _ATOM_UPDATED_ONLY_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -76,6 +98,22 @@ _BOTH_DATES_FEED = """<?xml version="1.0" encoding="UTF-8"?>
   </entry>
 </feed>
 """.encode()
+
+_ATOM_PUBLISHED_ONLY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Только published</title>
+  <id>https://a.example/feed/</id>
+  <updated>2026-05-10T12:00:00Z</updated>
+  <entry>
+    <title>Запись без updated</title>
+    <link href="https://a.example/blog/published-only/" rel="alternate"/>
+    <id>tag:a.example,2026:published-only</id>
+    <published>2026-05-01T08:00:00Z</published>
+  </entry>
+</feed>
+""".encode()
+"""Запись, у которой есть `<published>`, но НЕТ `<updated>`, — вход, на котором
+`FeedParserDict.__getitem__` тихо подставляет одно поле вместо другого."""
 
 _RSS_PUBDATE_ONLY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -160,8 +198,65 @@ def test_rss_entry_with_only_pubdate_keeps_its_date() -> None:
 
 def test_entries_whose_link_does_not_normalize_are_skipped_and_counted() -> None:
     """Решение 4 задачи: вызывающий код узнаёт число пропущенных записей,
-    чтобы зажурналировать их, а не потерять молча."""
+    чтобы зажурналировать их, а не потерять молча.
+
+    Обе ветки отказа считаются в один и тот же `skipped`, и обе обязаны в нём
+    оказаться: первая запись фикстуры не имеет ссылки ВОВСЕ (ветка
+    `if not link`), вторая ведёт на неподдерживаемую схему (ветка
+    `resolved is None`). Пока у первой записи стоял `<id>`, `feedparser`
+    подставлял его в `entry.link`, и первая ветка не исполнялась — см.
+    докстринг фикстуры."""
     result = collect_feed(_BROKEN_LINK_FEED, "https://a.example/feed/")
     assert result.skipped == 2  # без ссылки вовсе + неподдерживаемая схема (ftp)
     assert len(result.entries) == 1
     assert result.entries[0].url_normalized == "https://a.example/blog/valid"
+
+
+def test_an_entry_with_an_empty_link_href_is_skipped_not_resolved_to_the_feed_itself() -> None:
+    """Пустая ссылка — отсутствующая ссылка, а не относительная.
+
+    `resolve_link(base, "")` по правилам `urljoin` возвращает САМ базовый адрес,
+    то есть адрес ленты. Если проверять `link is None` вместо `not link`, запись
+    с `<link href=""/>` превращается в «статью», чей адрес — страница листинга
+    этой же ленты: она ставится в очередь, качается, классифицируется и почти
+    наверняка получает терминальный исход, после которого `_is_settled` закрывает
+    её адрес НАВСЕГДА, а `upsert` (on_conflict_do_nothing) больше не пустит его
+    обратно. Плюс запись не попадает в `skipped`, то есть потеря ещё и
+    беззвучна."""
+    result = collect_feed(_EMPTY_LINK_HREF_FEED, "https://a.example/feed/")
+    assert result.entries == []
+    assert result.skipped == 1
+
+
+def test_payload_keeps_every_string_field_of_the_entry() -> None:
+    """`RawItem.payload` — сырое свидетельство «мы видели вот это»: единственное,
+    по чему запись опознаётся при разборе инцидента, если её адрес уже
+    переписан или страница уже недоступна. `id` (guid) — вообще единственный
+    опознавательный признак записи, кроме адреса. Поэтому проверяется точный
+    состав словаря, а не «непусто»: молчаливое исчезновение поля из
+    `_ENTRY_PAYLOAD_STRING_FIELDS` иначе не видно ниоткуда."""
+    content = (_FIXTURES_DIR / "unit42_feed.xml").read_bytes()
+    result = collect_feed(content, "https://a.example/feed/")
+    assert result.entries[0].payload == {
+        "id": "https://a.example/blog/campaign-one/",
+        "title": "Первая кампания: разбор новой угрозы",
+        "link": "https://a.example/blog/campaign-one/",
+        "summary": "Описание первой кампании для тестовой фикстуры ORION.",
+        "published": "2026-08-01T09:00:00Z",
+        "updated": "2026-08-01T09:00:00Z",
+    }
+
+
+def test_payload_does_not_invent_a_field_the_entry_does_not_have() -> None:
+    """`feedparser.FeedParserDict.__getitem__` при отсутствии `updated`, но
+    наличии `published`, тихо подставляет второе вместо первого и кидает
+    `DeprecationWarning` (issue 310). Без проверки `key in entry` в сырых данных
+    появлялось бы поле, которого в ленте не было, а сборка под `-W error`
+    падала бы на записях, с которыми всё в порядке."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = collect_feed(_ATOM_PUBLISHED_ONLY_FEED, "https://a.example/feed/")
+    payload = result.entries[0].payload
+    assert payload["published"] == "2026-05-01T08:00:00Z"
+    assert "updated" not in payload
+    assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
