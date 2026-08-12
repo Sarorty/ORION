@@ -16,6 +16,7 @@ lifespan-события, а обе зависимости приложения, 
 ходит в `/health` через неподменённый `get_session`.
 """
 
+import asyncio
 import socket
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
@@ -27,7 +28,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orion_aggregator.api.app import app, get_app_settings, get_session
+from orion_aggregator.api.app import _probe_database, app, get_app_settings, get_session
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.db.session import make_engine, make_sessionmaker
 from orion_aggregator.domain.outcomes import Outcome
@@ -192,6 +193,89 @@ async def test_health_endpoint_returns_503_when_the_database_is_unreachable(
     assert body["blob_store"] == "ok"
 
 
+async def test_health_endpoint_reports_both_probes_when_both_are_broken(
+    session: AsyncSession, tmp_path: Path
+):
+    """Мёртвая база НЕ отменяет пробу хранилища.
+
+    Утверждение `blob_store == "ok"` в тесте выше не отличает «проверили и
+    ок» от «не проверяли»: если проба хранилища выполняется только при живой
+    базе, оба теста остаются зелёными, а оператор во время инцидента видит
+    `database: error, blob_store: ok`, чинит базу и не знает, что хранилище
+    тоже мертво. 503 при этом отдаётся в обоих случаях — ломается ровно тот
+    сигнал «что именно сломано», ради которого пробы делались настоящими.
+
+    Поэтому здесь сломаны ОБА: база недостижима и `blob_root` недоступен для
+    записи, и ответ обязан назвать обе поломки.
+    """
+    unwritable = tmp_path / "unwritable"
+    unwritable.mkdir()
+    unwritable.chmod(0o500)
+
+    engine = make_engine(f"postgresql+asyncpg://orion:orion@127.0.0.1:{_closed_port()}/orion_test")
+    sessionmaker = make_sessionmaker(engine)
+
+    async def _dead_session() -> AsyncIterator[AsyncSession]:
+        async with sessionmaker() as s:
+            yield s
+
+    app.dependency_overrides[get_session] = _dead_session
+    app.dependency_overrides[get_app_settings] = _override_settings(Settings(blob_root=unwritable))
+    try:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            response = await ac.get("/health")
+    finally:
+        app.dependency_overrides.clear()
+        unwritable.chmod(0o700)
+        await engine.dispose()
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["database"] == "error"
+    assert body["blob_store"] == "error"
+    assert body["status"] == "error"
+
+
+async def test_health_probe_leaves_no_files_behind(client, tmp_path: Path):
+    """Проба записи убирает за собой.
+
+    Проба ходит по расписанию (обычно раз в несколько секунд) и пишет
+    временный файл прямо в `blob_root` — туда же, где лежат настоящие копии
+    страниц. Не удалённый пробный файл — это тысячи `.health-probe-*` в сутки
+    вперемешку с блобами: сначала мусор в хранилище, потом упёршиеся квота или
+    inode'ы, и падает хранилище, а не health-check. Ни один существующий тест
+    после `/health` в каталог не заглядывает.
+    """
+    assert list(tmp_path.iterdir()) == []
+
+    for _ in range(2):
+        response = await client.get("/health")
+        assert response.status_code == 200
+        assert response.json()["blob_store"] == "ok"
+
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_probe_database_does_not_swallow_cancellation():
+    """Отмена запроса — не отказ базы.
+
+    `_probe_database` перехватывает НАМЕРЕННО слепо (`except Exception`), и
+    докстринг отдельно проговаривает, что `BaseException` при этом не ловится:
+    `asyncio.CancelledError` означает снятие запроса, а не поломку базы, и
+    проглотить его значило бы соврать «база в порядке» отменённому запросу и
+    помешать корректному завершению по сигналу. Ширину этого перехвата не
+    сторожил никто — расширение до `BaseException` не роняло ни одного теста.
+    """
+
+    class _CancellingSession:
+        async def execute(self, *args, **kwargs):
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _probe_database(_CancellingSession())
+
+
 async def test_acceptance_metrics_endpoint_returns_values_and_thresholds(
     client, session: AsyncSession, source: Source
 ):
@@ -234,6 +318,59 @@ async def test_acceptance_metrics_endpoint_returns_values_and_thresholds(
     assert body["refetch_ratio"]["threshold"] == 1.05
     assert body["outcome_breakdown"]["taken"]["accepted"] == 1
     assert body["outcome_breakdown"]["extract_failed"]["unknown_failure"] == 1
+
+
+async def test_refetch_ratio_exactly_at_the_threshold_meets_it(
+    client, session: AsyncSession, source: Source
+):
+    """Порог записан как «≤ 1,05»: значение РОВНО 1.05 — сдано, а не провалено.
+
+    Сравнение с порогом сторожили только равенство самой константы 1.05 в
+    ответе и данные, дающие значение далеко от неё, — то есть подмена `<=` на
+    `<` не роняла ничего. Это ложный ОТКАЗ (дешёвый, виден сразу), но
+    объявлять несданным ровно то значение, которое брифом объявлено сданным, —
+    это расхождение кода с критерием приёмки, а не консервативная настройка.
+
+    21 загрузка по 20 различным адресам даёт ровно 21/20 = 1.05 в двоичной
+    арифметике без округления.
+    """
+    window_start = datetime(2026, 6, 1, tzinfo=UTC)
+    fetches = [
+        Fetch(
+            source_id=source.id,
+            url_normalized=f"https://a.example/threshold-{i}",
+            final_url=f"https://a.example/threshold-{i}",
+            outcome=Outcome.ACCEPTED,
+            fetched_at=window_start + timedelta(minutes=i),
+        )
+        for i in range(20)
+    ]
+    # Двадцать первая загрузка — повтор уже виденного адреса: 21 / 20 = 1.05.
+    fetches.append(
+        Fetch(
+            source_id=source.id,
+            url_normalized="https://a.example/threshold-0",
+            final_url="https://a.example/threshold-0",
+            outcome=Outcome.ACCEPTED,
+            fetched_at=window_start + timedelta(minutes=30),
+        )
+    )
+    session.add_all(fetches)
+    await session.flush()
+
+    response = await client.get(
+        "/metrics/acceptance",
+        params={
+            "since": window_start.isoformat(),
+            "until": (window_start + timedelta(days=1)).isoformat(),
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["refetch_ratio"]["value"] == 1.05
+    assert body["refetch_ratio"]["threshold"] == 1.05
+    assert body["refetch_ratio"]["meets_threshold"] is True
 
 
 async def test_acceptance_metrics_endpoint_reports_zero_refetch_ratio_for_an_empty_window(client):

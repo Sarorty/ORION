@@ -66,7 +66,8 @@ async def _partition_exists(connection, name: str) -> bool:
 async def test_lifespan_creates_the_decision_partitions_for_this_month_and_the_next(
     migrated_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Партиции журнала обязаны существовать после старта приложения.
+    """Партиции журнала обязаны существовать НА ВРЕМЯ РАБОТЫ приложения, а не
+    к моменту его остановки.
 
     Партиции на текущий и следующий месяц в тестовой базе уже создала
     миграция 0004, поэтому просто «проверить, что они есть» — проверка,
@@ -75,6 +76,15 @@ async def test_lifespan_creates_the_decision_partitions_for_this_month_and_the_n
     не пишут (все решения тестов датируются `now()` и попадают в текущий
     месяц), поэтому удаление ничего не разрушает, а `_lifespan` обязан
     вернуть её на место.
+
+    Проверка стоит ВНУТРИ `lifespan_context`, до выхода из него, и это
+    существенно: прежняя редакция смотрела на партиции после выхода и потому
+    не отличала создание на старте от создания на ОСТАНОВКЕ. Разница не
+    теоретическая — партиции нужны работающему конвейеру, и создание их после
+    `yield` означало бы, что первого числа месяца журнал пишет в
+    несуществующую партицию, а поскольку журналирует каждая стадия, встаёт
+    вся обработка. Ошибка при этом календарная: набор тестов, гонявшийся не в
+    тот день, зелёный.
     """
     # database_url — та же тестовая база, что мигрировала фикстура, а не
     # продовая по умолчанию: `_lifespan` строит движок именно по ней.
@@ -100,14 +110,43 @@ async def test_lifespan_creates_the_decision_partitions_for_this_month_and_the_n
                     # самим _lifespan, — не подменённые: без этого запроса ни
                     # то, ни другое не исполнялось бы ни в одном тесте.
                     response = await ac.get("/health")
+
+                async with engine.connect() as connection:
+                    assert await _partition_exists(connection, _partition_name(db_month))
+                    assert await _partition_exists(connection, _partition_name(next_month))
         finally:
             app.dependency_overrides.clear()
 
         assert response.status_code == 200
         assert response.json()["database"] == "ok"
-
-        async with engine.connect() as connection:
-            assert await _partition_exists(connection, _partition_name(db_month))
-            assert await _partition_exists(connection, _partition_name(next_month))
     finally:
         await engine.dispose()
+
+
+async def test_lifespan_refuses_to_start_when_the_partitions_cannot_be_created(
+    migrated_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Отказ создания партиций обязан остановить старт, а не быть проглоченным.
+
+    Решение записано в самом `_lifespan` («падение здесь намеренно не
+    проглатывается»), но не сторожилось ничем: обёртка вызова в `try/except`
+    оставляла весь набор зелёным. Цена молчаливого проглатывания — приложение
+    поднимается «здоровым», `/health` отвечает 200, а первая же запись в
+    журнал падает с «no partition of relation decision found for row»; так как
+    журналирует КАЖДАЯ стадия конвейера, встаёт вся обработка, и искать
+    причину будут в конвейере, а не в старте, который отрапортовал об успехе.
+    """
+    settings = Settings(blob_root=tmp_path, database_url=migrated_database)
+    monkeypatch.setattr("orion_aggregator.api.app.get_app_settings", lambda: settings)
+
+    async def _explode(session) -> None:
+        raise RuntimeError("партиции журнала не создались")
+
+    monkeypatch.setattr(
+        "orion_aggregator.api.app.ensure_decision_partitions_for_current_and_next_month",
+        _explode,
+    )
+
+    with pytest.raises(RuntimeError, match="партиции журнала не создались"):
+        async with app.router.lifespan_context(app):
+            pass  # pragma: no cover — до тела старт дойти не должен
