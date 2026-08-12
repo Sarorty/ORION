@@ -124,6 +124,46 @@ async def test_refetch_ratio_returns_zero_for_an_empty_window(session):
     assert ratio == 0.0
 
 
+async def test_refetch_ratio_ignores_downloads_made_before_the_window(session, source):
+    """Загрузки СТАРШЕ `since` не считаются — ни в числителе, ни в знаменателе.
+
+    `test_refetch_ratio_window_is_half_open` проверяет обе границы строками,
+    стоящими РОВНО на них, и потому ловит сдвиг границы на такт (`>` вместо
+    `>=`), но не ловит полное отсутствие нижнего фильтра: строк левее `since`
+    у него нет вовсе. Разница между этими двумя поломками не косметическая —
+    метрика без нижнего края считается по всей истории, длинный хвост
+    уникальных адресов тянет отношение к 1.0, и окно, в котором страницы
+    качались по три раза, проходит порог 1,05 молча.
+
+    Здесь два скачивания одного адреса лежат ДО окна и одно — внутри, все три
+    по ОДНОМУ адресу, поэтому результат численно различает три исхода:
+    посчитаны все три — 3.0, ни одной — 0.0, и только при верном нижнем крае
+    окна — 1.0.
+    """
+    since = datetime(2026, 4, 1, tzinfo=UTC)
+    until = datetime(2026, 5, 1, tzinfo=UTC)
+    session.add_all(
+        [
+            Fetch(
+                source_id=source.id,
+                url_normalized="https://a.example/long-tail",
+                final_url="https://a.example/long-tail",
+                outcome=outcome,
+                fetched_at=moment,
+            )
+            for moment, outcome in (
+                (since - timedelta(days=2), Outcome.TIMEOUT),
+                (since - timedelta(days=1), Outcome.ACCEPTED),
+                (since + timedelta(days=1), Outcome.ACCEPTED),
+            )
+        ]
+    )
+    await session.flush()
+
+    ratio = await refetch_ratio(session, since=since, until=until)
+    assert ratio == 1.0
+
+
 async def test_refetch_ratio_window_is_half_open(session, source):
     """Строка ровно в `since` входит в окно, строка ровно в `until` — нет.
 
@@ -259,6 +299,85 @@ async def test_generic_outcome_share_catches_unknown_failure(session, source):
     assert share_after_successes == pytest.approx(0.1)
 
 
+async def test_generic_outcome_share_counts_every_generic_decision(session, source):
+    """Числитель — СКОЛЬКО обобщённых решений, а не «встречались ли они».
+
+    Все существующие тесты числителя кладут в окно ровно одно обобщённое
+    решение, а на одной строке `count(...)` и `count(distinct ...)` дают
+    одинаковый ответ — то есть схлопывание числителя в «1» ими не различимо.
+    Цена схлопывания максимальная и молчаливая: тысяча `unknown_failure` из
+    тысячи решений дала бы долю 1/1000 = 0.001 ≤ 1% и объявила бы этап
+    сданным ровно на той болезни, ради измерения которой метрика написана
+    (единственная фраза предшественника, встретившаяся 3165 раз).
+
+    Два обобщённых решения из четырёх → 0.5. Схлопнутый числитель дал бы
+    0.25, и тест это видит.
+    """
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    for i in range(2):
+        await journal.record(
+            stage=PipelineStage.CLASSIFY,
+            outcome=Outcome.UNKNOWN_FAILURE,
+            reason=f"классификатор не смог присвоить типизированный исход #{i}",
+            source_id=source.id,
+            url_normalized=f"https://a.example/generic-{i}",
+            source_rules_version=1,
+        )
+    for i in range(2):
+        await journal.record(
+            stage=PipelineStage.FETCH,
+            outcome=Outcome.TIMEOUT,
+            reason=f"таймаут при скачивании #{i}",
+            source_id=source.id,
+            url_normalized=f"https://a.example/specific-{i}",
+            source_rules_version=1,
+        )
+
+    share = await generic_outcome_share(session, since=_WIDE_SINCE, until=_WIDE_UNTIL)
+    assert share == pytest.approx(0.5)
+
+
+async def test_generic_outcome_share_window_is_half_open(session, source):
+    """Решение ровно в `since` входит в окно, решение ровно в `until` — нет.
+
+    У двух соседних метрик такой тест есть, у этой не было ни одного: два её
+    теста зовут метрику столетним окном, третий — окном в будущем, где тот же
+    ответ даёт один только фильтр `>= since`. Обе границы поэтому не сторожил
+    никто, а направление обеих ошибок — вниз по доле, то есть В СТОРОНУ
+    ПРИЁМКИ: окно без верхнего края вбирает здоровый хвост и разбавляет им
+    долю, а сдвинутый на такт нижний край теряет решение целиком (у соседнего
+    окна `< until`, так что оно не попадает и туда).
+
+    Оба решения принадлежат группам знаменателя (EXTRACT_FAILED и
+    FETCH_FAILED), но обобщённое из них только первое, поэтому результат
+    численно различает три исхода: посчитаны оба — 0.5, ни одного — 0.0, и
+    только при верной полуоткрытой границе — 1.0.
+    """
+    since = datetime(2026, 3, 1, tzinfo=UTC)
+    until = datetime(2026, 3, 2, tzinfo=UTC)
+    # Партиция-дом под выбранные тестом метки — та же причина, что и в
+    # `test_outcome_breakdown_window_is_half_open`.
+    await ensure_decision_partition(session, date(2026, 3, 1))
+    config_snapshot_id = await _snapshot(session)
+    session.add_all(
+        [
+            _decision_at(
+                since,
+                Outcome.UNKNOWN_FAILURE,
+                config_snapshot_id=config_snapshot_id,
+                source=source,
+            ),
+            _decision_at(
+                until, Outcome.TIMEOUT, config_snapshot_id=config_snapshot_id, source=source
+            ),
+        ]
+    )
+    await session.flush()
+
+    share = await generic_outcome_share(session, since=since, until=until)
+    assert share == 1.0
+
+
 async def test_generic_outcome_share_denominator_empty_when_only_successful_groups(session, source):
     """Окно содержит решения только успешных групп (TAKEN, NOT_MATERIAL) — ни
     одного решения FETCH_FAILED/EXTRACT_FAILED. Знаменатель пуст → `0.0`, а не
@@ -309,13 +428,19 @@ async def test_generic_outcome_share_excludes_decisions_outside_window(session, 
     assert share == 0.0
 
 
-async def test_generic_outcome_share_returns_zero_for_an_empty_window(session):
-    """Пустое окно — `0.0`, а не деление на ноль."""
-    since = datetime(2020, 1, 1, tzinfo=UTC)
-    until = datetime(2020, 1, 2, tzinfo=UTC)
-
-    share = await generic_outcome_share(session, since=since, until=until)
-    assert share == 0.0
+# Здесь стоял `test_generic_outcome_share_returns_zero_for_an_empty_window`:
+# вызов метрики на окне, в котором нет ни одной строки вообще. Единственная
+# ветка, которую он исполнял, — защита пустого знаменателя (`total == 0 ->
+# 0.0`), и её же исполняет стоящий ВЫШЕ
+# `test_generic_outcome_share_denominator_empty_when_only_successful_groups` —
+# строго сильнее: у него в окне решения есть, и пустой знаменатель получается
+# ФИЛЬТРОМ ПО ГРУППЕ, а не отсутствием данных. Проверено снятием защиты
+# (`return generic / total` без ветки): заместитель падает
+# `ZeroDivisionError` на той же мутации. Границ окна удалённый тест поймать не
+# мог по построению — строк в его окне нет, поэтому знаменатель нулевой при
+# любом фильтре.
+# Соседний `test_refetch_ratio_returns_zero_for_an_empty_window` НЕ удалён: он
+# единственный юнит-уровневый сторож той же ветки в `refetch_ratio`.
 
 
 # --- outcome_breakdown -------------------------------------------------------
@@ -352,6 +477,65 @@ async def test_outcome_breakdown_counts_decisions_by_group_and_outcome(session, 
 
     assert breakdown[OutcomeGroup.TAKEN][Outcome.ACCEPTED] == 2
     assert breakdown[OutcomeGroup.NOT_MATERIAL][Outcome.OFF_TOPIC] == 1
+
+
+async def test_outcome_breakdown_keeps_every_outcome_within_one_group(session, source):
+    """В группе остаются ВСЕ её исходы, а не последний пришедший из БД.
+
+    Оба существующих теста разбивки кладут в каждую группу ровно по одному
+    исходу, поэтому не отличают накопление от перезаписи. Если вложенный
+    словарь группы пересоздаётся на каждой строке, читатель приёмки видит «в
+    not_material только too_old», не видит off_topic и не догадывается, что
+    чего-то не видит: таблица выглядит целой. Именно по этой таблице ловится
+    «одна строка на все случаи жизни», ради которой журнал и заведён.
+    """
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    await journal.record(
+        stage=PipelineStage.CLASSIFY,
+        outcome=Outcome.OFF_TOPIC,
+        reason="не по теме источника",
+        source_id=source.id,
+        url_normalized="https://a.example/off-topic",
+        source_rules_version=1,
+    )
+    await journal.record(
+        stage=PipelineStage.CLASSIFY,
+        outcome=Outcome.TOO_OLD,
+        reason="публикация старше горизонта интереса",
+        source_id=source.id,
+        url_normalized="https://a.example/too-old",
+        source_rules_version=1,
+    )
+
+    breakdown = await outcome_breakdown(session, since=_WIDE_SINCE, until=_WIDE_UNTIL)
+
+    assert breakdown[OutcomeGroup.NOT_MATERIAL] == {Outcome.OFF_TOPIC: 1, Outcome.TOO_OLD: 1}
+
+
+async def test_outcome_breakdown_counts_decisions_not_distinct_addresses(session, source):
+    """Считаются РЕШЕНИЯ, а не различные адреса, по которым они приняты.
+
+    Существующий тест счёта берёт два `ACCEPTED` по РАЗНЫМ адресам — при счёте
+    различных адресов он дал бы ту же двойку и потому эту подмену не видит.
+    Здесь оба решения по ОДНОМУ адресу: шторм повторов по одной странице
+    обязан выглядеть в разбивке штормом, а не единственным событием (а
+    решения, у которых `url_normalized` вообще нет, при счёте адресов дали бы
+    группе ноль при непустых строках).
+    """
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    for i in range(2):
+        await journal.record(
+            stage=PipelineStage.CLASSIFY,
+            outcome=Outcome.ACCEPTED,
+            reason=f"прошёл классификацию, попытка #{i}",
+            source_id=source.id,
+            url_normalized="https://a.example/one-and-the-same",
+            source_rules_version=1,
+        )
+
+    breakdown = await outcome_breakdown(session, since=_WIDE_SINCE, until=_WIDE_UNTIL)
+
+    assert breakdown[OutcomeGroup.TAKEN][Outcome.ACCEPTED] == 2
 
 
 async def test_outcome_breakdown_omits_groups_with_no_rows(session, source):
