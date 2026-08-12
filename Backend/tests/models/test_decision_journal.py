@@ -6,7 +6,7 @@ import sqlalchemy as sa
 import sqlalchemy.exc
 from sqlalchemy import text
 
-from orion_aggregator.domain.outcomes import GENERIC_OUTCOMES, Outcome, group_of
+from orion_aggregator.domain.outcomes import Outcome, group_of
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.journal import (
     ConfigSnapshotRegistry,
@@ -111,19 +111,42 @@ async def test_decision_journal_record_rejects_a_blank_reason(session, source):
         )
 
 
-async def test_decision_stage_column_accepts_exactly_the_pipeline_stage_values():
-    """`Decision.stage` берёт допустимые значения из `PipelineStage` напрямую
-    через `_enum_column` — так же, как `outcome`/`outcome_group` уже берут их
-    из `Outcome`/`OutcomeGroup` — а не из отдельного, вручную поддерживаемого
-    списка. Этот тест — регрессионный барьер именно против рассинхронизации:
-    если кто-то снова заведёт отдельный список (например, чтобы обойти
-    циклический импорт иначе, чем отложенным импортом в journal.py) и забудет
-    держать его в согласии с PipelineStage, это всплывёт здесь, а не только
-    непрозрачной ошибкой CHECK-ограничения на вставке."""
-    from orion_aggregator.models.decision import Decision
+async def test_every_pipeline_stage_is_accepted_by_the_decision_table(session, source):
+    """Каждая стадия `PipelineStage` реально записывается в `decision`.
 
-    accepted = set(Decision.__table__.c.stage.type.enums)
-    assert accepted == {s.value for s in PipelineStage}
+    Барьер против рассинхронизации «список стадий в Python ↔ список стадий в
+    БД» — и сверяться он обязан именно с БД. Прежняя редакция сравнивала
+    `Decision.__table__.c.stage.type.enums` с `{s.value for s in
+    PipelineStage}`, а колонка строится `_enum_column(PipelineStage)` из той же
+    самой константы: обе стороны равенства вычислялись из одного источника, и
+    тест оставался зелёным при ЛЮБОМ содержимом `PipelineStage`.
+
+    Расхождение, ради которого он написан, при этом в репозитории физически
+    возможно: `migrations/versions/0004_журнал_решений.py` несёт
+    `CONSTRAINT ck_decision_pipelinestage CHECK (stage IN (...))` — жёстко
+    зашитый список, который не сверяет ни этот тест, ни автогенерация alembic
+    (она CHECK-ограничения не сравнивает вовсе). Добавленная в Python стадия
+    без правки миграции падает `CheckViolationError` на первой же записи в
+    журнал — то есть в проде, на живом конвейере, а не здесь.
+
+    Отсюда форма: по одному решению на КАЖДУЮ стадию через настоящий
+    `DecisionJournal.record`. Проверяемое — сам факт того, что запись прошла;
+    сравнение множеств ниже лишь подтверждает, что прошли все и ни одна не
+    потерялась по дороге.
+    """
+    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    for stage in PipelineStage:
+        await journal.record(
+            stage=stage,
+            outcome=Outcome.OFF_TOPIC,
+            reason=f"проба стадии {stage.value}",
+            source_id=source.id,
+            url_normalized=f"https://a.example/stage/{stage.value}",
+            source_rules_version=1,
+        )
+
+    stored = await session.execute(text("SELECT stage FROM decision"))
+    assert {row[0] for row in stored} == {stage.value for stage in PipelineStage}
 
 
 async def test_decision_carries_the_source_rules_version_separately(session, source):
@@ -202,22 +225,16 @@ async def test_partition_for_a_new_month_can_be_created_on_demand(session):
     assert result.scalar_one() == 1
 
 
-async def test_a_generic_outcome_stores_an_outcome_group_consistent_with_group_of(session, source):
-    """Метрика «доля обобщённых исходов ≤ 1%» считается по outcome и
-    outcome_group ВМЕСТЕ — обе колонки обязаны согласоваться для исходов из
-    GENERIC_OUTCOMES так же, как для любых других."""
-    assert Outcome.UNKNOWN_FAILURE in GENERIC_OUTCOMES
-
-    journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
-    await journal.record(
-        stage=PipelineStage.CLASSIFY,
-        outcome=Outcome.UNKNOWN_FAILURE,
-        reason="классификатор не смог присвоить типизированный исход",
-        source_id=source.id,
-        url_normalized="https://a.example/generic",
-        source_rules_version=1,
-    )
-
-    row = await _only_decision(session)
-    assert row.outcome == Outcome.UNKNOWN_FAILURE.value
-    assert row.outcome_group == group_of(Outcome.UNKNOWN_FAILURE).value
+# Здесь стоял `test_a_generic_outcome_stores_an_outcome_group_consistent_with_group_of`.
+# Он сверял `row.outcome_group` с `group_of(Outcome.UNKNOWN_FAILURE)` — то есть
+# ожидаемое вычислялось той же функцией, что и проверяемое, и дрейф таблицы
+# групп он пропускал целиком (прогон: сдвиг `UNKNOWN_FAILURE` в группу `taken`
+# ронял шесть чужих тестов, а этот оставался зелёным). Единственная мутация,
+# которую он всё-таки ловил — жёстко зашитая группа в `DecisionJournal.record`, —
+# ловится поимённо и с литералами вместо вычисленных ожиданий:
+#   tests/pipeline/test_gate_and_request_address.py::
+#       test_links_that_did_not_normalize_are_journaled_as_our_own_failure
+#   tests/test_metrics.py::test_generic_outcome_share_catches_unknown_failure
+# оба проверены на обеих мутациях и краснеют на каждой. Ассерт
+# `UNKNOWN_FAILURE in GENERIC_OUTCOMES` сторожит
+# tests/domain/test_outcomes.py::test_only_one_generic_outcome_exists.

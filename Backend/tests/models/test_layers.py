@@ -1,13 +1,11 @@
 """Тесты слоёв данных: сырьё (`RawItem`), загрузки (`Fetch`), публикации
 (`Publication`/`PublicationText`/`PublicationFeatures`) — Task 8.
 
-Пять тестов ниже прямо привязаны к решениям задачи (см. task-8-brief.md,
+Тесты ниже прямо привязаны к решениям задачи (см. task-8-brief.md,
 §Context и §Decisions):
 
 - идемпотентность upsert по `url_normalized` — решение Р1, защита от
   повторной обработки после падения воркера между скачиванием и коммитом;
-- `Fetch.final_url` — урок §3.5 (потерянный источник из-за относительных
-  ссылок, достроенных от исходного, а не финального адреса);
 - отделение текста от публикации и её признаков — решение Р5, правовая
   страховка под открытый вопрос 10.9 (текст можно будет удалить, признаки —
   никогда, иначе неизмерим recall классификатора);
@@ -26,8 +24,6 @@ import sqlalchemy.exc
 
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
-from orion_aggregator.domain.url import resolve_link
-from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import (
     Publication,
     PublicationFeatures,
@@ -85,31 +81,23 @@ async def test_upsert_is_idempotent_by_normalized_url(session, source):
     assert await _publication_count(session, "https://a.example/x") == 1
 
 
-async def test_fetch_records_the_final_url_after_redirects(session, source):
-    """Уроки §3.5: без финального адреса относительные ссылки теряют поддомен."""
-    fetch = Fetch(
-        source_id=source.id,
-        url_normalized="https://example.com/a",
-        final_url="https://research.example.com/a",
-        status_code=200,
-        outcome=Outcome.ACCEPTED,
-    )
-    session.add(fetch)
-    await session.flush()
-    await session.refresh(fetch)
-
-    assert fetch.final_url != fetch.url_normalized
-    assert fetch.final_url == "https://research.example.com/a"
-
-    # Это и есть провал предшественника, воспроизведённый и исправленный:
-    # относительная ссылка, достроенная от ИСХОДНОГО адреса, теряет поддомен
-    # и превращается в 404; достроенная от ФИНАЛЬНОГО — остаётся рабочей.
-    resolved_from_final = resolve_link(fetch.final_url, "/posts/one")
-    resolved_from_original = resolve_link(fetch.url_normalized, "/posts/one")
-
-    assert resolved_from_final == "https://research.example.com/posts/one"
-    assert resolved_from_original == "https://example.com/posts/one"
-    assert resolved_from_final != resolved_from_original
+# Здесь стоял `test_fetch_records_the_final_url_after_redirects`. Он сам
+# присваивал `final_url` в конструкторе `Fetch(...)` и строкой ниже утверждал
+# то же значение — между присваиванием и проверкой не исполнялось ни строки
+# кода ORION, а поведение, обещанное именем («fetch записывает финальный адрес
+# после редиректов»), живёт в `Pipeline._process_fetch_page`/`_fetch_row` и
+# сюда не заходило вовсе. Обе его половины сторожатся поимённо, и обе проверены
+# прогоном под соответствующей мутацией:
+#   «конвейер пишет финальный адрес, а не запрошенный» —
+#     tests/pipeline/test_fetch_layer_records.py::
+#         test_the_entry_point_fetch_row_records_where_the_request_really_went
+#     (плюс test_the_downloader_is_given_the_raw_address_not_the_normalized_one);
+#   «относительная ссылка достраивается от финального адреса» —
+#     tests/domain/test_url.py::
+#         test_relative_links_resolve_against_the_final_url_not_the_original
+#     (плюс tests/collectors/test_feed.py и
+#      tests/pipeline/test_gate_and_request_address.py::
+#          test_a_moved_feed_resolves_its_relative_links_against_the_address_it_landed_on).
 
 
 async def test_deleting_the_text_keeps_the_publication_and_its_features(session, source):
@@ -221,7 +209,15 @@ async def test_raw_payload_accepts_heterogeneous_shapes(session, source):
 async def test_publication_links_back_to_its_raw_item(session, source):
     """Связь между слоями двусторонняя: переизвлечение — штатная операция (§5).
     Publication.raw_item_id, прочитанный заново из БД, обязан указывать на тот
-    же RawItem, из которого публикация была построена."""
+    же RawItem, из которого публикация была построена.
+
+    Запись идёт через `PublicationRepository.upsert` — единственный
+    производственный путь, способный заполнить эту колонку. Раньше тест
+    конструировал `Publication(raw_item_id=...)` напрямую и читал поле обратно:
+    упражнялся маппинг колонки SQLAlchemy, а не код ORION, и параметр
+    `raw_item_id` репозитория можно было перестать передавать в `INSERT`
+    целиком, оставив тест зелёным.
+    """
     raw_item = RawItem(
         source_id=source.id,
         kind=RawItemKind.LISTING_LINK,
@@ -232,15 +228,15 @@ async def test_publication_links_back_to_its_raw_item(session, source):
     session.add(raw_item)
     await session.flush()
 
-    publication = Publication(
+    repo = PublicationRepository(session)
+    publication, created = await repo.upsert(
         source_id=source.id,
-        raw_item_id=raw_item.id,
         url_normalized="https://a.example/article",
         url_raw="https://a.example/article",
         outcome=Outcome.ACCEPTED,
+        raw_item_id=raw_item.id,
     )
-    session.add(publication)
-    await session.flush()
+    assert created  # иначе ниже читалась бы чужая, уже лежавшая строка
 
     reloaded = await session.execute(sa.select(Publication).where(Publication.id == publication.id))
     loaded_publication = reloaded.scalar_one()
