@@ -204,6 +204,65 @@ def test_invalid_utf8_percent_sequence_does_not_raise():
     assert normalized.value == "https://example.com/%FF%FE"
 
 
+def test_space_in_path_collapses_with_its_percent_form():
+    """Аудит этапа 0, находка 4.7: нормализация умела раскодировать `%XX`, но
+    никогда не кодировала, — `/a b` и `/a%20b` давали два ключа дедупликации
+    на одну страницу. Каноническим выбран процентный вид: пробел в пути
+    адресом не является (RFC 3986), а буквенная форма уже занята
+    unreserved-набором и не-ASCII."""
+    literal = normalize_url("https://example.com/a b")
+    percent = normalize_url("https://example.com/a%20b")
+    assert literal is not None and percent is not None
+    assert literal.value == percent.value == "https://example.com/a%20b"
+
+
+def test_characters_allowed_in_a_path_are_not_encoded():
+    """Кодируется только то, что в пути стоять не имеет права. Sub-delims,
+    `:` и `@` — законные символы пути (RFC 3986, pchar), и их кодирование
+    породило бы ровно ту же пару ключей на одну страницу, только с другой
+    стороны."""
+    normalized = normalize_url("https://example.com/a,b;c=d:e@f!g$h&i'j(k)l*m+n")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/a,b;c=d:e@f!g$h&i'j(k)l*m+n"
+
+
+def test_lone_percent_sign_is_encoded_and_valid_escapes_are_left_alone():
+    """`%` кодируется, только когда он не начинает валидную триаду: иначе
+    повторная нормализация превращала бы `%20` в `%2520` и ключ дедупликации
+    расходился бы с самим собой на каждом проходе."""
+    lone = normalize_url("https://example.com/скидка 100%")
+    assert lone is not None
+    assert lone.value == "https://example.com/скидка%20100%25"
+
+    double = normalize_url("https://example.com/a%2520b")
+    assert double is not None
+    assert double.value == "https://example.com/a%2520b"
+
+
+def test_trailing_dot_of_a_fully_qualified_host_is_stripped():
+    """Аудит этапа 0, находка 4.7, вторая половина: `example.com.` — тот же
+    хост, что и `example.com` (завершающая точка FQDN), но давал и второй ключ
+    дедупликации, и ВТОРЫЕ ворота частоты на тот же сайт: `host` — ключ
+    таблицы `host_gate`, и вежливость делилась надвое."""
+    dotted = normalize_url("https://example.com./x")
+    plain = normalize_url("https://example.com/x")
+    assert dotted is not None and plain is not None
+    assert dotted.host == plain.host == "example.com"
+    assert dotted.value == plain.value == "https://example.com/x"
+
+    # Точка не должна мешать снятию "www." — иначе получился бы третий ключ.
+    with_www = normalize_url("https://www.example.com./x")
+    assert with_www is not None
+    assert with_www.host == "example.com"
+
+
+def test_host_made_of_dots_only_is_rejected():
+    """Снятие завершающей точки не имеет права превратить мусор в валидный
+    хост — ровно как и снятие `www.` (см. тест выше про `https://www./a`)."""
+    assert normalize_url("https://./a") is None
+    assert normalize_url("https://.../a") is None
+
+
 def test_repeated_slashes_collapse_before_dot_segments_are_resolved():
     """``posixpath.normpath`` сохраняет ведущий ``//`` (особенность POSIX) —
     схлопываем повторяющиеся слэши до нормализации точечных сегментов."""
@@ -250,6 +309,13 @@ ALL_NORMALIZABLE_URLS_IN_THIS_MODULE = [
     "https://example.com/a%2F%D1%81b",
     "https://example.com/%FF%FE",
     "https://example.com//a",
+    "https://example.com/a b",
+    "https://example.com/a%20b",
+    "https://example.com/a,b;c=d:e@f!g$h&i'j(k)l*m+n",
+    "https://example.com/скидка 100%",
+    "https://example.com/a%2520b",
+    "https://example.com./x",
+    "https://www.example.com./x",
 ]
 
 
