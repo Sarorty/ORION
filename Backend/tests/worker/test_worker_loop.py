@@ -2,6 +2,7 @@
 два воркера рядом. Сети нет — HTTP замощён `httpx.MockTransport`."""
 
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -40,12 +41,17 @@ async def test_sigterm_stops_the_worker_between_rounds_and_never_inside_one(
     assert await db_probe.count_tasks(status=TaskStatus.RUNNING) == 0
 
 
-async def test_a_gracefully_stopped_worker_leaves_no_task_of_its_own_in_running(
+async def test_a_worker_that_finished_its_rounds_leaves_no_task_of_its_own_in_running(
     worker_factory, seeded_source, db_probe
 ):
-    """Аренда не бросается: после штатной остановки ни одна задача не осталась
+    """Аренда не бросается: после выхода из цикла ни одна задача не осталась
     висеть за этим воркером. Иначе каждая остановка (в т.ч. выкатка новой
     версии) стоила бы `task_lease_s` простоя на каждой задаче пачки.
+
+    Имя теста называет то, что он делает: цикл здесь кончается исчерпанием
+    `max_rounds`, а не сигналом (мягкую остановку по сигналу проверяет
+    `test_sigterm_stops_the_worker_between_rounds_and_never_inside_one`).
+    Прежнее имя обещало остановку по сигналу и вводило в заблуждение.
 
     `claimed > 0` — не украшение: без него утверждение о нуле висящих задач
     выполняется и тогда, когда воркер не взял в работу ничего."""
@@ -55,6 +61,73 @@ async def test_a_gracefully_stopped_worker_leaves_no_task_of_its_own_in_running(
     assert await db_probe.count_tasks(worker_id=worker.worker_id, status=TaskStatus.RUNNING) == 0
 
 
+async def test_an_idle_worker_sleeps_between_rounds_instead_of_polling_the_database(
+    worker_factory, db_probe
+):
+    """Сон между кругами — это дроссель, а не вежливость.
+
+    Круг на пустой очереди стоит захвата и запроса ближайшего срока; без сна
+    воркер крутил бы их непрерывно. Замер: двадцать кругов на пустой очереди
+    идут 1,17 с как есть и 0,13 с, если врезку сна убрать, — на боевых пяти
+    секундах это около полутораста пар «захват + опрос» в секунду НА КАЖДОГО
+    воркера при полностью простаивающей очереди, то есть дороже, чем
+    недросселированный сторож аренды, ради которого дроссель и заведён.
+
+    Проверяется не «функция считает правильно» (это шесть тестов политики), а
+    то, что цикл её ОТРАБАТЫВАЕТ: между кругами обязано пройти не меньше, чем
+    воркер сам себе назначил. Последний круг не спит — спать ради круга,
+    которого не будет, незачем, — отсюда `rounds - 1`.
+    """
+    idle_sleep_s = 0.2
+    rounds = 5
+    worker = await worker_factory(idle_sleep_s=idle_sleep_s)
+    assert await db_probe.count_tasks() == 0, "очередь не пуста — сцена о простое вакуумна"
+
+    started = time.monotonic()
+    report = await worker.run(max_rounds=rounds)
+    elapsed = time.monotonic() - started
+
+    assert report.rounds == rounds
+    assert report.claimed == 0
+    assert elapsed >= (rounds - 1) * idle_sleep_s, (
+        f"{rounds} кругов на пустой очереди уложились в {elapsed:.3f} с — "
+        f"воркер не спит между кругами, а опрашивает базу непрерывно"
+    )
+
+
+async def test_a_task_buried_by_maintenance_is_not_counted_as_settled_by_the_worker(
+    worker_factory, exhausted_task, expiring_soon_task, db_probe
+):
+    """`settled` — то, что закрыл САМ КРУГ, и ничего сверх.
+
+    Задача, похороненная тактом обслуживания по истечении аренды, уезжает в
+    `ReapResult.dead` и отчитывается отчётом обслуживания. Досчитать её ещё и
+    воркеру значило бы посчитать ОДНУ смерть дважды на двух поверхностях
+    отчётности — и ровно на эту разницу раздулись бы приёмочные величины.
+
+    Хоронят здесь ДВА такта, и это не избыточность: при боевом дросселе (30 с)
+    сторож аренды за один прогон воркера отрабатывает ровно один раз — на
+    принудительном такте ПЕРЕД циклом, — и сцена не увидела бы прибавки,
+    сделанной внутри цикла. Поэтому дроссель обнулён, а вторая задача умирает
+    посреди цикла: `exhausted_task` хоронит такт перед первым кругом,
+    `expiring_soon_task` — такт второго круга.
+
+    Проверка невакуумна: обе смерти в этом прогоне действительно случились
+    (иначе складывать было бы нечего)."""
+    worker = await worker_factory(idle_sleep_s=1.2, reap_interval_s=0.0)
+
+    report = await worker.run(max_rounds=2)
+
+    assert await db_probe.count_tasks(status=TaskStatus.DEAD) == 2, (
+        "такт обслуживания похоронил не обеих — складывать нечего, сцена вакуумна"
+    )
+    assert report.settled == 0, (
+        "воркер засчитал себе смерть, которую записал такт обслуживания, — "
+        "одна смерть посчитана дважды"
+    )
+
+
+@pytest.mark.usefixtures("immediate_retry")
 async def test_a_killed_worker_loses_no_work_and_the_next_incarnation_finishes_it(
     worker_factory, seeded_source, db_probe
 ):

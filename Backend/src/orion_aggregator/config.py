@@ -3,7 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import PostgresDsn
+from pydantic import Field, PostgresDsn
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -49,7 +49,13 @@ class Settings(BaseSettings):
     reap_interval_s: float = 30.0
     maintenance_interval_s: float = 60.0
     retention_interval_s: float = 3600.0
-    decision_retention_months: int = 18
+    # `ge=0` — не украшение: срок читается из окружения
+    # (`ORION_DECISION_RETENTION_MONTHS`), то есть отрицательное значение
+    # достижимо по опечатке, а горизонт хранения тем ДАЛЬШЕ в будущее, чем
+    # число меньше. Отказ на старте вместо удаления данных, которых удалять не
+    # просили. Вторая, независимая линия обороны — пол текущего месяца в самом
+    # SQL ретенции (`journal.drop_decision_partitions_older_than`).
+    decision_retention_months: int = Field(default=18, ge=0)
 
 
 @lru_cache

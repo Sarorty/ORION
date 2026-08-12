@@ -196,6 +196,13 @@ def _first_of_next_month(d: date) -> date:
     return date(d.year, d.month + 1, 1)
 
 
+def _partition_name(month: date) -> str:
+    """Имя партиции журнала за месяц. Одно на весь модуль: создание, проверка
+    существования и удаление обязаны звать партицию одинаково, иначе проверка
+    будет искать не то, что создало создание."""
+    return f"decision_{month:%Y_%m}"
+
+
 async def ensure_decision_partition(session: AsyncSession, month: date) -> None:
     """Создаёт партицию `decision_YYYY_MM`, если её ещё нет. Идемпотентна —
     `CREATE TABLE IF NOT EXISTS`, повторный вызов для уже существующей
@@ -232,7 +239,7 @@ async def ensure_decision_partition(session: AsyncSession, month: date) -> None:
     """
     start = date(month.year, month.month, 1)
     end = _first_of_next_month(start)
-    partition_name = f"decision_{start:%Y_%m}"
+    partition_name = _partition_name(start)
     # Литералы дат встраиваются прямо в текст DDL, а не передаются как bind
     # parameters: asyncpg/PostgreSQL не поддерживают параметры расширенного
     # протокола в CREATE TABLE ("parameters are supported only in SELECT,
@@ -267,6 +274,26 @@ async def ensure_decision_partitions_around(session: AsyncSession, month: date) 
     """
     await ensure_decision_partition(session, month)
     await ensure_decision_partition(session, _first_of_next_month(month))
+
+
+async def decision_partitions_exist_around(session: AsyncSession, month: date) -> bool:
+    """Существуют ли ОБЕ партиции — за `month` и за следующий за ним месяц.
+
+    Дешёвый вопрос к каталогу вместо памяти процесса. Обслуживание могло бы
+    помнить, для какого месяца оно партиции уже обеспечило, — и такая память
+    имеет право соврать: партицию сносит не только календарь, но и ручная
+    уборка, восстановление из дампа и чужой скрипт. Кэш, поверивший себе,
+    не пересоздал бы её до первого числа следующего месяца, а всё это время
+    конвейер стоял бы на первой же записи в журнал.
+    """
+    result = await session.execute(
+        sa.text("SELECT to_regclass(:current) IS NOT NULL AND to_regclass(:next) IS NOT NULL"),
+        {
+            "current": _partition_name(month),
+            "next": _partition_name(_first_of_next_month(month)),
+        },
+    )
+    return bool(result.scalar_one())
 
 
 async def current_month_of_database(session: AsyncSession) -> date:

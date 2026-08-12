@@ -4,6 +4,9 @@ import asyncio
 from datetime import date
 
 import pytest
+from pydantic import ValidationError
+
+from orion_aggregator.config import Settings
 
 pytestmark = pytest.mark.asyncio
 
@@ -36,13 +39,85 @@ async def test_partitions_exist_before_the_first_round_even_without_the_api(
     FastAPI-приложения. Воркер, запущенный без API (штатный режим —
     это разные процессы), писал бы первое же решение в таблицу без партиции,
     получал бы `no partition of relation "decision" found for row`, и вставал
-    бы весь конвейер, а не журнал."""
+    бы весь конвейер, а не журнал.
+
+    Месяц берётся у пробы (`db_probe.month`), а не литералом: литерал сделал
+    бы тест бомбой с часовым механизмом — на исправном коде он покраснел бы
+    первого числа следующего месяца, и разбираться пришлось бы не с кодом, а с
+    календарём."""
     maintenance = await maintenance_factory()
-    await db_probe.drop_partition(date(2026, 8, 1))
+    this_month = await db_probe.month(0)
+    await db_probe.drop_partition(months_ago=0)
     report = await maintenance.run_due(force=True)
-    assert report.partitions_ensured_for == date(2026, 8, 1)
-    assert await db_probe.partition_exists(date(2026, 8, 1))
-    assert await db_probe.partition_exists(date(2026, 9, 1))
+    assert report.partitions_ensured_for == this_month
+    assert await db_probe.partition_exists(months_ago=0)
+    assert await db_probe.partition_exists(months_ago=-1)
+
+
+async def test_a_failed_reap_does_not_erase_the_partition_the_same_tick_created(
+    maintenance_factory, db_probe, journal_write
+):
+    """Партиция и сторож аренды — РАЗНЫЕ транзакции, и это не стилистика.
+
+    DDL в PostgreSQL транзакционен: `rollback()`, которым такт отвечает на
+    упавший сторож аренды, откатил бы вместе с ним и создание партиции. Отчёт
+    при этом продолжал бы утверждать, что партиция обеспечена, а следующий
+    такт не повторил бы работу. Дальше журналирует КАЖДАЯ стадия конвейера —
+    и встаёт весь конвейер, до конца месяца или до перезапуска процесса, при
+    одной строке «сторож аренды не отработал» в логе.
+
+    Сцена берёт штатный отказ сторожа аренды (взаимоблокировка двух
+    одновременных уборок) и штатный же случай отсутствия партиции: воркер без
+    API на базе, мигрированной в прошлом месяце."""
+    await db_probe.drop_partition(months_ago=0)
+    maintenance = await maintenance_factory(failing_reap=True)
+
+    report = await maintenance.run_due(force=True)
+
+    assert report.partitions_ensured_for == await db_probe.month(0), (
+        "отчёт о партициях обязан говорить правду: по нему судят, обеспечены ли они"
+    )
+    assert await db_probe.partition_exists(months_ago=0), (
+        "откат упавшего сторожа аренды снёс партицию, созданную этим же тактом"
+    )
+    assert report.requeued == 0 and report.dead == 0
+    await journal_write()  # запись решения проходит — конвейер не встал
+
+
+async def test_a_partition_dropped_behind_the_workers_back_is_created_again(
+    maintenance_factory, db_probe
+):
+    """Кэш месяца не имеет права заменять собой проверку.
+
+    Партицию сносит не только календарь: ручная уборка, восстановление из
+    дампа, чужой скрипт. Такт, помнящий «в этом месяце уже сделано», не
+    пересоздал бы её до первого числа следующего месяца — а до тех пор весь
+    конвейер стоял бы на первой же записи в журнал."""
+    maintenance = await maintenance_factory()
+    await maintenance.run_due(force=True)
+
+    await db_probe.drop_partition(months_ago=0)
+    report = await maintenance.run_due(force=True)
+
+    assert report.partitions_ensured_for == await db_probe.month(0)
+    assert await db_probe.partition_exists(months_ago=0)
+
+
+async def test_a_tick_whose_own_commit_fails_does_not_kill_the_worker(
+    maintenance_factory, expired_tasks
+):
+    """Докстринг `run_due` обещает, что исключение ЛЮБОГО из четырёх дел
+    логируется и воркера не роняет. Коммит — часть дела, а не то, что
+    случается после него: обрыв соединения между обновлением сторожа аренды и
+    фиксацией этой работы обязан стоить одного такта обслуживания, а не
+    процесса, который в этот момент обрабатывает пачку задач."""
+    maintenance = await maintenance_factory(failing_commit=True)
+
+    report = await maintenance.run_due(force=True)
+
+    assert report.requeued == 0, "такт отчитался о работе, которая не зафиксирована"
+    assert report.dead == 0
+    assert report.partitions_ensured_for is None
 
 
 async def test_a_partition_is_created_when_the_month_turns_under_a_running_worker(
@@ -166,6 +241,38 @@ async def test_retention_never_drops_the_partition_that_is_being_written(
     await maintenance.run_due(force=True)
     await journal_write()  # запись за текущий месяц по-прежнему проходит
     assert await db_probe.partition_exists(months_ago=0)
+
+
+async def test_retention_never_drops_the_current_partition_at_a_negative_horizon(
+    maintenance_factory, db_probe, journal_write
+):
+    """Пол текущего месяца проверяется ОТРИЦАТЕЛЬНЫМ сроком хранения, а не
+    нулевым: при нуле горизонт до текущего месяца не достаёт вовсе, и сцена с
+    нулём проверяет не пол, а арифметику. Замер на коде без пола: при
+    `months = −1` отцепляется партиция ТЕКУЩЕГО месяца, то есть та, в которую
+    прямо сейчас пишет каждая стадия конвейера.
+
+    Значение приходит мимо валидации настроек (`model_copy`) намеренно:
+    настройка такое число не пропустит (см. соседний тест), но пол в SQL —
+    вторая, независимая линия обороны, и держать он обязан в том числе то, чего
+    первая не пропустила бы."""
+    maintenance = await maintenance_factory(retention_months=-1)
+
+    report = await maintenance.run_due(force=True)
+
+    current = f"decision_{(await db_probe.month(0)):%Y_%m}"
+    assert current not in report.partitions_dropped
+    assert await db_probe.partition_exists(months_ago=0)
+    await journal_write()  # запись за текущий месяц по-прежнему проходит
+
+
+async def test_a_negative_retention_horizon_is_refused_by_the_settings():
+    """Дорога к отрицательному сроку хранения закрыта на входе:
+    `ORION_DECISION_RETENTION_MONTHS=-1` достижим из окружения, а значит,
+    достижим и по ошибке. Видимый отказ на старте — правило приёмки этапа;
+    молча удалять данные тем больше, чем меньше число, нельзя."""
+    with pytest.raises(ValidationError):
+        Settings(decision_retention_months=-1)
 
 
 async def test_two_workers_dropping_the_same_partition_do_not_crash(maintenance_factory, db_probe):

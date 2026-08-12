@@ -38,7 +38,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +46,7 @@ from orion_aggregator.config import Settings
 from orion_aggregator.journal import (
     DecisionJournal,
     current_month_of_database,
+    decision_partitions_exist_around,
     drop_decision_partitions_older_than,
     ensure_decision_partitions_around,
 )
@@ -53,6 +54,10 @@ from orion_aggregator.pipeline import SessionContext, record_task_death
 from orion_aggregator.queue.protocol import TaskQueue
 
 logger = logging.getLogger(__name__)
+
+_Done = TypeVar("_Done")
+"""Что возвращает одно дело такта обслуживания: у каждого свой ответ, а
+обёртка, дающая ему собственную транзакцию, одна на всех."""
 
 
 class CrawlScheduler(Protocol):
@@ -110,7 +115,6 @@ class Maintenance:
         # не интервал: интервал — предмет проверки.
         self._monotonic = monotonic
         self._month_source = month_source
-        self._ensured_month: date | None = None
         self._partitions_at: float | None = None
         self._reap_at: float | None = None
         self._scheduler_at: float | None = None
@@ -121,16 +125,26 @@ class Maintenance:
         четыре немедленно (старт воркера: партиции обязаны существовать ДО
         первого круга).
 
-        Первые три идут ОДНОЙ транзакцией с одним `commit()` в конце; порядок
-        внутри неё существенен: партиции создаются ПЕРВЫМИ, потому что сторож
-        аренды пишет в журнал записи о смерти похороненных задач, а писать их
-        некуда, если партиции текущего месяца нет. Ретенция — отдельной
-        транзакцией после (см. докстринг модуля).
+        У КАЖДОГО дела своя транзакция, и это не стилистика. DDL в PostgreSQL
+        транзакционен: `rollback()`, которым такт отвечает на упавшего сторожа
+        аренды (а падает он штатно — две одновременные уборки берут строки в
+        разном порядке и получают взаимоблокировку), откатил бы вместе с ним и
+        созданную этим же тактом партицию. Отчёт при этом продолжал бы
+        утверждать, что партиции обеспечены. Дальше журналирует КАЖДАЯ стадия
+        конвейера, и встаёт весь конвейер — при одной строке в логе. Общая
+        транзакция связывала бы судьбу дел, у которых нет ничего общего, кроме
+        того, что их делает один и тот же процесс.
+
+        Порядок между тем существен: партиции идут ПЕРВЫМИ и коммитятся до
+        того, как сторож аренды начнёт писать в журнал записи о смерти
+        похороненных задач, — писать их некуда, если партиции текущего месяца
+        нет.
 
         Исключение ЛЮБОГО из четырёх логируется и НЕ роняет воркера:
-        обслуживание не должно быть способом убить обработку. Транзакция при
-        этом откатывается — упавший оператор отравляет её целиком, и следующее
-        дело в ней уже не выполнится.
+        обслуживание не должно быть способом убить обработку. Коммит при этом
+        входит В ДЕЛО, а не следует за ним: обрыв соединения между работой и её
+        фиксацией — тот же отказ дела, и в отчёт такое дело попасть не имеет
+        права.
         """
         now = self._monotonic()
         ensured_for: date | None = None
@@ -139,53 +153,22 @@ class Maintenance:
         dead = 0
         scheduled = 0
 
-        do_partitions = force or self._is_due(
-            self._partitions_at, now, self.settings.maintenance_interval_s
-        )
-        do_reap = force or self._is_due(self._reap_at, now, self.settings.reap_interval_s)
-        do_schedule = self._scheduler is not None and (
+        if force or self._is_due(self._partitions_at, now, self.settings.maintenance_interval_s):
+            self._partitions_at = now
+            ensured_for = await self._in_own_transaction(
+                "партиции журнала", self._ensure_partitions, None
+            )
+        if force or self._is_due(self._reap_at, now, self.settings.reap_interval_s):
+            self._reap_at = now
+            requeued, dead = await self._in_own_transaction("сторож аренды", self._reap, (0, 0))
+        if self._scheduler is not None and (
             force or self._is_due(self._scheduler_at, now, self.settings.maintenance_interval_s)
-        )
-        do_retention = force or self._is_due(
-            self._retention_at, now, self.settings.retention_interval_s
-        )
-
-        if do_partitions or do_reap or do_schedule:
-            async with self._session_factory() as session:
-                if do_partitions:
-                    self._partitions_at = now
-                    try:
-                        ensured_for = await self._ensure_partitions(session)
-                    except Exception:  # обслуживание не роняет обработку — см. докстринг
-                        logger.exception("обслуживание: партиции журнала обеспечить не удалось")
-                        await session.rollback()
-                if do_reap:
-                    self._reap_at = now
-                    try:
-                        requeued, dead = await self._reap(session)
-                    except Exception:  # см. выше
-                        logger.exception("обслуживание: сторож аренды не отработал")
-                        await session.rollback()
-                if do_schedule:
-                    self._scheduler_at = now
-                    try:
-                        scheduled = await self._schedule(session)
-                    except Exception:  # см. выше
-                        logger.exception("обслуживание: планировщик обхода не отработал")
-                        await session.rollback()
-                await session.commit()
-
-        if do_retention:
+        ):
+            self._scheduler_at = now
+            scheduled = await self._in_own_transaction("планировщик обхода", self._schedule, 0)
+        if force or self._is_due(self._retention_at, now, self.settings.retention_interval_s):
             self._retention_at = now
-            async with self._session_factory() as session:
-                try:
-                    dropped = await drop_decision_partitions_older_than(
-                        session, self.settings.decision_retention_months
-                    )
-                    await session.commit()
-                except Exception:  # см. выше
-                    logger.exception("обслуживание: ретенция журнала не отработала")
-                    await session.rollback()
+            dropped = await self._in_own_transaction("ретенция журнала", self._retention, ())
 
         return MaintenanceReport(
             partitions_ensured_for=ensured_for,
@@ -195,30 +178,65 @@ class Maintenance:
             scheduled=scheduled,
         )
 
+    async def _in_own_transaction(
+        self,
+        name: str,
+        deed: Callable[[AsyncSession], Awaitable[_Done]],
+        if_it_failed: _Done,
+    ) -> _Done:
+        """Одно дело такта: своя сессия, свой коммит ВНУТРИ перехвата, и
+        `if_it_failed` в отчёт, если что-то из этого не удалось.
+
+        Значение возвращается только после успешного коммита — отчёт
+        обслуживания не имеет права назвать работу, которой в базе нет: по
+        нему судят, обеспечены ли партиции и сколько задач вернулось в очередь.
+        """
+        async with self._session_factory() as session:
+            try:
+                done = await deed(session)
+                await session.commit()
+            except Exception:  # обслуживание не роняет обработку — см. докстринг run_due
+                logger.exception("обслуживание: %s — дело не отработало", name)
+                await session.rollback()
+                return if_it_failed
+            return done
+
     @staticmethod
     def _is_due(last_at: float | None, now: float, interval_s: float) -> bool:
         """Ни разу не делалось — созрело. Иначе — по монотонным часам."""
         return last_at is None or now - last_at >= interval_s
 
     async def _ensure_partitions(self, session: AsyncSession) -> date | None:
-        """Партиции журнала на текущий и следующий месяц — если месяц
-        СМЕНИЛСЯ с прошлого раза.
+        """Партиции журнала на текущий и следующий месяц — если их нет.
 
-        «Граница месяца» определяется сравнением, а не таймером: месяц
-        спрашивается у БД (`date_trunc('month', now())`), и расхождение с
-        запомненным и есть та граница. Таймер здесь был бы гаданием о
-        календаре, а сравнение стоит одного тика обслуживания в минуту.
-        Возвращает месяц, для которого партиции обеспечены сейчас, либо
-        `None` — «месяц тот же, делать было нечего».
+        Спрашивается КАТАЛОГ, а не память процесса. Запомненный месяц («в этом
+        месяце уже сделано») имеет право соврать: партицию сносит не только
+        календарь, но и ручная уборка, восстановление из дампа, чужой скрипт, —
+        и такт, поверивший себе, не пересоздал бы её до первого числа
+        следующего месяца. Цена вопроса — два обращения к `to_regclass` раз в
+        минуту.
+
+        «Граница месяца» при этом определяется сравнением, а не таймером: месяц
+        берётся из часов БД (`date_trunc('month', now())`), и его смена сама
+        приводит к тому, что партиции следующего месяца ещё нет.
+
+        Возвращает месяц, для которого партиции обеспечены ЭТИМ вызовом, либо
+        `None` — «обе на месте, делать было нечего».
         """
         month = await self._month_source(session)
-        if month == self._ensured_month:
+        if await decision_partitions_exist_around(session, month):
             return None
         await ensure_decision_partitions_around(session, month)
-        # Запоминается ПОСЛЕ успешного создания: иначе одна неудача выключила
-        # бы создание партиций до самой смены месяца.
-        self._ensured_month = month
         return month
+
+    async def _retention(self, session: AsyncSession) -> tuple[str, ...]:
+        """Ретенция журнала. Отдельная транзакция ей нужна не только по общему
+        правилу такта: `DETACH PARTITION` берёт на родителе `ACCESS EXCLUSIVE`,
+        и держать его вместе с возвратом зависших задач значило бы остановить
+        выдачу задач всем воркерам разом на время DDL."""
+        return await drop_decision_partitions_older_than(
+            session, self.settings.decision_retention_months
+        )
 
     async def _reap(self, session: AsyncSession) -> tuple[int, int]:
         """Возврат зависших задач и запись о смерти тех, у кого кончились

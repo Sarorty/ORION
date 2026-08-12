@@ -32,6 +32,7 @@ import os
 import signal
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -123,7 +124,7 @@ def worker_database() -> Iterator[str]:
         asyncio.run(drop_database(admin_url, name))
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def immediate_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Растущая задержка повтора (60 с на первой попытке) — в ноль.
 
@@ -135,10 +136,11 @@ def immediate_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     на минуту вперёд — то есть тест падал бы по потолку в 30 секунд, ничего не
     проверив.
 
-    В другую сторону подмена не ослабляет ничего, а усиливает: немедленно
-    доступный повтор — самый опасный случай для «два воркера не качают одну
-    страницу дважды», потому что убирает паузу, за которой двойная загрузка
-    могла бы спрятаться.
+    Фикстура НЕ `autouse`: нагрузку несёт ровно один тест
+    (`test_a_killed_worker_loses_no_work_and_the_next_incarnation_finishes_it`),
+    и он просит её явно. Пакетная подмена была бы шире необходимого — а всякая
+    подмена, действующая на тесты, которым она не нужна, однажды скроет от них
+    поломку.
     """
     monkeypatch.setattr(postgres_queue, "_BACKOFF_BASE_S", 0)
 
@@ -574,10 +576,23 @@ async def worker_factory(
         lease_keeper: bool = True,
         signal_after_first_claim: bool = False,
         crash_after_first_claim: bool = False,
+        idle_sleep_s: float | None = None,
+        reap_interval_s: float | None = None,
     ) -> Worker:
         settings = fast_settings
         if lease is not None:
             settings = settings.model_copy(update={"task_lease_s": int(lease.total_seconds())})
+        if reap_interval_s is not None:
+            # Дроссель сторожа аренды — параметр, потому что боевые 30 секунд
+            # означают: за один прогон воркера сторож отработает РОВНО ОДИН раз,
+            # на принудительном такте перед первым кругом. Сцена, которой нужен
+            # такт ВНУТРИ цикла, при боевом значении проверяла бы не тот путь.
+            settings = settings.model_copy(update={"reap_interval_s": reap_interval_s})
+        if idle_sleep_s is not None:
+            # Сон на простое — параметр, потому что его ДЛИНУ проверяет
+            # отдельная сцена: на боевых пяти секундах она стоила бы
+            # `max_rounds × 5` секунд и не уложилась бы в потолок теста.
+            settings = settings.model_copy(update={"worker_idle_sleep_s": idle_sleep_s})
         renew_every = (
             renew_interval_s
             if renew_interval_s is not None
@@ -681,6 +696,30 @@ class _CountingQueue:
         return await PostgresTaskQueue(self._session, self._settings).reap_expired(now)
 
 
+class _FailingQueue:
+    """Сторож аренды, падающий так, как он падает в жизни: две одновременные
+    уборки берут строки в разном порядке и получают взаимоблокировку. Отказ
+    сторожа аренды — не гипотеза, а штатное событие на нескольких воркерах."""
+
+    async def reap_expired(self, now: datetime) -> ReapResult:
+        raise RuntimeError("симулированная взаимоблокировка двух сторожей аренды")
+
+
+class _CommitRefusingSession:
+    """Сессия, у которой падает `commit()`, — обрыв соединения между работой и
+    её фиксацией. Всё остальное делегируется настоящей сессии: подменяется
+    ровно та точка, в которой обслуживание обещает не ронять воркера."""
+
+    def __init__(self, inner: AsyncSession) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def commit(self) -> None:
+        raise RuntimeError("симулированный обрыв соединения при коммите такта обслуживания")
+
+
 @pytest_asyncio.fixture
 async def maintenance_factory(
     session_factory: async_sessionmaker[AsyncSession],
@@ -693,17 +732,34 @@ async def maintenance_factory(
         monotonic: Callable[[], float] | None = None,
         counting_queue: bool = False,
         retention_months: int | None = None,
+        failing_reap: bool = False,
+        failing_commit: bool = False,
     ) -> Maintenance:
         settings = fast_settings
         if retention_months is not None:
+            # `model_copy` не валидирует — и это здесь нужно: настройка ЗАПРЕЩАЕТ
+            # отрицательный срок хранения (`ge=0`), но пол текущего месяца в SQL
+            # обязан держать и то значение, которое настройка не пропустит.
             settings = settings.model_copy(update={"decision_retention_months": retention_months})
 
         counter = _CountingQueue(settings) if counting_queue else None
 
         def queue_factory(session: AsyncSession) -> Any:
+            if failing_reap:
+                return _FailingQueue()
             if counter is not None:
                 return counter.bind(session)
             return PostgresTaskQueue(session, settings)
+
+        sessions = session_factory
+        if failing_commit:
+
+            @asynccontextmanager
+            async def refusing_sessions() -> AsyncIterator[Any]:
+                async with session_factory() as session:
+                    yield _CommitRefusingSession(session)
+
+            sessions = refusing_sessions  # type: ignore[assignment]
 
         extra: dict[str, Any] = {}
         if month_source is not None:
@@ -719,7 +775,7 @@ async def maintenance_factory(
             extra["monotonic"] = monotonic
 
         maintenance = Maintenance(
-            session_factory, queue_factory, None, config_snapshot_id, settings, **extra
+            sessions, queue_factory, None, config_snapshot_id, settings, **extra
         )
         if counter is not None:
             # Атрибут ТЕСТОВЫЙ: обслуживание строит очередь из своей сессии на
@@ -743,8 +799,8 @@ _INSERT_EXPIRED_TASK = sa.text(
                       last_outcome, created_at, updated_at)
     VALUES (:id, 'fetch_page', 'running', :source_id, :url, :url, 'expired.example',
             '{}'::jsonb, 0, clock_timestamp(), clock_timestamp(),
-            clock_timestamp() - interval '1 minute', :worker_id, :attempts, :outcome,
-            clock_timestamp(), clock_timestamp())
+            clock_timestamp() + make_interval(secs => :lease_offset_s), :worker_id, :attempts,
+            :outcome, clock_timestamp(), clock_timestamp())
     """
 )
 
@@ -756,9 +812,15 @@ async def _seed_expired(
     number: int,
     attempts: int,
     outcome: Outcome | None,
+    lease_offset_s: float = -60.0,
 ) -> _SeededTask:
-    """Задача, зависшая за мёртвым воркером: `running`, аренда истекла минуту
-    назад, владелец — идентификатор, которого больше нет ни у кого."""
+    """Задача, зависшая за мёртвым воркером: `running`, владелец — идентификатор,
+    которого больше нет ни у кого.
+
+    `lease_offset_s` отсчитывается от часов БАЗЫ: отрицательный — аренда уже
+    истекла (обычный случай), положительный — истечёт через столько секунд, и
+    сторож аренды доберётся до неё не сразу, а на одном из следующих тактов.
+    """
     task_id = uuid.uuid4()
     url = f"https://expired.example/{number}"
     async with session_factory() as session:
@@ -771,6 +833,7 @@ async def _seed_expired(
                 "worker_id": "orion-погибший-воркер",
                 "attempts": attempts,
                 "outcome": outcome.value if outcome is not None else None,
+                "lease_offset_s": lease_offset_s,
             },
         )
         await session.commit()
@@ -807,6 +870,28 @@ async def exhausted_task(
         number=100,
         attempts=fast_settings.task_max_attempts,
         outcome=Outcome.SOURCE_UNREACHABLE,
+    )
+
+
+@pytest_asyncio.fixture
+async def expiring_soon_task(
+    session_factory: async_sessionmaker[AsyncSession], source_row: Source, fast_settings: Settings
+) -> _SeededTask:
+    """Задача, аренда которой истечёт ЧЕРЕЗ СЕКУНДУ: на первом такте
+    обслуживания она ещё жива, а похоронит её такт ВНУТРИ цикла воркера.
+
+    Секунда — не наугад: первый такт делается первым же действием `run()`, то
+    есть в первые миллисекунды прогона (вся сюита из 32 тестов пакета идёт
+    20 с), а такт круга, до которого доживает эта задача, приходится на время
+    после сна между кругами.
+    """
+    return await _seed_expired(
+        session_factory,
+        source_row,
+        number=300,
+        attempts=fast_settings.task_max_attempts,
+        outcome=Outcome.SOURCE_UNREACHABLE,
+        lease_offset_s=1.0,
     )
 
 
