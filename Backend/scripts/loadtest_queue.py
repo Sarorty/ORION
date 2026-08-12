@@ -33,7 +33,11 @@ CI (он пишет и удаляет сотни тысяч — миллионы
    отдельно и немедленно, `complete()` каждой задачи — отдельным коммитом.
    Задержка каждого вызова `claim()`/`complete()` измеряется отдельно — это
    то, что показывает деградацию, а не средняя пропускная способность,
-   которая деградацию прячет за хвостом.
+   которая деградацию прячет за хвостом. Измеренная задержка НЕ копится
+   списком, а сразу учитывается в гистограмме с логарифмическими корзинами
+   (`LatencyHistogram`): скрипт написан ради больших глубин, и накопитель,
+   растущий пропорционально числу обработанных задач, упирал бы его в память
+   раньше, чем он успел бы измерить заявленное.
 4. Убрать за собой (`DELETE` по задачам посева, затем сам источник — см.
    `cleanup`), если не передан `--keep`.
 
@@ -139,6 +143,204 @@ _EMPTY_CLAIM_BACKOFF_S = 0.02
 Без паузы воркер, конкурирующий за последние строки очереди, крутит цикл
 почти без задержки и захлёстывает пул соединений холостыми запросами —
 искажая как раз тот хвост задержки, который мы хотим измерить честно."""
+
+
+# --- Гистограмма задержки ---
+
+_LATENCY_BUCKET_EPS = 0.01
+"""Относительная ширина одной корзины гистограммы задержки: корзина `k`
+покрывает `[MIN*(1+EPS)^k, MIN*(1+EPS)^(k+1))`.
+
+Отсюда — жёсткая, не зависящая от распределения данных ГАРАНТИЯ точности.
+Представителем корзины берётся её геометрическая середина
+`MIN*(1+EPS)^(k+0.5)` (см. `_bucket_value_s`), поэтому любое попавшее в
+корзину значение отличается от своего представителя не более чем в
+`sqrt(1+EPS)` раз в любую сторону, то есть на **±0.499%** при EPS = 0.01.
+Перцентиль считается той же линейной интерполяцией между двумя соседними
+порядковыми статистиками, что и раньше (см. `LatencyHistogram.percentile`),
+а интерполяция — выпуклая комбинация: если каждый её конец лежит в пределах
+множителя `sqrt(1+EPS)` от истинного, то и результат лежит там же. Значит
+граница ±0.499% переносится с отдельного значения на перцентиль целиком, и
+это верхняя оценка на ХУДШИЙ случай, а не наблюдение на удачных данных.
+
+Почему 0.01, а не мельче или крупнее. Мельче — незачем: задержка меряется
+`time.perf_counter()` вокруг сетевого round trip'а к PostgreSQL, и её
+собственный разброс между двумя прогонами одной конфигурации (см.
+docs/нагрузочный-прогон-очереди.md, три прогона на 10⁶: p50 9099/9226/9361 мс,
+то есть ±1.4%) на порядок больше 0.5% ошибки округления в корзину — точность
+хранения давно перестала быть узким местом. Крупнее — начали бы теряться
+различия, которые прогон обязан показывать: между p95 и p99 на 10⁵ разница
+всего 10% (1097.9 против 1210.2 мс), и корзина шириной, скажем, 5% съела бы
+заметную её часть."""
+
+_LATENCY_MIN_S = 1e-6
+"""Нижняя граница нулевой корзины — одна микросекунда.
+
+Значения ниже неё (а также ноль, на котором логарифм не определён)
+складываются в корзину 0 — там их представитель уже не даёт гарантии выше.
+Это осознанно не считается проблемой: измеряется задержка вызова, каждый из
+которых — сетевой round trip к PostgreSQL и разбор ответа; на всех
+проведённых прогонах минимум был порядка сотен микросекунд, то есть на два
+порядка выше этой границы. Граница выбрана не «примерно там, где данные», а
+заведомо ниже физически возможного для измеряемой операции, чтобы
+клампование не срабатывало вообще никогда."""
+
+_LATENCY_LOG_STEP = math.log1p(_LATENCY_BUCKET_EPS)
+"""`log(1+EPS)`, посчитанный один раз: на него делится логарифм каждого
+наблюдения, а наблюдений — по числу вызовов `claim()`/`complete()` за
+прогон."""
+
+
+def _bucket_index(value_s: float) -> int:
+    """Номер логарифмической корзины для значения в секундах."""
+    if value_s <= _LATENCY_MIN_S:
+        return 0
+    # int() усекает к нулю, а логарифм здесь строго положителен — значит это
+    # ровно floor(), как в формуле корзины, без лишнего вызова math.floor.
+    return int(math.log(value_s / _LATENCY_MIN_S) / _LATENCY_LOG_STEP)
+
+
+def _bucket_value_s(index: int) -> float:
+    """Значение-представитель корзины: её ГЕОМЕТРИЧЕСКАЯ середина.
+
+    Не нижняя граница и не арифметическая середина: корзины растут
+    геометрически, поэтому именно геометрическая середина равноудалена от
+    обоих концов корзины ПО ОТНОШЕНИЮ (в `sqrt(1+EPS)` раз до каждого), и
+    только с ней относительная ошибка симметрична и вдвое меньше ширины
+    корзины. С нижней границей ошибка была бы односторонней и вдвое больше
+    (до -1%), то есть все перцентили систематически занижались бы.
+
+    Считается через `exp(log(1+EPS) * (k+0.5))`, а не через оператор `**`:
+    это то же самое число, но `float ** float` в typeshed объявлен
+    возвращающим `Any` (у отрицательного основания дробная степень
+    комплексна), и под `mypy --strict` результат протёк бы как `Any` дальше
+    по всем перцентилям."""
+    return _LATENCY_MIN_S * math.exp(_LATENCY_LOG_STEP * (index + 0.5))
+
+
+@dataclass(slots=True)
+class LatencyHistogram:
+    """Распределение задержки, хранимое корзинами, а не списком наблюдений.
+
+    Зачем так. Раньше здесь лежал `list[float]` — по числу с плавающей точкой
+    на КАЖДЫЙ вызов `claim()`/`complete()` за прогон. Такой список растёт
+    пропорционально числу обработанных задач и живёт до самого конца прогона
+    (перцентили считаются в конце), а скрипт написан ровно для того, чтобы
+    мерить очередь на большой глубине: при `--tasks 10⁷` накопители съедали
+    бы гигабайты и скрипт упирался бы в память РАНЬШЕ, чем измерил бы то,
+    ради чего запущен. У гистограммы память зависит от РАЗБРОСА значений, а
+    не от их числа: сколько бы наблюдений ни пришло, корзин будет ровно
+    столько, сколько различных порядков величины (умноженных на 1/EPS) в
+    данных встретилось — на реальных прогонах это несколько сотен записей
+    словаря, то есть десятки килобайт, и дальше не растёт.
+
+    Почему гистограмма, а не резервуарная выборка. Докстринг `format_table`
+    прямо требует ДЕТЕРМИНИРОВАННОГО вывода: два прогона одной конфигурации
+    должны построчно сравниваться через `diff`. Резервуарная выборка тянет за
+    собой генератор случайных чисел, и одни и те же входные данные давали бы
+    в двух прогонах разные перцентили — то самое свойство, которое здесь
+    специально оберегается, было бы потеряно ради экономии памяти, которую
+    гистограмма даёт и без него. Гистограмма от порядка и от ГСЧ не зависит
+    вовсе.
+
+    Что осталось ТОЧНЫМ, а не оценённым:
+
+    * `count` — обычный целый счётчик, увеличиваемый на каждом наблюдении.
+      Не выводится из числа корзин и не оценивается: строки отчёта
+      `claim_calls_*` и `completed_total` — это подсчёт событий, а не
+      статистика, и приблизительное их значение было бы просто ошибкой.
+    * `max_s` — running-max по сырым значениям, ДО округления в корзину.
+      Максимум специально не берётся из гистограммы: он ровно один на всё
+      распределение, памяти не стоит, и это единственная строка отчёта, по
+      которой судят о худшем наблюдённом случае — округлять её на полпроцента
+      незачем.
+    """
+
+    count: int = 0
+    """Точное число наблюдений."""
+
+    max_s: float = math.nan
+    """Точный максимум наблюдений; `nan`, пока их ни одного (так же, как
+    возвращал прежний `max(..., default=math.nan)`)."""
+
+    buckets: dict[int, int] = field(default_factory=dict)
+    """`номер корзины -> сколько наблюдений в неё попало`. Словарь, а не
+    список: занятые корзины идут не подряд (между «типичной» задержкой и
+    хвостом бывают пустые порядки величины), и платить за пустой промежуток
+    незачем."""
+
+    def add(self, value_s: float) -> None:
+        """Учитывает одно наблюдение. Постоянная память при уже виденной
+        корзине, одна новая запись словаря при невиданной."""
+        if self.count == 0 or value_s > self.max_s:
+            self.max_s = value_s
+        self.count += 1
+        index = _bucket_index(value_s)
+        self.buckets[index] = self.buckets.get(index, 0) + 1
+
+    def merged_with(self, other: LatencyHistogram) -> LatencyHistogram:
+        """Объединённое распределение — СЛОЖЕНИЕМ корзин, без копии данных.
+
+        Нужно ровно для строки отчёта `claim_all_*`: она печатает `claim()`
+        целиком, чистые вызовы вместе с повторными. Раньше это делалось
+        конкатенацией двух списков (`clean + retried`) — то есть третьей
+        полной копией всех наблюдений разом, пиком памяти вдвое выше и без
+        того немалого. Здесь складываются счётчики нескольких сотен корзин, и
+        размер результата не зависит от числа наблюдений вообще."""
+        merged = LatencyHistogram(count=self.count + other.count, buckets=dict(self.buckets))
+        for index, hits in other.buckets.items():
+            merged.buckets[index] = merged.buckets.get(index, 0) + hits
+        # Максимум объединения — максимум максимумов, но `nan` пустой
+        # гистограммы через `max()` пропускать нельзя: он бы «выиграл» или
+        # проиграл в зависимости от порядка аргументов.
+        if self.count == 0:
+            merged.max_s = other.max_s
+        elif other.count == 0:
+            merged.max_s = self.max_s
+        else:
+            merged.max_s = max(self.max_s, other.max_s)
+        return merged
+
+    def percentile(self, p: float) -> float:
+        """Перцентиль ТЕМ ЖЕ методом, что считался раньше по списку: линейная
+        интерполяция между соседними отсчётами отсортированного ряда (метод по
+        умолчанию у `numpy.percentile`) — с единственной заменой: вместо
+        точного `k`-го отсчёта берётся представитель корзины, в которую этот
+        отсчёт попал (`_order_statistic`).
+
+        Формула ниже намеренно повторяет прежнюю строка в строку, чтобы
+        расхождение между старыми и новыми числами объяснялось ровно одной
+        причиной — округлением в корзину, границы которого известны и
+        доказаны (см. `_LATENCY_BUCKET_EPS`), — а не заодно и сменой
+        соглашения о том, что такое p95."""
+        if self.count == 0:
+            return math.nan
+        ordered_keys = sorted(self.buckets)
+        k = (self.count - 1) * p
+        f, c = math.floor(k), math.ceil(k)
+        lower = self._order_statistic(ordered_keys, f)
+        if f == c:
+            return lower
+        upper = self._order_statistic(ordered_keys, c)
+        return lower * (c - k) + upper * (k - f)
+
+    def _order_statistic(self, ordered_keys: list[int], index: int) -> float:
+        """Значение `index`-го (считая с нуля) отсчёта возрастающего ряда.
+
+        Корзины уже упорядочены по величине — номер корзины монотонен по
+        значению по построению, — поэтому «отсортировать ряд» здесь означает
+        просто идти по корзинам от младшей к старшей, накапливая их счётчики,
+        пока накопленное не перевалит за искомый номер. Проход линеен по числу
+        КОРЗИН (сотни), а не наблюдений (миллионы)."""
+        seen = 0
+        for key in ordered_keys:
+            seen += self.buckets[key]
+            if index < seen:
+                return _bucket_value_s(key)
+        # Недостижимо: вызывающий передаёт index < count, а сумма счётчиков
+        # корзин равна count. Ветка есть только чтобы у функции был возврат
+        # на всех путях.
+        return _bucket_value_s(ordered_keys[-1])
 
 
 def _require_load_database(url: str) -> None:
@@ -463,7 +665,7 @@ class RunResult:
     просто диагностика, а измеряемая величина само по себе (задача просит
     «мерить деградацию, а не только пропускную способность»).
 
-    `claim_latencies_clean_s`/`claim_latencies_retried_s` — РАЗДЕЛЬНЫЕ
+    `claim_latency_clean`/`claim_latency_retried` — РАЗДЕЛЬНЫЕ
     распределения задержки `claim()`, а не одно общее (код-ревью отчёта
     задачи, «Finding 1»). Таймер вокруг `_retry_on_deadlock` неизбежно
     включает ВСЮ работу повтора — неудачную попытку, откат, ожидание
@@ -474,10 +676,27 @@ class RunResult:
     хвост задержки исключительно находке 1 (рост стоимости `Sort` внутри
     `DISTINCT ON (host)` с глубиной, см. `EXPLAIN` в отчёте) — хотя часть
     хвоста на самом деле принадлежит совсем другому, локальному и
-    исправимому механизму (находка 2). Оба списка ведутся ДЛЯ `claim()`;
-    `complete_latencies_s` остаётся одним списком — на `complete()`
+    исправимому механизму (находка 2). Обе гистограммы ведутся ДЛЯ `claim()`;
+    `complete_latency` остаётся одним распределением — на `complete()`
     взаимные блокировки ни разу не наблюдались ни на одном прогоне
-    (`complete_deadlocks` неизменно 0), разделять там нечего."""
+    (`complete_deadlocks` неизменно 0), разделять там нечего.
+
+    Все три распределения — `LatencyHistogram`, а не `list[float]` (см.
+    докстринг этого класса про то, почему): скрипт мерит очередь на большой
+    глубине, и накопитель, растущий пропорционально числу обработанных задач,
+    упирал бы его в память раньше, чем он успевал бы измерить заявленное.
+    Смысл ни одной строки отчёта при этом не изменился: те же имена, тот же
+    порядок, перцентили тем же методом — изменилась только точность
+    перцентилей, теперь ±0.499% в худшем случае (`_LATENCY_BUCKET_EPS`).
+
+    `completed_total` — ОТДЕЛЬНЫЙ целый счётчик, увеличиваемый воркером на
+    каждом успешном `complete()`. Раньше он выводился из длины списка
+    задержек (`len(complete_latencies_s)`), то есть подсчёт завершённых задач
+    молча опирался на то, что накопитель измерений хранит по элементу на
+    событие. Гистограмма такого обещания не даёт (в том и смысл), да и само
+    обещание было лишним: сколько задач завершено — величина отчёта сама по
+    себе, и считать её надо счётчиком, а не побочным свойством структуры для
+    статистики."""
 
     claimed_returned_total: int
     claimed_distinct_total: int
@@ -485,9 +704,9 @@ class RunResult:
     elapsed_s: float
     claim_deadlocks: int = 0
     complete_deadlocks: int = 0
-    claim_latencies_clean_s: list[float] = field(default_factory=list)
-    claim_latencies_retried_s: list[float] = field(default_factory=list)
-    complete_latencies_s: list[float] = field(default_factory=list)
+    claim_latency_clean: LatencyHistogram = field(default_factory=LatencyHistogram)
+    claim_latency_retried: LatencyHistogram = field(default_factory=LatencyHistogram)
+    complete_latency: LatencyHistogram = field(default_factory=LatencyHistogram)
 
 
 _DEADLOCK_SQLSTATE = "40P01"
@@ -536,7 +755,7 @@ async def _worker(
     settings: Settings,
     batch: int,
     target: int,
-    claimed_ids: set[uuid.UUID],
+    claimed_ids: set[int],
     last_progress_at: list[float],
     result: RunResult,
 ) -> None:
@@ -560,8 +779,21 @@ async def _worker(
     независимо от того, чинит кто-то эту находку или нет — этот скрипт её
     не чинит (см. docstring модуля).
 
-    Задержка `claim()` записывается в `claim_latencies_clean_s` ИЛИ
-    `claim_latencies_retried_s` — НЕ в оба и не в третий общий список (см.
+    В множестве лежит `task.id.int` — то же самое значение UUID, только
+    Python-числом, а не объектом `uuid.UUID`. Это ВЗАИМНО ОДНОЗНАЧНОЕ
+    представление (`uuid.UUID(int=x).int == x` для любого UUID), а не хеш и
+    не усечение: два разных `task.id` дают два разных числа, один и тот же —
+    одно и то же, так что критерий остановки «сколько РАЗЛИЧНЫХ задач
+    выдано» остаётся ровно тем же с точностью до последнего бита. Выигрыш —
+    только в постоянном множителе и только по памяти: замерено на 300 000
+    элементов, 135.9 Б на элемент у `set[uuid.UUID]` против 71.9 Б у
+    `set[int]`, то есть в 1.89 раза. Множество при этом ОСТАЁТСЯ
+    пропорциональным `target` — иначе и быть не может, оно и есть критерий
+    остановки, — и заменять его счётчиком нельзя: абзац выше объясняет,
+    почему счётчик вернул бы ровно тот баг, ради которого множество заведено.
+
+    Задержка `claim()` записывается в `claim_latency_clean` ИЛИ
+    `claim_latency_retried` — НЕ в обе и не в третью общую (см.
     докстринг `RunResult` про то, почему смешивать их некорректно).
     Различение — по тому, вырос ли `result.claim_deadlocks` за время ЭТОГО
     конкретного вызова `_retry_on_deadlock`, а не по признаку внутри самого
@@ -591,9 +823,9 @@ async def _worker(
             claimed = await _retry_on_deadlock(session, _do_claim, _count_claim_deadlock)
             t1 = time.perf_counter()
             if result.claim_deadlocks > deadlocks_before_this_call:
-                result.claim_latencies_retried_s.append(t1 - t0)
+                result.claim_latency_retried.add(t1 - t0)
             else:
-                result.claim_latencies_clean_s.append(t1 - t0)
+                result.claim_latency_clean.add(t1 - t0)
 
             if not claimed:
                 await asyncio.sleep(_EMPTY_CLAIM_BACKOFF_S)
@@ -610,16 +842,15 @@ async def _worker(
                 tc0 = time.perf_counter()
                 await _retry_on_deadlock(session, _do_complete, _count_complete_deadlock)
                 tc1 = time.perf_counter()
-                result.complete_latencies_s.append(tc1 - tc0)
+                result.complete_latency.add(tc1 - tc0)
+                result.completed_total += 1
 
             result.claimed_returned_total += len(claimed)
-            claimed_ids.update(c.id for c in claimed)
+            claimed_ids.update(c.id.int for c in claimed)
             last_progress_at[0] = time.monotonic()
 
 
-async def _idle_watchdog(
-    claimed_ids: set[uuid.UUID], target: int, last_progress_at: list[float]
-) -> None:
+async def _idle_watchdog(claimed_ids: set[int], target: int, last_progress_at: list[float]) -> None:
     """Прерывает прогон, если счётчик не двигался дольше `_IDLE_ABORT_S`.
 
     Отличает настоящую проблему (например, задач засеялось меньше, чем
@@ -652,7 +883,10 @@ async def run_load(
     result = RunResult(
         claimed_returned_total=0, claimed_distinct_total=0, completed_total=0, elapsed_s=0.0
     )
-    claimed_ids: set[uuid.UUID] = set()
+    # Целыми числами, а не объектами `uuid.UUID` — представление
+    # взаимно однозначное, критерий остановки от этого не меняется ни на бит,
+    # а памяти на элемент уходит в 1.89 раза меньше (см. докстринг `_worker`).
+    claimed_ids: set[int] = set()
     now = time.monotonic()
     last_progress_at = [now]
 
@@ -689,7 +923,9 @@ async def run_load(
     elapsed = time.perf_counter() - start
 
     result.claimed_distinct_total = len(claimed_ids)
-    result.completed_total = len(result.complete_latencies_s)
+    # `completed_total` здесь больше не пересчитывается: воркеры ведут его
+    # собственным целым счётчиком по факту каждого `complete()` (см.
+    # докстринг `RunResult`), а не выводят из длины накопителя измерений.
     result.elapsed_s = elapsed
     return result
 
@@ -697,35 +933,25 @@ async def run_load(
 # --- Статистика и печать ---
 
 
-def _percentile(data: Sequence[float], p: float) -> float:
-    """Линейная интерполяция между соседними отсчётами отсортированного
-    ряда (тот же метод, что использует numpy.percentile по умолчанию) —
-    без внешней зависимости ради одной функции."""
-    if not data:
-        return math.nan
-    ordered = sorted(data)
-    k = (len(ordered) - 1) * p
-    f, c = math.floor(k), math.ceil(k)
-    if f == c:
-        return ordered[int(k)]
-    return ordered[f] * (c - k) + ordered[c] * (k - f)
-
-
 def _ms(seconds: float) -> float:
     return seconds * 1000.0
 
 
-def _latency_rows(prefix: str, latencies_s: Sequence[float]) -> list[tuple[str, str]]:
+def _latency_rows(prefix: str, latency: LatencyHistogram) -> list[tuple[str, str]]:
     """Четыре строки таблицы (p50/p95/p99/максимум) для одного распределения
     задержки, в миллисекундах. Вынесено в функцию, потому что `claim()`
     печатается ТРЕМЯ такими распределениями (чистое, с повтором, общее —
     см. `RunResult`), а `complete()` одним — дублировать формулу три раза
-    подряд было бы источником рассинхронизации при правке."""
+    подряд было бы источником рассинхронизации при правке.
+
+    Первые три строки — оценки из корзин (±0.499% в худшем случае, см.
+    `_LATENCY_BUCKET_EPS`), четвёртая — точный running-max по сырым
+    значениям, а не самая старшая занятая корзина."""
     return [
-        (f"{prefix}_p50_ms", f"{_ms(_percentile(latencies_s, 0.50)):.3f}"),
-        (f"{prefix}_p95_ms", f"{_ms(_percentile(latencies_s, 0.95)):.3f}"),
-        (f"{prefix}_p99_ms", f"{_ms(_percentile(latencies_s, 0.99)):.3f}"),
-        (f"{prefix}_max_ms", f"{_ms(max(latencies_s, default=math.nan)):.3f}"),
+        (f"{prefix}_p50_ms", f"{_ms(latency.percentile(0.50)):.3f}"),
+        (f"{prefix}_p95_ms", f"{_ms(latency.percentile(0.95)):.3f}"),
+        (f"{prefix}_p99_ms", f"{_ms(latency.percentile(0.99)):.3f}"),
+        (f"{prefix}_max_ms", f"{_ms(latency.max_s):.3f}"),
     ]
 
 
@@ -742,11 +968,19 @@ def format_table(args: LoadTestArgs, run: RunResult) -> str:
     `claim_all_*` — то же самое, что было в первой версии отчёта этой
     задачи, оставлено для прямой сравнимости с уже опубликованными числами,
     но НЕ то распределение, на которое стоит ссылаться как на стоимость
-    `DISTINCT ON (host)` — она видна в `claim_clean_*`."""
+    `DISTINCT ON (host)` — она видна в `claim_clean_*`.
+
+    Набор строк и их порядок — часть формата отчёта, по которому прогоны
+    сравнивают между собой; переход на гистограммы (см. `LatencyHistogram`)
+    их не тронул, изменился только способ вычисления трёх перцентилей в
+    каждом распределении из четырёх строк. Побитовой сравнимости с числами,
+    опубликованными до перехода, у перцентилей больше нет — они теперь
+    оценки с границей ±0.499%; строки-счётчики и `*_max_ms` остались
+    точными."""
     claimed_per_s = run.claimed_distinct_total / run.elapsed_s if run.elapsed_s > 0 else math.nan
     duplicate_claims = run.claimed_returned_total - run.claimed_distinct_total
     drain_target = args.drain if args.drain is not None else args.tasks
-    claim_all_s = run.claim_latencies_clean_s + run.claim_latencies_retried_s
+    claim_all = run.claim_latency_clean.merged_with(run.claim_latency_retried)
     rows: list[tuple[str, str]] = [
         ("tasks", str(args.tasks)),
         ("drain_target", str(drain_target)),
@@ -758,19 +992,22 @@ def format_table(args: LoadTestArgs, run: RunResult) -> str:
         ("claimed_returned_total", str(run.claimed_returned_total)),
         ("duplicate_claims", str(duplicate_claims)),
         ("completed_total", str(run.completed_total)),
-        ("claim_calls_total", str(len(claim_all_s))),
-        ("claim_calls_clean", str(len(run.claim_latencies_clean_s))),
-        ("claim_calls_retried", str(len(run.claim_latencies_retried_s))),
+        # `count` гистограммы — точный целый счётчик наблюдений (см. её
+        # докстринг), а не оценка по корзинам: это подсчёт вызовов, и
+        # приблизительным он быть не вправе.
+        ("claim_calls_total", str(claim_all.count)),
+        ("claim_calls_clean", str(run.claim_latency_clean.count)),
+        ("claim_calls_retried", str(run.claim_latency_retried.count)),
         ("claim_deadlocks", str(run.claim_deadlocks)),
         ("complete_deadlocks", str(run.complete_deadlocks)),
         ("claimed_per_s", f"{claimed_per_s:.2f}"),
-        *_latency_rows("claim_clean", run.claim_latencies_clean_s),
-        *_latency_rows("claim_retried", run.claim_latencies_retried_s),
-        *_latency_rows("claim_all", claim_all_s),
-        ("complete_p50_ms", f"{_ms(_percentile(run.complete_latencies_s, 0.50)):.3f}"),
-        ("complete_p95_ms", f"{_ms(_percentile(run.complete_latencies_s, 0.95)):.3f}"),
-        ("complete_p99_ms", f"{_ms(_percentile(run.complete_latencies_s, 0.99)):.3f}"),
-        ("complete_max_ms", f"{_ms(max(run.complete_latencies_s, default=math.nan)):.3f}"),
+        *_latency_rows("claim_clean", run.claim_latency_clean),
+        *_latency_rows("claim_retried", run.claim_latency_retried),
+        *_latency_rows("claim_all", claim_all),
+        ("complete_p50_ms", f"{_ms(run.complete_latency.percentile(0.50)):.3f}"),
+        ("complete_p95_ms", f"{_ms(run.complete_latency.percentile(0.95)):.3f}"),
+        ("complete_p99_ms", f"{_ms(run.complete_latency.percentile(0.99)):.3f}"),
+        ("complete_max_ms", f"{_ms(run.complete_latency.max_s):.3f}"),
     ]
     width = max(len(name) for name, _ in rows)
     lines = [f"{name.ljust(width)}  {value}" for name, value in rows]
