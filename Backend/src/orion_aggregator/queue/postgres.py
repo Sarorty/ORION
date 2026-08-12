@@ -191,15 +191,48 @@ DEAD при реанимации, — ослабляя ворота ради з�
 (`_FAIL_READ_SQL` с `FOR UPDATE`, тот же предикат в `_FAIL_UPDATE_SQL`):
 проверка в одном операторе и запись в другом оставили бы между собой окно,
 ровно то же по устройству, что уже разбиралось выше про `claim()`.
+
+Р4 (этап 1) — живая задача на адрес одна, и постановка идемпотентна.
+`enqueue` перестал быть безусловной вставкой: у предшественника повторный
+обход того же листинга ставил те же адреса вторично, и страница качалась
+дважды. Уникальность держится ДВУМЯ частичными индексами (`models/task.py`),
+а не проверкой «сначала SELECT, потом INSERT»: два воркера с
+пересекающимися листингами читают «адреса нет» одновременно и оба
+вставляют. Измерено на PG 17 двумя соединениями, в том числе на составном
+арбитре: второй INSERT ЖДЁТ коммита первого (спекулятивная блокировка
+вставки) и возвращает ноль строк — исключения нет, транзакцию вызывающего
+рвать не приходится. Отсюда `None` вместо `id` как ШТАТНЫЙ ответ, а не
+ошибка; записать увиденный адрес в журнал обязан вызывающий (см.
+`queue/protocol.py`, `enqueue`).
+
+Р4, вторая половина — исходный адрес переехал из `payload` в колонку
+`task.url_raw`. До этого его доставали здесь SQL-выражением по ключам
+`payload`, а в конвейере — Python-двойником того же выражения; копии успели
+разъехаться тремя способами (порядок ключей, трактовка пустой строки,
+не-строковые значения) и были сведены задачей 2 как ЯВНО ВРЕМЕННЫЙ шов. Шов
+кончился здесь: обе копии сняты, `_REAP_SQL` и `_CLAIM_SQL` читают колонку
+напрямую. Смысл правки не в удобстве, а в границе: пока адрес доставался
+выражением по `payload`, ОЧЕРЕДЬ ДЕРЖАЛА У СЕБЯ СОГЛАШЕНИЕ КОНВЕЙЕРА О
+КЛЮЧАХ `payload` — знание, которое ей не принадлежит и которое разъехалось бы
+с конвейером молча при первом же новом виде задачи.
+
+Прежние имена снятых копий здесь НЕ названы намеренно: их отсутствие
+сторожится буквальным поиском по тексту этого файла
+(`test_the_queue_takes_the_raw_address_from_its_own_column_not_from_payload`),
+и упоминание в прозе было бы от возвращённого кода неотличимо. История с
+именами сохранена там, где ей и место, — в докстринге ревизии 0008.
 """
 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.outcomes import Outcome
@@ -262,46 +295,29 @@ _BACKOFF_SQL = """
         * interval '1 second'
 """
 
-# Исходный адрес задачи — тот, по которому реально уходил бы запрос. НЕ
-# колонка: сегодня он лежит в `payload` под разными ключами у разных видов
-# задач (`entry_point_url` у COLLECT_LIST, `url_raw` у FETCH_PAGE), и знает
-# об этом единственная функция конвейера — `pipeline._task_url_raw`, чьим
-# SQL-двойником эта константа и является.
+# Арбитр `ON CONFLICT` по виду работы (Р4): колонки уникальности и предикат
+# частичного индекса, который эти колонки накрывает.
 #
-# ПОРЯДОК КЛЮЧЕЙ И ТРАКТОВКА ПУСТОГО ЗНАЧЕНИЯ здесь не косметика, а половина
-# парности. Обе копии читают адрес как «первая НЕПУСТАЯ СТРОКА среди
-# `entry_point_url`, затем `url_raw`, иначе `url_normalized`»:
+# ТАБЛИЦЕЙ, А НЕ ВЕТВЛЕНИЕМ ПО КОДУ — тот же приём, что у маршрутизации
+# исходов: новый вид задачи обязан НАЗВАТЬ свой арбитр, а не унаследовать
+# чужой молча. Вид, которого здесь нет, получает видимый отказ на постановке,
+# а не тихую вставку мимо уникальности.
 #
-#   * `NULLIF(..., '')` — пустая строка не адрес. Без него `COALESCE`
-#     возвращает `''`, а Python-копия проваливается дальше и отдаёт
-#     `url_normalized`: на первой же задаче с пустым `url_raw` очередь
-#     записала бы в журнал один адрес, а конвейер той же задачи — другой.
-#   * `jsonb_typeof(...) = 'string'` — значение другого типа не адрес. Без
-#     него `->>` стрингифицирует что угодно, и копии расходятся уже на `0`
-#     (Python ложен, текст `'0'` истинен) и на `[]`/`{}`/`false`.
-#
-# Парность закреплена прогоном (`test_the_queue_and_the_pipeline_read_the_same
-# _raw_url`), а не обещанием в комментарии: тест краснеет и при смене порядка
-# ключей, и при снятии любой из двух оговорок выше.
-#
-# ЭТО ЯВНО ВРЕМЕННЫЙ ШОВ, И ЖИВЁТ ОН РОВНО ДО ЗАДАЧИ 3, которая заводит
-# колонку `task.url_raw` (Р4), засыпает её из `payload` и удаляет эту
-# константу вместе со всеми её вызовами. Дольше шов жить не может по той
-# самой причине, ради которой Р4 и переносит адрес в колонку: пока адрес
-# достаётся выражением по `payload`, ОЧЕРЕДЬ ДУБЛИРУЕТ СОГЛАШЕНИЕ КОНВЕЙЕРА
-# О КЛЮЧАХ `payload` — держит у себя знание, которое ей не принадлежит и
-# которое разъедется с конвейером молча при первом же новом виде задачи.
-# Шов взят сознательно и на два шага: колонку заводит миграция задачи 3, а
-# порядок задач менять нельзя.
-_TASK_URL_RAW_SQL = """
-    COALESCE(
-        NULLIF(CASE WHEN jsonb_typeof(payload -> 'entry_point_url') = 'string'
-                    THEN payload ->> 'entry_point_url' END, ''),
-        NULLIF(CASE WHEN jsonb_typeof(payload -> 'url_raw') = 'string'
-                    THEN payload ->> 'url_raw' END, ''),
-        url_normalized
-    )
-"""
+# Предикат повторяет предикат индекса ДОСЛОВНО, и это условие
+# работоспособности, а не аккуратность: PostgreSQL берёт индекс в арбитры,
+# только если предикат индекса следует из предиката, названного в `ON
+# CONFLICT`. Сами индексы объявлены в `models/task.py` — там же и о том,
+# почему `kind` обязан стоять в предикате обоих.
+_ARBITER: dict[TaskKind, tuple[list[InstrumentedAttribute[Any]], str]] = {
+    TaskKind.COLLECT_LIST: (
+        [Task.source_id, Task.url_normalized],
+        "status IN ('ready','running') AND kind = 'collect_list'",
+    ),
+    TaskKind.FETCH_PAGE: (
+        [Task.url_normalized],
+        "status IN ('ready','running') AND kind = 'fetch_page'",
+    ),
+}
 
 
 # Кандидаты — без FOR UPDATE (DISTINCT ON несовместим с FOR UPDATE в PostgreSQL).
@@ -368,8 +384,14 @@ _CLAIM_SQL = sa.text(
             updated_at = clock_timestamp()
         FROM locked
         WHERE task.id = locked.id AND task.status = 'ready'
-        RETURNING task.id, task.kind, task.source_id, task.url_normalized, task.host,
-                  task.payload, task.attempts, task.lease_until, task.priority, task.run_after
+        -- `url_raw` отдаётся ПРЯМЫМ чтением колонки, без разбора `payload`, —
+        -- тем же чтением, что и в `_REAP_SQL`. Оба пути записи о смерти
+        -- задачи (сторож аренды и `fail()`) обязаны брать адрес из одного
+        -- места, иначе колонка создаёт видимость, что адрес живёт в схеме,
+        -- тогда как половина записей по-прежнему читает JSON-мешок.
+        RETURNING task.id, task.kind, task.source_id, task.url_normalized, task.url_raw,
+                  task.host, task.payload, task.attempts, task.lease_until,
+                  task.priority, task.run_after
     ),
     gate_upsert AS (
         -- DISTINCT здесь НЕ вхолостую, хотя `updated` по построению и так даёт
@@ -391,7 +413,7 @@ _CLAIM_SQL = sa.text(
             updated_at = clock_timestamp()
         RETURNING host
     )
-    SELECT id, kind, source_id, url_normalized, host, payload, attempts, lease_until
+    SELECT id, kind, source_id, url_normalized, url_raw, host, payload, attempts, lease_until
     FROM updated
     ORDER BY priority DESC, run_after ASC
     """
@@ -443,8 +465,7 @@ _REAP_SQL = sa.text(
         lease_until = NULL,
         updated_at = clock_timestamp()
     WHERE status = 'running' AND lease_until < :now
-    RETURNING id, kind, source_id, url_normalized, {_TASK_URL_RAW_SQL} AS url_raw,
-              attempts, last_outcome, status
+    RETURNING id, kind, source_id, url_normalized, url_raw, attempts, last_outcome, status
     """
 )
 
@@ -502,20 +523,69 @@ class PostgresTaskQueue:
         self._session = session
         self._settings = settings if settings is not None else get_settings()
 
-    async def enqueue(self, spec: TaskSpec) -> uuid.UUID:
-        task = Task(
-            kind=spec.kind,
-            source_id=spec.source_id,
-            url_normalized=spec.url_normalized,
-            host=spec.host,
-            payload=spec.payload,
-            priority=spec.priority,
+    async def enqueue(self, spec: TaskSpec) -> uuid.UUID | None:
+        """Ставит задачу и возвращает её `id` — либо `None`, если живая задача
+        того же вида на этот адрес уже стоит (Р4). Контракт целиком — в
+        `queue/protocol.py`.
+
+        Постановка — Core-вставка, а не `session.add(Task(...))`: ORM-путь не
+        умеет `ON CONFLICT`, а идемпотентность обязана держаться на индексе, а
+        не на проверке «сначала SELECT, потом INSERT». Разница не
+        теоретическая: два воркера, обходящие пересекающиеся листинги,
+        читают «адреса нет» одновременно и оба вставляют. На индексе второй
+        INSERT ЖДЁТ коммита первого (спекулятивная блокировка вставки) и
+        возвращает ноль строк — без исключения и без разрыва транзакции
+        вызывающего.
+
+        Цена Core-пути — умолчания. `id`, `status`, `run_after`, `payload` и
+        `priority` выставляются здесь ЯВНО: полагаться на то, что колоночные
+        умолчания модели доедут до Core-вставки, значит поставить корректность
+        постановки в зависимость от детали ORM-слоя, которую эта функция не
+        контролирует.
+
+        Задача без `url_normalized` отклоняется `ValueError`-ом ДО похода в
+        базу: адрес — ключ обоих индексов уникальности, и задача без него не
+        накрывается Р4 вовсе (NULL в PostgreSQL различны, частичный индекс её
+        попросту не видит). Раньше такая задача молча ложилась в очередь и
+        уносила адрес с собой в `dead`.
+        """
+        if spec.url_normalized is None:
+            raise ValueError(
+                f"задача {spec.kind.value} без url_normalized: адрес — ключ уникальности "
+                "живых задач, и без него постановка не накрывается Р4"
+            )
+        index_elements, index_where = _ARBITER[spec.kind]
+        statement = (
+            pg_insert(Task)
+            .values(
+                id=uuid.uuid4(),
+                kind=spec.kind.value,
+                status=TaskStatus.READY.value,
+                source_id=spec.source_id,
+                url_normalized=spec.url_normalized,
+                url_raw=spec.url_raw,
+                host=spec.host,
+                payload=spec.payload,
+                priority=spec.priority,
+                # Умолчание повторяет колоночное (`models/task.py`) БУКВАЛЬНО,
+                # включая часы, по которым оно берётся: подмена Python-часов
+                # на `clock_timestamp()` сместила бы срок готовности задачи на
+                # рассинхронизацию процесса с базой — величину, которой в
+                # тестах нет, а в проде она есть.
+                run_after=(spec.run_after if spec.run_after is not None else datetime.now(UTC)),
+            )
+            .on_conflict_do_nothing(
+                index_elements=index_elements,
+                index_where=sa.text(index_where),
+            )
+            .returning(Task.id)
         )
-        if spec.run_after is not None:
-            task.run_after = spec.run_after
-        self._session.add(task)
-        await self._session.flush()
-        return task.id
+        result = await self._session.execute(statement)
+        # Ноль строк в `RETURNING` — конфликт: живая задача уже стоит.
+        # Отличить это от «не вставилось по другой причине» нечем и не нужно:
+        # `DO NOTHING` молчит только на конфликте, всё остальное — исключение.
+        inserted: uuid.UUID | None = result.scalar_one_or_none()
+        return inserted
 
     async def claim(
         self, worker_id: str, kinds: list[TaskKind], limit: int, lease: timedelta
@@ -545,6 +615,7 @@ class PostgresTaskQueue:
                     kind=TaskKind(row["kind"]),
                     source_id=row["source_id"],
                     url_normalized=row["url_normalized"],
+                    url_raw=row["url_raw"],
                     host=row["host"],
                     payload=row["payload"],
                     attempts=row["attempts"],

@@ -214,8 +214,19 @@ class Pipeline:
         # видит и не обязан видеть.
         self._settings = settings
 
-    async def enqueue_source(self, source: Source) -> uuid.UUID:
-        """Ставит в очередь `COLLECT_LIST` для источника.
+    async def enqueue_source(self, source: Source) -> uuid.UUID | None:
+        """Ставит в очередь `COLLECT_LIST` для источника. `None` — живая
+        задача обхода этого источника по этому же адресу уже стоит (Р4):
+        планировщик обхода на медленном источнике поставил бы вторую, пока
+        первая ещё в работе, и источник опрашивался бы вдвое чаще заявленного.
+
+        Задача обхода НЕСЁТ АДРЕС ТОЧКИ ВХОДА, и это не украшение: на нём
+        держится и её уникальность (частичный индекс не видит задачу с NULL —
+        NULL в PostgreSQL различны), и вход задачи 10 во вложенные карты
+        сайта. Если нормализация не состоялась (битый адрес в реестре,
+        неподдерживаемая схема), ключом становится адрес КАК ЕСТЬ — тот же
+        выбор и по той же причине, что уже сделан для `Fetch.url_normalized` в
+        `_process_collect_list`: ключ похуже несравнимо лучше отсутствующего.
 
         Всё, что нужно обработчику задачи, кладётся в `payload` заранее —
         `_process_collect_list` ниже намеренно не перечитывает строку
@@ -231,8 +242,15 @@ class Pipeline:
                 TaskSpec(
                     kind=TaskKind.COLLECT_LIST,
                     source_id=source.id,
-                    url_normalized=None,
+                    url_normalized=(
+                        normalized_entry.value if normalized_entry is not None else entry_point
+                    ),
                     host=normalized_entry.host if normalized_entry is not None else None,
+                    # Исходный адрес — КАК ЕСТЬ, не нормализованный: по нему
+                    # реально уйдёт запрос (`_process_collect_list` читает
+                    # `payload["entry_point_url"]`), а нормализация — функция
+                    # сравнения и сознательно теряет информацию.
+                    url_raw=entry_point,
                     payload={"entry_point_url": entry_point},
                 )
             )
@@ -419,7 +437,14 @@ class Pipeline:
             ),
             source_id=task.source_id,
             url_normalized=task.url_normalized,
-            url_raw=_task_url_raw(task),
+            # Исходный адрес — ИЗ КОЛОНКИ захваченной задачи (`ClaimedTask.
+            # url_raw`), а не разбором её `payload`. До Р4 здесь стояла
+            # функция `_task_url_raw`, SQL-двойник которой жил в очереди: две
+            # копии одного разбора, уже разъезжавшиеся на порядке ключей,
+            # пустой строке и не-строковых значениях. Обе сняты — путь
+            # сторожа аренды (`DeadTask.url_raw`) и этот путь читают теперь
+            # одну и ту же колонку.
+            url_raw=task.url_raw,
             source_rules_version=_SOURCE_RULES_VERSION,
             details={
                 "task_id": str(task.id),
@@ -595,7 +620,13 @@ class Pipeline:
                 continue
 
             entry_host = normalize_url(entry.url_normalized)
-            await self._queue.enqueue(
+            # Исходный адрес, ДОСТРОЕННЫЙ от финального адреса ленты, — тот же
+            # самый, что уезжает в `payload` ниже. Два места, одно значение:
+            # колонка `task.url_raw` — ключ записи о смерти задачи (её читают
+            # оба пути — сторож аренды и `fail()`), а `payload` остаётся
+            # соглашением конвейера с самим собой (`_process_fetch_page`).
+            request_url = urljoin(result.final_url, entry.url_raw)
+            queued = await self._queue.enqueue(
                 TaskSpec(
                     kind=TaskKind.FETCH_PAGE,
                     source_id=task.source_id,
@@ -621,11 +652,34 @@ class Pipeline:
                     # одной транзакцией, поэтому к моменту, когда задача будет
                     # выдана, строка уже есть — FK выполним.
                     payload={
-                        "url_raw": urljoin(result.final_url, entry.url_raw),
+                        "url_raw": request_url,
                         "raw_item_id": str(raw_item_id),
                     },
+                    url_raw=request_url,
                 )
             )
+            if queued is None:
+                # Живая задача на этот адрес уже стоит (Р4). Это РЕШЕНИЕ
+                # ворот, и оно обязано попасть в журнал: журнал ведётся по
+                # УВИДЕННЫМ адресам, а не по поставленным задачам, и молчание
+                # здесь сделало бы повторный обход листинга невидимым — ровно
+                # та слепота, из-за которой у предшественника полнота сбора
+                # ссылок была 21,4%.
+                #
+                # Проверка `seen_in_this_pass` выше остаётся и срабатывает
+                # раньше: у неё своя, более точная причина («адрес уже
+                # встречался в этой же ленте»). Индекс — ВТОРАЯ линия, та, что
+                # держит инвариант между разными проходами и разными
+                # воркерами, где множества в памяти одного прохода нет.
+                await journal.record(
+                    stage=PipelineStage.GATE,
+                    outcome=Outcome.DUPLICATE_BY_URL,
+                    reason="живая задача на этот адрес уже стоит",
+                    source_id=task.source_id,
+                    url_normalized=entry.url_normalized,
+                    url_raw=entry.url_raw,
+                    source_rules_version=_SOURCE_RULES_VERSION,
+                )
 
     async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
         """Разобран ли адрес окончательно — есть ли публикация с исходом
@@ -764,45 +818,6 @@ def _short_error(error: Exception) -> str:
     if len(first) > _MAX_ERROR_CHARS:
         return first[:_MAX_ERROR_CHARS] + "…"
     return first
-
-
-_URL_RAW_PAYLOAD_KEYS: tuple[str, ...] = ("entry_point_url", "url_raw")
-"""Ключи `payload`, под которыми лежит исходный адрес, В ПОРЯДКЕ ПРИОРИТЕТА:
-`entry_point_url` у COLLECT_LIST, `url_raw` у FETCH_PAGE. Порядок значим и
-продублирован в SQL (`queue.postgres._TASK_URL_RAW_SQL`) — см. `_task_url_raw`."""
-
-
-def _task_url_raw(task: ClaimedTask) -> str | None:
-    """Исходный адрес задачи из её `payload` — тот, по которому реально ушёл
-    бы запрос. Ключи разные у двух видов задач (`entry_point_url` у
-    COLLECT_LIST, `url_raw` у FETCH_PAGE), а сам payload мог оказаться
-    неожиданной формы — в том числе именно потому, что задача упала. Поэтому
-    читается защитно: отсутствие адреса не должно превращать запись об отказе
-    во второе исключение поверх первого.
-
-    Адрес — это НЕПУСТАЯ СТРОКА, и только она. Пустая строка, `null`, число,
-    список — не адрес: такое значение пропускается так же, как отсутствующий
-    ключ, и разбор доходит до `url_normalized`. Формулировка нарочно
-    буквальная, потому что ровно её обязана повторить SQL-копия ниже, а
-    прежнее `or` по значению `payload` этого не выдерживало: `0` и `False`
-    в Python ложны, а их же текст (`'0'`, `'false'`) в SQL истинен.
-
-    SQL-двойник этой функции — `queue.postgres._TASK_URL_RAW_SQL` (та же
-    дисциплина, что у `_ATTEMPTS_EXHAUSTED_SQL`): сторожу аренды тот же адрес
-    нужен пакетно, на строку он Python вызвать не может. Копии обязаны давать
-    ОДИН И ТОТ ЖЕ ответ на один и тот же `payload`, и это закреплено прогоном
-    (`test_the_queue_and_the_pipeline_read_the_same_raw_url`), а не обещанием
-    в комментарии: разойдясь, они запишут в журнал решений два разных адреса
-    для одной задачи — очередь через `DeadTask.url_raw`, конвейер через эту
-    функцию. Раздвоение ЯВНО ВРЕМЕННОЕ и живёт ровно до задачи 3, которая
-    заводит колонку `task.url_raw` (Р4) и снимает обе копии — вместе с этой
-    функцией."""
-    payload = task.payload if isinstance(task.payload, dict) else {}
-    for key in _URL_RAW_PAYLOAD_KEYS:
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return task.url_normalized
 
 
 def _task_raw_item_id(task: ClaimedTask) -> uuid.UUID | None:

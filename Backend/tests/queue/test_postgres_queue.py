@@ -4,6 +4,7 @@ import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -18,7 +19,7 @@ from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
-from orion_aggregator.pipeline import _task_url_raw
+from orion_aggregator.queue import postgres as queue_postgres
 from orion_aggregator.queue.postgres import PostgresTaskQueue, backoff_for_attempt
 from orion_aggregator.queue.protocol import (
     ClaimedTask,
@@ -1284,7 +1285,9 @@ async def test_claim_returns_only_the_kinds_it_was_asked_for(session, source):
         TaskSpec(
             kind=TaskKind.COLLECT_LIST,
             source_id=source.id,
-            url_normalized=None,
+            # Адрес точки входа обязателен с Р4: постановка без него — видимый
+            # отказ (`ValueError`), а не тихая задача мимо уникальности.
+            url_normalized="https://kinds-a.example/feed",
             host="kinds-a.example",
             payload={"entry_point_url": "https://kinds-a.example/feed/"},
         )
@@ -1741,7 +1744,8 @@ async def test_the_wake_up_time_ignores_kinds_the_worker_did_not_ask_for(session
         TaskSpec(
             kind=TaskKind.COLLECT_LIST,
             source_id=source.id,
-            url_normalized=None,
+            # См. соседний тест: с Р4 задача обхода ставится с адресом.
+            url_normalized="https://kinds-only.example/feed",
             host="kinds-only.example",
             payload={"entry_point_url": "https://kinds-only.example/feed/"},
         )
@@ -2116,6 +2120,12 @@ async def test_the_reaper_reports_the_tasks_it_buried(session, source):
             url_normalized="https://buried.example/article",
             host=None,
             payload={"url_raw": url_raw},
+            # Исходный адрес едет в КОЛОНКУ (Р4). Ключ `payload` оставлен
+            # рядом намеренно: он соглашение конвейера с самим собой, и
+            # очередь его больше не читает — тест `test_the_queue_takes_the_
+            # raw_address_from_its_own_column_not_from_payload` сторожит
+            # именно это.
+            url_raw=url_raw,
         )
     )
     await session.execute(
@@ -2268,128 +2278,6 @@ async def test_the_reaper_still_leaves_the_host_gate_alone(session, source):
     )
 
 
-# Пары «payload -> ожидаемый исходный адрес» для сверки двух копий разбора
-# (см. `test_the_queue_and_the_pipeline_read_the_same_raw_url`). Ожидание
-# задано ЛИТЕРАЛОМ, а не вычислено любой из копий: тест, сравнивающий копии
-# только друг с другом, зеленеет и когда обе врут одинаково.
-_URL_NORMALIZED_OF_THE_SEAM = "https://seam.example/article"
-_RAW_URL_CASES: list[tuple[str, dict[str, object], str]] = [
-    (
-        "обход листинга",
-        {"entry_point_url": "https://seam.example/feed/"},
-        "https://seam.example/feed/",
-    ),
-    (
-        "загрузка страницы",
-        {"url_raw": "https://seam.example/article/?utm=1"},
-        "https://seam.example/article/?utm=1",
-    ),
-    # Порядок ключей: обе копии обязаны предпочесть `entry_point_url`.
-    (
-        "оба ключа сразу",
-        {
-            "entry_point_url": "https://seam.example/feed/",
-            "url_raw": "https://seam.example/article/",
-        },
-        "https://seam.example/feed/",
-    ),
-    # Пустая строка — НЕ адрес. Ровно здесь `COALESCE` без `NULLIF` расходился
-    # с Python-копией: SQL отдавал `''`, Python проваливался дальше.
-    ("пустой url_raw", {"url_raw": ""}, _URL_NORMALIZED_OF_THE_SEAM),
-    (
-        "пустой entry_point_url поверх непустого url_raw",
-        {"entry_point_url": "", "url_raw": "https://seam.example/article/"},
-        "https://seam.example/article/",
-    ),
-    ("пустой payload", {}, _URL_NORMALIZED_OF_THE_SEAM),
-    ("явный null", {"entry_point_url": None}, _URL_NORMALIZED_OF_THE_SEAM),
-    # Значение не-строкового типа — тоже не адрес. Здесь копии расходились
-    # вторым способом: `0` в Python ложен, а его текст `'0'` в SQL истинен.
-    ("нуль вместо адреса", {"url_raw": 0}, _URL_NORMALIZED_OF_THE_SEAM),
-    (
-        "false вместо адреса поверх непустого url_raw",
-        {"entry_point_url": False, "url_raw": "https://seam.example/article/"},
-        "https://seam.example/article/",
-    ),
-    ("пустой список вместо адреса", {"url_raw": []}, _URL_NORMALIZED_OF_THE_SEAM),
-]
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [(payload, expected) for _, payload, expected in _RAW_URL_CASES],
-    ids=[name for name, _, _ in _RAW_URL_CASES],
-)
-async def test_the_queue_and_the_pipeline_read_the_same_raw_url(session, source, payload, expected):
-    """Исходный адрес задачи разбирается ДВУМЯ копиями — Python
-    (`pipeline._task_url_raw`, построчный путь записи об отказе) и SQL
-    (`queue.postgres._TASK_URL_RAW_SQL`, пакетный путь сторожа аренды), — по
-    той же причине, по которой уже раздвоены `_ATTEMPTS_EXHAUSTED_SQL` и
-    формула задержки: пакетный `UPDATE` не может вызвать Python на строку.
-
-    Раз копии две, их парность обязана быть закреплена прогоном, а не
-    комментарием. Цена расхождения конкретная и ближайшая: `DeadTask.url_raw`
-    уезжает в журнал решений задачей 4, и на первой же задаче, где копии
-    отвечают по-разному, очередь запишет в журнал один адрес, а конвейер той
-    же задачи — другой. Молча.
-
-    Оба измеренных расхождения закреплены отдельными случаями: обратный
-    порядок ключей и пустая строка, которую `COALESCE` без `NULLIF` считает
-    значением. Ожидаемый ответ задан литералом, а не вычислен одной из копий:
-    иначе тест остался бы зелёным, когда обе копии врут одинаково.
-    """
-    q = PostgresTaskQueue(session)
-    settings = get_settings()
-    task_id = await q.enqueue(
-        TaskSpec(
-            kind=TaskKind.FETCH_PAGE,
-            source_id=source.id,
-            url_normalized=_URL_NORMALIZED_OF_THE_SEAM,
-            host=None,
-            payload=payload,
-        )
-    )
-    await session.execute(
-        sa.update(Task)
-        .where(Task.id == task_id)
-        .values(
-            status=TaskStatus.RUNNING.value,
-            worker_id="w1",
-            attempts=settings.task_max_attempts,
-            claimed_at=datetime.now(UTC),
-            lease_until=datetime.now(UTC) - timedelta(hours=1),
-        )
-    )
-    await session.flush()
-
-    # SQL-копия — через тот единственный путь, по которому она и работает.
-    reaped = await q.reap_expired(datetime.now(UTC))
-    assert len(reaped.dead) == 1
-    from_the_queue = reaped.dead[0].url_raw
-
-    # Python-копия — на том же payload и том же нормализованном адресе.
-    from_the_pipeline = _task_url_raw(
-        ClaimedTask(
-            id=task_id,
-            kind=TaskKind.FETCH_PAGE,
-            source_id=source.id,
-            url_normalized=_URL_NORMALIZED_OF_THE_SEAM,
-            host=None,
-            payload=payload,
-            attempts=settings.task_max_attempts,
-            lease_until=datetime.now(UTC),
-        )
-    )
-
-    assert from_the_queue == expected, "SQL-копия разбора прочитала не тот адрес"
-    assert from_the_pipeline == expected, "Python-копия разбора прочитала не тот адрес"
-    assert from_the_queue == from_the_pipeline, (
-        f"копии разбора разъехались на payload {payload}: очередь читает "
-        f"{from_the_queue!r}, конвейер — {from_the_pipeline!r}, и в журнал "
-        "решений уедут два разных адреса одной задачи"
-    )
-
-
 async def test_fail_reads_the_owner_under_a_lock_not_from_its_snapshot(session_factory, source_id):
     """Сверка владельца в `fail()` — на ДВУХ реальных соединениях, а не внутри
     одной сессии в savepoint'е.
@@ -2487,3 +2375,376 @@ async def test_fail_reads_the_owner_under_a_lock_not_from_its_snapshot(session_f
             await setup.commit()
         for s in (setup, worker, rival):
             await s.close()
+
+
+# ---------------------------------------------------------------------------
+# Р4: живая задача на адрес — одна. Уникальность — ПО ВИДУ РАБОТЫ: обход
+# уникален по паре (источник, адрес), загрузка — по одному адресу. Оба
+# частичных индекса несут `kind` в предикате, поэтому строка попадает ровно
+# под один из них и арбитр `ON CONFLICT` однозначен.
+# ---------------------------------------------------------------------------
+
+
+def _page_spec(source_id: uuid.UUID, url: str, **overrides: object) -> TaskSpec:
+    """Задача загрузки страницы на названный адрес. `host=None` — намеренно:
+    тестам этого блока ворота хоста не нужны ни разу, а с ними половина из них
+    перестала бы получать задачу в `claim()` по причине, к Р4 отношения не
+    имеющей."""
+    fields: dict[str, object] = {
+        "kind": TaskKind.FETCH_PAGE,
+        "source_id": source_id,
+        "url_normalized": url,
+        "host": None,
+        "payload": {},
+    }
+    fields.update(overrides)
+    return TaskSpec(**fields)  # type: ignore[arg-type]
+
+
+def _crawl_spec(source_id: uuid.UUID, url: str) -> TaskSpec:
+    """Задача обхода листинга на названный адрес точки входа."""
+    return TaskSpec(
+        kind=TaskKind.COLLECT_LIST,
+        source_id=source_id,
+        url_normalized=url,
+        host=None,
+        payload={"entry_point_url": url},
+    )
+
+
+async def _another_source(session: AsyncSession, name: str) -> Source:
+    """Второй источник в той же сессии. `home_url` у каждого свой:
+    `home_url_normalized` — UNIQUE."""
+    src = Source(
+        name=name,
+        home_url=f"https://{name}.example/",
+        type=SourceType.FEED,
+        entry_point_url=f"https://{name}.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(src)
+    await session.flush()
+    return src
+
+
+async def _tasks_at(session: AsyncSession, url: str) -> int:
+    rows = await session.execute(
+        sa.select(sa.func.count()).select_from(Task).where(Task.url_normalized == url)
+    )
+    return int(rows.scalar_one())
+
+
+async def test_enqueueing_a_live_page_address_twice_returns_none_and_creates_one_row(
+    session, source
+):
+    """Решение Р4. Постановка вставляла строку безусловно, поэтому повторный
+    обход того же листинга ставил те же адреса вторично и страница качалась
+    дважды. `None` — не ошибка: повторный обход обязан быть бесплатным."""
+    q = PostgresTaskQueue(session)
+    url = "https://live-twice.example/article"
+
+    first = await q.enqueue(_page_spec(source.id, url))
+    second = await q.enqueue(_page_spec(source.id, url))
+
+    assert first is not None, "первая постановка не завела задачу"
+    assert second is None, (
+        "повторная постановка живого адреса вернула id: страница будет скачана дважды"
+    )
+    assert await _tasks_at(session, url) == 1
+
+
+async def test_the_same_article_from_two_sources_is_downloaded_once(session, source):
+    """Главная половина Р4: уникальность загрузки — по АДРЕСУ, без источника.
+    Одна и та же статья приходит из разных лент, и качать её дважды — ровно та
+    поломка, ради которой Р4 написан."""
+    q = PostgresTaskQueue(session)
+    other = await _another_source(session, "second-feed")
+    url = "https://shared-article.example/report"
+
+    first = await q.enqueue(_page_spec(source.id, url))
+    second = await q.enqueue(_page_spec(other.id, url))
+
+    assert first is not None
+    assert second is None, "статья из второй ленты завела вторую задачу на тот же адрес"
+    assert await _tasks_at(session, url) == 1
+
+
+async def test_two_workers_racing_to_enqueue_one_address_create_a_single_task(
+    session_factory, source_id
+):
+    """ГОНКА, ради которой уникальность делается индексом, а не проверкой
+    «сначала SELECT, потом INSERT»: два воркера, обходящие пересекающиеся
+    листинги, читают «адреса нет» одновременно и оба вставляют.
+
+    Поведение измерено на PG 17 двумя соединениями (и для составного арбитра
+    тоже): второй INSERT ЖДЁТ коммита первого — спекулятивная блокировка
+    вставки, — после чего не делает ничего и возвращает ноль строк. Исключения
+    нет, транзакцию вызывающего рвать не приходится. Тест воспроизводит ровно
+    это: транзакция A не коммитится, пока B не встал в ожидание.
+    """
+    a = session_factory()
+    b = session_factory()
+    check = session_factory()
+    url = "https://race-enqueue.example/article"
+    pending: asyncio.Task[uuid.UUID | None] | None = None
+    try:
+        spec = _page_spec(source_id, url)
+        first = await PostgresTaskQueue(a).enqueue(spec)
+        assert first is not None
+
+        # Соединение B вставляет тот же адрес, пока A не закоммичено: оно
+        # обязано ВСТАТЬ на спекулятивной блокировке вставки, а не упасть и не
+        # завести вторую строку.
+        pending = asyncio.create_task(PostgresTaskQueue(b).enqueue(spec))
+        await asyncio.sleep(0.3)
+        assert not pending.done(), (
+            "второй enqueue не стал ждать коммита первого: уникальности на адресе нет, "
+            "и гонка двух воркеров заводит две задачи"
+        )
+
+        await a.commit()
+        second = await asyncio.wait_for(pending, timeout=10)
+        await b.commit()
+
+        assert second is None, "проигравший гонку воркер получил id второй задачи на тот же адрес"
+        rows = await check.execute(
+            sa.select(sa.func.count()).select_from(Task).where(Task.url_normalized == url)
+        )
+        assert rows.scalar_one() == 1
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await pending
+        for s in (b, a, check):
+            with contextlib.suppress(Exception):
+                await s.rollback()
+        cleanup = session_factory()
+        try:
+            await cleanup.execute(sa.delete(Task).where(Task.url_normalized == url))
+            await cleanup.commit()
+        finally:
+            await cleanup.close()
+        for s in (a, b, check):
+            await s.close()
+
+
+async def test_a_second_crawl_of_the_same_source_collapses_into_the_live_one(session, source):
+    """Планировщик обхода (задача 6) ставит COLLECT_LIST по расписанию и на
+    медленном источнике поставит вторую, пока первая ещё в работе: источник
+    опрашивается вдвое чаще заявленного, а вежливость держится только на
+    воротах хоста."""
+    q = PostgresTaskQueue(session)
+    entry = "https://slow-source.example/feed"
+
+    first = await q.enqueue(_crawl_spec(source.id, entry))
+    second = await q.enqueue(_crawl_spec(source.id, entry))
+
+    assert first is not None
+    assert second is None, "вторая задача обхода того же источника встала рядом с живой первой"
+    assert await _tasks_at(session, entry) == 1
+
+
+async def test_nested_sitemaps_of_one_source_are_queued_while_the_parent_runs(session, source):
+    """Задача 10: индекс карт сайта возвращает вложенные карты записями, и
+    конвейер ставит на каждую свою COLLECT_LIST того же источника, пока
+    родительская ещё `running`. Уникальность по одному лишь `source_id`
+    отсекла бы их молча — проверено прогоном: из двух вложенных карт не
+    поставилось ни одной, а это вход в 177 адресов карт сайта, найденных
+    разведкой."""
+    q = PostgresTaskQueue(session)
+    index = "https://sitemapped.example/sitemap-index.xml"
+    parent = await q.enqueue(_crawl_spec(source.id, index))
+    assert parent is not None
+    await session.execute(
+        sa.update(Task)
+        .where(Task.id == parent)
+        .values(
+            status=TaskStatus.RUNNING.value,
+            worker_id="w1",
+            claimed_at=datetime.now(UTC),
+            lease_until=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+    await session.flush()
+
+    nested = [
+        await q.enqueue(_crawl_spec(source.id, f"https://sitemapped.example/sitemap-{n}.xml"))
+        for n in (1, 2)
+    ]
+
+    assert all(task_id is not None for task_id in nested), (
+        "вложенные карты сайта не поставились при работающей родительской задаче: "
+        "уникальность обхода смотрит на источник, а не на пару (источник, адрес)"
+    )
+
+
+async def test_two_sources_sharing_one_entry_point_do_not_starve_each_other(session, source):
+    """Обратная сторона: уникальность обхода — по ПАРЕ (источник, адрес).
+    Реестр допускает два источника с одной точкой входа, и общий индекс по
+    адресу заставил бы второй молча пропускать каждый свой цикл."""
+    q = PostgresTaskQueue(session)
+    other = await _another_source(session, "same-entry-point")
+    entry = "https://shared-entry.example/feed"
+
+    first = await q.enqueue(_crawl_spec(source.id, entry))
+    second = await q.enqueue(_crawl_spec(other.id, entry))
+
+    assert first is not None
+    assert second is not None, "второй источник с той же точкой входа остался без задачи обхода"
+    assert await _tasks_at(session, entry) == 2
+
+
+async def test_a_crawl_and_a_page_download_of_one_address_coexist(session, source):
+    """Названное сужение Р4: уникальность — в рамках своего вида работы.
+    Точка входа, случайно совпавшая с адресом статьи, — это две разные работы;
+    склеить их значило бы дать листингу заблокировать собственную статью."""
+    q = PostgresTaskQueue(session)
+    url = "https://both-kinds.example/index"
+
+    crawl = await q.enqueue(_crawl_spec(source.id, url))
+    fetch = await q.enqueue(_page_spec(source.id, url))
+
+    assert crawl is not None
+    assert fetch is not None, "живой обход адреса запретил загрузку страницы по тому же адресу"
+    assert await _tasks_at(session, url) == 2
+
+
+async def test_a_finished_task_does_not_block_a_new_one_for_the_same_address(session, source):
+    """Индекс частичный по `ready`/`running` НАРОЧНО: `done` не имеет права
+    закрывать адрес навсегда — это работа ворот конвейера
+    (`Pipeline._is_settled`, публикация с терминальным исходом), а не очереди.
+    Слить эти два запрета значило бы сделать очередь вечным отрицательным
+    кэшем, которого этап 1 не проектирует (он — этап 3)."""
+    q = PostgresTaskQueue(session)
+    url = "https://settled-task.example/article"
+
+    first = await q.enqueue(_page_spec(source.id, url))
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    ).tasks
+    assert [c.id for c in claimed] == [first]
+    assert await q.complete(first, "w1") is True
+
+    second = await q.enqueue(_page_spec(source.id, url))
+
+    assert second is not None, "завершённая задача закрыла свой адрес навсегда"
+    assert second != first
+
+
+async def test_a_dead_task_does_not_block_a_new_one_for_the_same_address(session, source):
+    """Та же половина: задача, исчерпавшая попытки, не имеет права запретить
+    следующий обход. Иначе один плохой день источника закрывает его адреса
+    навсегда, и восстановить их нечем."""
+    q = PostgresTaskQueue(session)
+    settings = get_settings()
+    url = "https://doomed-address.example/article"
+
+    first = await q.enqueue(_page_spec(source.id, url))
+    # Последняя попытка: `claim()` доведёт счётчик до предела, и `fail()`
+    # похоронит задачу — путь смерти настоящий, а не проставленный статус.
+    await session.execute(
+        sa.update(Task).where(Task.id == first).values(attempts=settings.task_max_attempts - 1)
+    )
+    await session.flush()
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    ).tasks
+    assert [c.id for c in claimed] == [first]
+    failed = await q.fail(first, "w1", Outcome.TIMEOUT, retry_after=None)
+    assert failed.status is TaskStatus.DEAD
+
+    second = await q.enqueue(_page_spec(source.id, url))
+
+    assert second is not None, "мёртвая задача закрыла свой адрес навсегда"
+    assert second != first
+
+
+async def test_a_task_without_an_address_is_rejected_at_enqueue(session, source):
+    """Правило приёмки этапа: при сомнении — видимый отказ. Задача без адреса
+    не накрывается уникальностью вовсе, то есть тихо ломает Р4; FETCH_PAGE без
+    адреса вдобавок неисполнима (`_process_fetch_page` уже бросает `ValueError`
+    на ней), но до правки молча ложилась в очередь, доезжала до `dead` через
+    пять попыток и уносила с собой адрес."""
+    q = PostgresTaskQueue(session)
+    for kind in (TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE):
+        with pytest.raises(ValueError):
+            await q.enqueue(
+                TaskSpec(
+                    kind=kind,
+                    source_id=source.id,
+                    url_normalized=None,
+                    host=None,
+                    payload={},
+                )
+            )
+
+    rows = await session.execute(
+        sa.select(sa.func.count()).select_from(Task).where(Task.source_id == source.id)
+    )
+    assert rows.scalar_one() == 0, "задача без адреса всё-таки легла в очередь"
+
+
+async def test_the_queue_takes_the_raw_address_from_its_own_column_not_from_payload(
+    session, source
+):
+    """Вторая половина Р4: исходный адрес переезжает из `payload` в колонку
+    `task.url_raw`. Задача 2 доставала его выражением `_TASK_URL_RAW_SQL` по
+    ключам `payload` — то есть очередь держала у себя соглашение конвейера о
+    ключах, шов, который Р4 и заводится устранить: он разъехался бы с
+    конвейером молча при первом же новом виде задачи. После этой задачи
+    константы нет вовсе, а `DeadTask.url_raw` читается из колонки.
+
+    Проверяется именно ОТСУТСТВИЕ старого пути, а не только наличие нового:
+    работающая колонка рядом с живым `payload ->>` не чинит ничего.
+    """
+    q = PostgresTaskQueue(session)
+    settings = get_settings()
+    raw = "HTTP://Host/Path?utm_source=x"
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://host/Path",
+            host=None,
+            # `payload` несёт ДРУГОЙ адрес под тем же ключом: пока очередь
+            # читает мешок, тест краснеет — и это единственный способ отличить
+            # «колонка работает» от «колонка есть, а читается по-прежнему
+            # payload».
+            payload={"url_raw": "https://payload.example/other"},
+            url_raw=raw,
+        )
+    )
+    assert task_id is not None
+    row = await session.get(Task, task_id, populate_existing=True)
+    assert row is not None
+    assert row.url_raw == raw, "исходный адрес не доехал до колонки"
+
+    await session.execute(
+        sa.update(Task)
+        .where(Task.id == task_id)
+        .values(
+            status=TaskStatus.RUNNING.value,
+            worker_id="w1",
+            attempts=settings.task_max_attempts,
+            claimed_at=datetime.now(UTC),
+            lease_until=datetime.now(UTC) - timedelta(hours=1),
+        )
+    )
+    await session.flush()
+
+    reaped = await q.reap_expired(datetime.now(UTC))
+
+    assert [d.id for d in reaped.dead] == [task_id]
+    assert reaped.dead[0].url_raw == raw, (
+        "запись о смерти взяла адрес из payload, а не из колонки task.url_raw"
+    )
+
+    queue_source = Path(queue_postgres.__file__).read_text(encoding="utf-8")
+    assert "_TASK_URL_RAW_SQL" not in queue_source, (
+        "константа разбора payload осталась в очереди: шов задачи 2 не снят"
+    )
+    assert "payload ->>" not in queue_source, (
+        "очередь по-прежнему читает ключи payload ради адреса — соглашение "
+        "конвейера снова живёт в очереди и разъедется с ним молча"
+    )

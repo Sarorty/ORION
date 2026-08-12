@@ -18,10 +18,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import func, select
 
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
@@ -34,7 +35,7 @@ from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind
 
-from .conftest import _load_fixture, _Route, drain
+from .conftest import _load_fixture, _Route, advance_clock_to, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -515,3 +516,96 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     assert [d.outcome for d in skipped] == [Outcome.UNKNOWN_FAILURE]
     assert [d.outcome_group for d in skipped] == [OutcomeGroup.EXTRACT_FAILED]
     assert "не нормализовались" in skipped[0].reason
+
+
+# ---------------------------------------------------------------------------
+# Р4 (задача 3) — живая задача на адрес одна, и адрес есть у обоих видов
+# задач. Ворота конвейера при этом никуда не деваются: индекс — ВТОРАЯ линия,
+# та, что держит инвариант между разными проходами и разными воркерами.
+# ---------------------------------------------------------------------------
+
+
+async def test_a_crawl_task_carries_the_address_of_its_entry_point(session, pipeline, source):
+    """Задача обхода СТАВИТСЯ С АДРЕСОМ — на этом держится и её уникальность, и
+    вход задачи 10 во вложенные карты. Задача без адреса не накрывается ничем:
+    NULL в PostgreSQL различны, и частичный индекс её попросту не видит.
+
+    Тест живёт в пакете конвейера, а не очереди, по одной причине: адрес
+    точки входа кладёт `Pipeline.enqueue_source`, а фикстура `pipeline` есть
+    только здесь.
+    """
+    task_id = await pipeline.enqueue_source(source)
+
+    assert task_id is not None
+    row = await session.get(Task, task_id, populate_existing=True)
+    assert row is not None
+    assert row.url_normalized == "https://a.example/feed", (
+        "задача обхода поставлена без нормализованной точки входа: уникальность её не видит"
+    )
+    # Исходный адрес — КАК ЕСТЬ, в собственной колонке, а не только в payload.
+    assert row.url_raw == source.entry_point_url
+
+
+async def test_a_second_pass_over_the_same_listing_queues_nothing_new(session, pipeline, source):
+    """Р4 на уровне конвейера: повторный обход листинга, пока задачи первого
+    ещё живы, не ставит их вторично. У предшественника этого не было, и
+    страница качалась дважды — это же прямо работает на порог «повторных
+    скачиваний ≤ 1,05».
+
+    Пропущенная постановка обязана оставить след в ЖУРНАЛЕ: журнал ведётся по
+    увиденным адресам, а не по поставленным задачам, и молчаливый пропуск
+    сделал бы повторный обход листинга невидимым — ровно та слепота, из-за
+    которой у предшественника полнота сбора ссылок была 21,4%.
+    """
+    await pipeline.enqueue_source(source)
+    first = await pipeline.run_once("w1")
+    assert first.claimed == 1
+
+    queued = await _fetch_page_tasks(session, source)
+    assert len(queued) == 3, "первый круг не поставил задачи загрузки — сцены для теста нет"
+
+    # Задачи первого прохода остаются ЖИВЫМИ (`ready`), но не мешаются под
+    # ногами у второго обхода: круг выдаёт по одной задаче на хост, а все они
+    # живут на одном хосте с лентой. Срок сдвигается вперёд — статус не
+    # меняется, поэтому уникальность продолжает их видеть.
+    await session.execute(
+        sa.update(Task)
+        .where(Task.kind == TaskKind.FETCH_PAGE)
+        .values(run_after=datetime.now(UTC) + timedelta(hours=1))
+    )
+    await session.flush()
+
+    await pipeline.enqueue_source(source)
+    await advance_clock_to(session, datetime.now(UTC) + timedelta(minutes=1))
+    second = await pipeline.run_once("w1")
+    assert second.claimed == 1, "второй круг взял не задачу обхода — сцена собралась не та"
+
+    assert [t.id for t in await _fetch_page_tasks(session, source)] == [t.id for t in queued], (
+        "повторный обход листинга поставил задачи загрузки вторично"
+    )
+    gate = [
+        d
+        for d in await _decisions_of_source(session, source)
+        if d.stage == "gate" and d.outcome == Outcome.DUPLICATE_BY_URL
+    ]
+    assert len(gate) == 3, (
+        "пропущенная постановка не оставила следа в журнале: повторный обход листинга "
+        f"невидим, решений ворот записано {len(gate)}"
+    )
+    assert all("живая задача" in d.reason for d in gate), (
+        f"причина отказа ворот не названа: {[d.reason for d in gate]}"
+    )
+
+
+async def _fetch_page_tasks(session, source: Source) -> list[Task]:
+    rows = await session.execute(
+        select(Task)
+        .where(Task.kind == TaskKind.FETCH_PAGE, Task.source_id == source.id)
+        .order_by(Task.url_normalized)
+    )
+    return list(rows.scalars().all())
+
+
+async def _decisions_of_source(session, source: Source) -> list[Decision]:
+    rows = await session.execute(select(Decision).where(Decision.source_id == source.id))
+    return list(rows.scalars().all())

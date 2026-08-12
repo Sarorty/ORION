@@ -84,6 +84,44 @@ class Task(Base):
             postgresql_where=sa.text("status = 'running'"),
         ),
         sa.Index("ix_task_host", "host"),
+        # Р4 (этап 1, задача 3): живая задача на адрес — одна. Уникальность
+        # берётся ПО ВИДУ РАБОТЫ, двумя индексами, и это не удобство:
+        #
+        # * обход НЕСЁТ адрес точки входа, а два разных источника вправе
+        #   иметь одну точку входа — общий индекс по одному адресу заставил
+        #   бы один из них молча голодать;
+        # * разбор индекса карт сайта ставит на каждую вложенную карту новую
+        #   COLLECT_LIST ТОГО ЖЕ источника, пока родительская ещё `running`
+        #   — уникальность «одна живая задача обхода на источник» отсекла бы
+        #   их все (проверено прогоном: из двух вложенных карт не поставилось
+        #   ни одной).
+        #
+        # `kind` в предикате ОБОИХ индексов — не украшение, а условие
+        # работоспособности `ON CONFLICT`: без него строка попадает под оба
+        # индекса, а назвать в арбитре можно только один — второй сработает
+        # исключением и разорвёт транзакцию вызывающего (`duplicate key value
+        # violates unique constraint`, измерено на PG 17). С `kind` строка
+        # попадает ровно под один индекс, и арбитр однозначен.
+        #
+        # Предикат частичный по `ready`/`running` НАРОЧНО: `done` и `dead` не
+        # имеют права закрывать адрес навсегда. «Разобран ли адрес
+        # окончательно» — вопрос ворот конвейера (`Pipeline._is_settled`,
+        # публикация с терминальным исходом), а не очереди; слив эти два
+        # запрета, очередь стала бы вечным отрицательным кэшем, которого этап
+        # 1 не проектирует.
+        sa.Index(
+            "uq_task_live_collect",
+            "source_id",
+            "url_normalized",
+            unique=True,
+            postgresql_where=sa.text("status IN ('ready', 'running') AND kind = 'collect_list'"),
+        ),
+        sa.Index(
+            "uq_task_live_fetch",
+            "url_normalized",
+            unique=True,
+            postgresql_where=sa.text("status IN ('ready', 'running') AND kind = 'fetch_page'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -101,6 +139,18 @@ class Task(Base):
         Uuid, sa.ForeignKey("sources.id", ondelete="RESTRICT"), nullable=False
     )
     url_normalized: Mapped[str | None] = mapped_column(nullable=True)
+    # Исходный адрес задачи — тот, по которому реально уходит запрос (Р4).
+    # КОЛОНКА, а не ключ в `payload`: до этой ревизии его доставали
+    # выражением по JSONB (`queue.postgres._TASK_URL_RAW_SQL`) и одноимённой
+    # функцией конвейера, то есть очередь держала у себя соглашение конвейера
+    # о ключах `payload` — знание, которое ей не принадлежит и которое
+    # разъехалось бы с конвейером молча при первом же новом виде задачи.
+    #
+    # NULL разрешён: исходный адрес может быть неизвестен (задачи, доставшиеся
+    # от этапа 0, строки, заведённые ремонтным скриптом), и запрет уронил бы
+    # обратную засыпку на первой же такой строке. Ключом дедупликации при этом
+    # остаётся `url_normalized` — эта колонка ни в один индекс не входит.
+    url_raw: Mapped[str | None] = mapped_column(nullable=True)
     host: Mapped[str | None] = mapped_column(nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     priority: Mapped[int] = mapped_column(nullable=False, default=0)
