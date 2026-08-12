@@ -1,7 +1,15 @@
 # tests/domain/test_url.py
+import subprocess
+import sys
+
 import pytest
 
-from orion_aggregator.domain.url import normalize_url, resolve_link
+from orion_aggregator.domain.url import (
+    TRACKING_PARAM_PREFIXES,
+    TRACKING_PARAMS,
+    normalize_url,
+    resolve_link,
+)
 
 CANONICAL = "https://unit42.paloaltonetworks.com/threat-brief"
 
@@ -77,17 +85,115 @@ def test_idn_host_is_punycoded():
     assert normalized.host == "xn--e1afmkfd.xn--p1ai"
 
 
-def test_percent_encoding_of_unreserved_characters_is_decoded():
-    a = normalize_url("https://example.com/a%2Db")
-    b = normalize_url("https://example.com/a-b")
+@pytest.mark.parametrize(
+    ("escape", "literal"),
+    [
+        ("%2D", "-"),
+        ("%2E", "."),
+        ("%5F", "_"),
+        ("%7E", "~"),
+        ("%41", "A"),
+        ("%30", "0"),
+    ],
+)
+def test_percent_encoding_of_unreserved_characters_is_decoded(escape, literal):
+    """Раскрывается ВЕСЬ unreserved-набор RFC 3986 (ALPHA / DIGIT / "-" / "." /
+    "_" / "~"), а не один его представитель: каждый нераскрытый символ — это
+    вторая процентная форма того же адреса, то есть второй ключ дедупликации
+    на одну страницу. Классические пути ``/~user/`` живы до сих пор."""
+    a = normalize_url(f"https://example.com/a{escape}b")
+    b = normalize_url(f"https://example.com/a{literal}b")
     assert a is not None and b is not None
-    assert a.value == b.value
+    assert a.value == b.value == f"https://example.com/a{literal}b"
 
 
 def test_empty_valued_tracking_param_is_dropped():
     normalized = normalize_url("https://example.com/a?utm_source=")
     assert normalized is not None
     assert normalized.value == "https://example.com/a"
+
+
+def test_a_meaningful_param_with_an_empty_value_stays_in_the_key():
+    """Обратная сторона теста выше, и цена ошибки здесь несимметрична.
+
+    ``…/search?q=`` (пустой поисковый запрос — отдельная страница со своим
+    содержимым) и ``…/search`` — РАЗНЫЕ адреса. Если выбросить пустое значение
+    вместе с именем (``parse_qsl`` без ``keep_blank_values``), оба получают ОДИН
+    ключ, и второй адрес ворота молча пометят как ``DUPLICATE_BY_URL``; а если
+    первый к тому моменту уже закрыт терминальным исходом, то `_is_settled`
+    закрыл его навсегда, и второй не будет загружен НИКОГДА. Лишний ключ стоит
+    одну повторную загрузку и виден в метрике; склейка двух разных адресов —
+    молча потерянная страница."""
+    with_empty_value = normalize_url("https://example.com/search?q=")
+    without_param = normalize_url("https://example.com/search")
+    assert with_empty_value is not None and without_param is not None
+    assert with_empty_value.value == "https://example.com/search?q="
+    assert without_param.value == "https://example.com/search"
+    assert with_empty_value.value != without_param.value
+
+
+# Имена перечислены ЛИТЕРАЛЬНО, а не взяты из самих TRACKING_PARAMS /
+# TRACKING_PARAM_PREFIXES: параметризация по проверяемому набору
+# самореферентна — вместе с именем из набора пропал бы и случай теста, и
+# молчаливое выпадение имени осталось бы незамеченным.
+_TRACKING_PARAMS_EXPECTED = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "yclid",
+        "msclkid",
+        "igshid",
+        "_openstat",
+        "ref",
+        "ref_src",
+        "spm",
+    }
+)
+_TRACKING_PARAM_PREFIXES_EXPECTED = frozenset({"utm_", "mc_", "pk_", "stm_"})
+
+
+@pytest.mark.parametrize("name", sorted(_TRACKING_PARAMS_EXPECTED))
+def test_every_listed_tracking_param_is_stripped(name):
+    """Список — это и есть поведение: молчаливое выпадение одного имени даёт по
+    лишнему ключу дедупликации на каждый адрес с этим параметром, то есть
+    повторную загрузку и второй экземпляр одной и той же статьи."""
+    normalized = normalize_url(f"https://example.com/a?{name}=x")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/a"
+
+
+@pytest.mark.parametrize("prefix", sorted(_TRACKING_PARAM_PREFIXES_EXPECTED))
+def test_every_listed_tracking_prefix_is_stripped(prefix):
+    """То же для семейств, задаваемых префиксом (``utm_*``, Matomo ``pk_*`` и
+    т.д.): имён в них неограниченно много, поэтому сторожится префикс."""
+    normalized = normalize_url(f"https://example.com/a?{prefix}source=x")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/a"
+
+
+def test_nothing_beyond_the_listed_names_is_treated_as_tracking():
+    """Единственный тест-«стена» в этом модуле, и он здесь намеренно: цена
+    ошибки в двух направлениях разная. Забыть имя — это лишний ключ, одна
+    повторная загрузка, видимая в метрике. А вот ДОБАВИТЬ в список значащее имя
+    (``id``, ``page``, ``q``) — значит склеить разные страницы в один ключ: ворота
+    молча пометят вторую как дубль, и если первая уже закрыта терминальным
+    исходом, её адрес закрыт навсегда. Такое расширение обязано быть осознанным,
+    поэтому список зафиксирован здесь буквально."""
+    assert TRACKING_PARAMS == _TRACKING_PARAMS_EXPECTED
+    assert TRACKING_PARAM_PREFIXES == _TRACKING_PARAM_PREFIXES_EXPECTED
+
+
+def test_tracking_param_names_are_matched_regardless_of_their_case():
+    """Имена параметров в реальных ссылках приходят в любом регистре
+    (``?UTM_Source=`` в письмах и соцсетях — обычное дело). Без приведения к
+    нижнему регистру такой адрес не чистится, и одна и та же статья получает
+    второй ключ — ровно §3.6 в миниатюре."""
+    by_prefix = normalize_url("https://example.com/a?UTM_Source=x")
+    by_exact_name = normalize_url("https://example.com/a?FBCLID=y")
+    assert by_prefix is not None and by_exact_name is not None
+    assert by_prefix.value == "https://example.com/a"
+    assert by_exact_name.value == "https://example.com/a"
 
 
 def test_malformed_input_returns_none_instead_of_raising():
@@ -204,6 +310,95 @@ def test_invalid_utf8_percent_sequence_does_not_raise():
     assert normalized.value == "https://example.com/%FF%FE"
 
 
+_WATCHDOG_PROGRAM = """
+import sys
+
+from orion_aggregator.domain.url import normalize_url
+
+first = normalize_url(sys.argv[1])
+print("NONE" if first is None else first.value)
+if first is not None:
+    second = normalize_url(first.value)
+    print("NONE" if second is None else second.value)
+"""
+
+
+def _normalize_twice_under_watchdog(raw, timeout=10.0):
+    """Нормализует адрес в ОТДЕЛЬНОМ процессе с ограничением по времени и
+    возвращает два прохода (значение и его повторную нормализацию).
+
+    Отдельный процесс, а не прямой вызов и не поток: зацикливание внутри
+    ``normalize_url`` — это не исключение, которое поймает pytest, а
+    бесконечный цикл. Прямой вызов подвесил бы ВЕСЬ прогон молча, без единой
+    строки вывода; поток нельзя ни прервать, ни убить — он продолжил бы жечь
+    процессор и наращивать память до конца прогона. Процесс убивается, поэтому
+    отказ выглядит как обычный красный тест за секунды."""
+    done = subprocess.run(
+        [sys.executable, "-c", _WATCHDOG_PROGRAM, raw],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+        check=False,
+    )
+    assert done.returncode == 0, f"normalize_url({raw!r}) упала: {done.stderr}"
+    return done.stdout.splitlines()
+
+
+def test_percent_run_starting_with_the_0x80_byte_terminates_and_decodes():
+    """Прогон не-ASCII байт обязан ЗАВЕРШАТЬСЯ на любом байте 0x80–0xFF.
+
+    0x80 — НИЖНЯЯ граница прогона, и она единственная, на которой строгое
+    сравнение вместо нестрогого (``> 0x80`` вместо ``>= 0x80``) не сдвигает
+    конец прогона: индекс не растёт, и функция уходит в бесконечный цикл,
+    бесконечно наращивая список результата. Воркер встаёт намертво на ОДНОЙ
+    ссылке из ленты — без исключения, без записи в журнал, без метрики,
+    удерживая аренду задачи до её протухания, и так на каждом следующем
+    проходе. Вход не экзотический: кириллическая «Ѐ» (U+0400) кодируется
+    ровно как ``%D0%80``.
+
+    Второе значение — повторная нормализация первого: идемпотентность этого
+    адреса проверяется здесь, а не в общем списке ниже, где вызов не защищён
+    ограничением по времени."""
+    try:
+        passes = _normalize_twice_under_watchdog("https://example.com/%D0%80x")
+    except subprocess.TimeoutExpired:
+        pytest.fail("normalize_url('https://example.com/%D0%80x') зациклилась на байте 0x80")
+    assert passes == ["https://example.com/Ѐx", "https://example.com/Ѐx"]
+
+
+def test_hex_digits_of_a_percent_escape_are_upper_cased():
+    """RFC 3986, §6.2.2.1: в канонической форме шестнадцатеричные цифры
+    процентной триады — заглавные. ``/a%2fb`` и ``/a%2Fb`` — один и тот же
+    адрес, и разный регистр цифр не имеет права дать два ключа дедупликации.
+
+    Сейчас регистр выправляется дважды (в ``_decode_unreserved`` и в
+    ``_encode_path``), поэтому снятие любого одного из двух ``upper()``
+    незаметно — этот тест сторожит результат, а не конкретную из двух строк."""
+    lower = normalize_url("https://example.com/a%2fb")
+    upper = normalize_url("https://example.com/a%2Fb")
+    assert lower is not None and upper is not None
+    assert lower.value == upper.value == "https://example.com/a%2Fb"
+
+    # То же для триад, которые остались закодированными как невалидный UTF-8.
+    invalid = normalize_url("https://example.com/%ff%fe")
+    assert invalid is not None
+    assert invalid.value == "https://example.com/%FF%FE"
+
+
+def test_non_printable_decoded_run_stays_percent_encoded():
+    """Раскрываются только ПЕЧАТНЫЕ не-ASCII символы. Неразрывный пробел,
+    нулевой ширины пробел, bidi-управляющие — валидный UTF-8, но в раскрытом
+    виде они превращают ключ дедупликации (и всё, что его показывает: журнал
+    решений, метрики, отчёт об инциденте) в строку, которую глазом не
+    прочитать и не сравнить. Ограничение известное и намеренно грубое: один
+    непечатный символ оставляет закодированным ВЕСЬ прогон, а не только себя
+    (``%D0%B0%C2%A0%D0%B1`` — буква, NBSP, буква)."""
+    normalized = normalize_url("https://example.com/%D0%B0%C2%A0%D0%B1")
+    assert normalized is not None
+    assert normalized.value == "https://example.com/%D0%B0%C2%A0%D0%B1"
+
+
 def test_space_in_path_collapses_with_its_percent_form():
     """Аудит этапа 0, находка 4.7: нормализация умела раскодировать `%XX`, но
     никогда не кодировала, — `/a b` и `/a%20b` давали два ключа дедупликации
@@ -293,7 +488,29 @@ ALL_NORMALIZABLE_URLS_IN_THIS_MODULE = [
     "https://пример.рф/статья",
     "https://example.com/a%2Db",
     "https://example.com/a-b",
+    "https://example.com/a%2Eb",
+    "https://example.com/a.b",
+    "https://example.com/a%5Fb",
+    "https://example.com/a_b",
+    "https://example.com/a%7Eb",
+    "https://example.com/a~b",
+    "https://example.com/a%41b",
+    "https://example.com/aAb",
+    "https://example.com/a%30b",
+    "https://example.com/a0b",
     "https://example.com/a?utm_source=",
+    "https://example.com/search?q=",
+    "https://example.com/search",
+    "https://example.com/a?UTM_Source=x",
+    "https://example.com/a?FBCLID=y",
+    # "https://example.com/%D0%80x" сюда НЕ входит намеренно: его
+    # идемпотентность проверяется под сторожевым потоком в
+    # test_percent_run_starting_with_the_0x80_byte_terminates_and_decodes,
+    # потому что здесь зацикливание подвесило бы весь прогон без вывода.
+    "https://example.com/a%2fb",
+    "https://example.com/a%2Fb",
+    "https://example.com/%ff%fe",
+    "https://example.com/%D0%B0%C2%A0%D0%B1",
     "http://example.com:443/a",
     "https://example.com:80/a",
     "https://[::1]:8080/a",
