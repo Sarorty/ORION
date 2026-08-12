@@ -300,10 +300,19 @@ SELECT generate_series` — он проще `COPY` в реализации че�
 
 @dataclass(slots=True)
 class SeedResult:
-    """То, что нужно знать остальному скрипту про засеянные данные."""
+    """То, что нужно знать остальному скрипту про засеянные данные: ровно
+    `source_id` — им считаются контрольные суммы по базе и по нему же убирает
+    за собой `cleanup`.
+
+    `host_digits` отсюда удалён (аудит этапа 0, находка 6.8): ширина номера
+    хоста нужна только внутри `seed_hosts_and_tasks`, где ею форматируются два
+    оператора вставки, и ни один вызывающий её не читал. Хосты при этом
+    убираются не по ней, а по префиксу (`cleanup`: `host LIKE 'loadtest-host-%'`),
+    так что и уборке она не нужна. Возвращать наружу вычисление, которое
+    никому наружу не нужно, — значит обещать связь, которой нет: следующий
+    читатель начнёт искать, кто на неё опирается."""
 
     source_id: uuid.UUID
-    host_digits: int
 
 
 async def seed_hosts_and_tasks(
@@ -362,7 +371,7 @@ async def seed_hosts_and_tasks(
         await session.execute(sa.text("ANALYZE task"))
         await session.commit()
 
-    return SeedResult(source_id=source_id, host_digits=host_digits)
+    return SeedResult(source_id=source_id)
 
 
 async def cleanup(
