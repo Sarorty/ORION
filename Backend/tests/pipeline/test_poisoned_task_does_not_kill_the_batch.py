@@ -272,6 +272,14 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
     assert death.reason.strip()
     assert death.details["attempts"] == settings.task_max_attempts
     assert str(task.id) == death.details["task_id"]
+    # Адрес в записи о смерти берётся из колонки `task.url_raw` (Р4) — это
+    # ВТОРАЯ голова записи о смерти, путь `fail()`; первую (сторож аренды)
+    # сторожит `tests/queue`. Без этой строки задача, поставленная без
+    # `url_raw`, уезжала бы в журнал с `NULL` и молча выпадала из метрики
+    # повторных скачиваний, которая считается по журналу.
+    assert death.url_raw == poisoned.entry_point_url, (
+        f"в записи о смерти нет исходного адреса задачи: {death.url_raw!r}"
+    )
 
 
 async def test_a_failure_recorded_after_the_task_changed_hands_says_so(

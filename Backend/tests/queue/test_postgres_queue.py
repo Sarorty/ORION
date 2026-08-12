@@ -2748,3 +2748,46 @@ async def test_the_queue_takes_the_raw_address_from_its_own_column_not_from_payl
         "очередь по-прежнему читает ключи payload ради адреса — соглашение "
         "конвейера снова живёт в очереди и разъедется с ним молча"
     )
+
+
+async def test_a_claimed_task_carries_the_raw_address_from_its_own_column(session, source):
+    """Вторая голова записи о смерти задачи. Их две, и обе читают колонку:
+    `DeadTask.url_raw` — путь сторожа аренды, `ClaimedTask.url_raw` — путь
+    `fail()` (`Pipeline._record_task_failure`). Соседний тест сторожит первую,
+    этот — вторую.
+
+    Без него колонка полусторожена, и вот чем это кончается на живом коде: вид
+    задачи, поставленный без `url_raw=` (умолчание `TaskSpec` — `None`, отказа
+    нет), уходит в сеть штатно — запрос берётся из `payload`, — а в журнал
+    решений от ОБОИХ путей смерти уезжает `url_raw = NULL`. Метрика повторных
+    скачиваний считается по журналу, в котором адреса нет.
+
+    `payload` несёт ДРУГОЙ адрес под тем же ключом — это единственный способ
+    отличить «поле читается из колонки» от «поле читается из мешка»: в живом
+    коде оба значения пишутся из одной переменной и совпадают всегда.
+    """
+    q = PostgresTaskQueue(session)
+    from_the_column = "https://claimed.example/article/?utm_source=letter"
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://claimed.example/article",
+            host=None,
+            payload={
+                "url_raw": "https://payload.example/other",
+                "entry_point_url": "https://payload.example/feed",
+            },
+            url_raw=from_the_column,
+        )
+    )
+
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+    ).tasks
+
+    assert [c.id for c in claimed] == [task_id]
+    assert claimed[0].url_raw == from_the_column, (
+        "захваченная задача несёт не тот исходный адрес: путь `fail()` запишет в журнал "
+        f"{claimed[0].url_raw!r} вместо {from_the_column!r}"
+    )

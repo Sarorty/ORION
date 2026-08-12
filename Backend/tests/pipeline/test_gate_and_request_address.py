@@ -420,7 +420,15 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     по такой строке ушёл бы в `httpx` без схемы и хоста и вернулся бы
     `source_unreachable` — сеть тут ни при чём. Поэтому в `payload` задачи
     кладётся исходный адрес, ДОСТРОЕННЫЙ от финального адреса ленты, и
-    ненормализованный."""
+    ненормализованный.
+
+    Тот же адрес обязан лечь и в КОЛОНКУ `task.url_raw` (Р4), и проверяются
+    обе стороны шва, а не одна: `payload` читает сам конвейер, поэтому его
+    разъезд роняет полтора десятка тестов сразу, а колонку читает только
+    запись о смерти задачи — её пропажа не видна нигде, кроме журнала
+    решений, по которому считаются приёмочные метрики. Относительная ссылка
+    здесь — самый строгий случай: в колонке обязан оказаться ДОСТРОЕННЫЙ
+    адрес, а не `/relative/article/` и не `NULL`."""
     http_routes["https://a.example/relative-feed/"] = _Route(
         200, _ATOM, body=_atom_feed("/relative/article/")
     )
@@ -435,6 +443,15 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     publication = await _publication(session, "https://a.example/relative/article")
     assert publication is not None
     assert publication.outcome == Outcome.ACCEPTED
+
+    queued = await session.execute(
+        select(Task).where(Task.kind == TaskKind.FETCH_PAGE, Task.source_id == source.id)
+    )
+    task = queued.scalar_one()
+    assert task.url_raw == "https://a.example/relative/article/", (
+        "колонка `task.url_raw` не получила достроенный исходный адрес: запись о смерти "
+        f"этой задачи уедет в журнал с {task.url_raw!r}"
+    )
 
 
 async def test_a_moved_feed_resolves_its_relative_links_against_the_address_it_landed_on(
