@@ -6,7 +6,8 @@
   временного файла в `Settings.blob_root`, а не безусловное `"ok"`.
   Health-check, всегда отвечающий `"ok"`, хуже отсутствующего health-check'а —
   он даёт ложную уверенность именно тогда, когда она наиболее опасна.
-  Любая упавшая проба — HTTP 503.
+  Любая упавшая проба — HTTP 503, ЧЕМ БЫ она ни упала (см. `_probe_database`:
+  до правки находки 4.3 отказ базы уходил наружу голым 500 без тела).
 - `GET /metrics/acceptance` — три приёмочных метрики (`metrics.py`) за окно
   `[since, until)` вместе с порогами, по которым они судятся (Task 10 brief,
   §Decisions 2, 3), чтобы читатель ответа видел вердикт, а не голое число.
@@ -41,7 +42,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import sqlalchemy as sa
-import sqlalchemy.exc
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime
@@ -104,11 +104,43 @@ app = FastAPI(lifespan=_lifespan)
 
 
 async def _probe_database(session: AsyncSession) -> str:
-    """`SELECT 1` до конца — а не просто "сессию удалось открыть"."""
+    """`SELECT 1` до конца — а не просто "сессию удалось открыть".
+
+    Перехват НАМЕРЕННО слепой (аудит этапа 0, находка 4.3). Соединение
+    открывается лениво, на первом `execute`, поэтому отказ на фазе
+    установления связи приходит сюда не обёрнутым в `SQLAlchemyError`, а тем,
+    чем его бросил драйвер. Прогон на настоящем uvicorn, база убита ПОСРЕДИ
+    работы (по одному типу отказа: код ответа, `SQLAlchemyError`, `OSError`):
+
+        ConnectionRefusedError  -> 500, False, True
+        socket.gaierror         -> 500, False, True
+        InvalidCatalogNameError -> 500, False, False
+        InvalidPasswordError    -> 500, False, False
+
+    Отсюда `except Exception`, а не предложенное аудитом
+    `except (SQLAlchemyError, OSError)`: последнее закрывает только две
+    верхние строки, две нижние продолжили бы отдавать 500 без тела. Работа
+    пробы здоровья — НЕ ПРОПУСТИТЬ НАРУЖУ НИЧЕГО: единственный её ответ на
+    любую поломку — `"error"` плюс 503, потому что 500 без тела не отличает
+    отказ базы от отказа хранилища и стирает ровно тот сигнал, ради которого
+    пробы делались настоящими. Перечислять заранее, чем именно упадёт чужой
+    драйвер на чужой сети, нельзя — а «упало неизвестно чем» для health-check
+    и значит «нездоров».
+
+    `BaseException` при этом НЕ ловится (`Exception` его не включает):
+    `asyncio.CancelledError` — не отказ базы, а снятие запроса, и проглотить
+    его значило бы соврать «база в порядке» отменённому запросу.
+
+    Область этого случая ровно одна — база, умершая ПОСЛЕ старта. База,
+    мёртвая НА СТАРТЕ, до `/health` не доводит вовсе: `_lifespan` создаёт
+    партиции журнала своим соединением и падает, приложение не поднимается
+    (проверено прогоном: `lifespan упал: OSError`). Искать здесь ветку
+    «не поднялись из-за базы» бессмысленно — её нет и быть не может.
+    """
     try:
         result = await session.execute(sa.text("SELECT 1"))
         return "ok" if result.scalar_one() == 1 else "error"
-    except sqlalchemy.exc.SQLAlchemyError:
+    except Exception:  # noqa: BLE001 — см. докстринг: проба обязана не пропустить наружу ничего
         return "error"
 
 

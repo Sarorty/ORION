@@ -16,9 +16,11 @@ lifespan-события, а обе зависимости приложения, 
 ходит в `/health` через неподменённый `get_session`.
 """
 
+import socket
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import pytest
@@ -26,7 +28,8 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.api.app import app, get_app_settings, get_session
-from orion_aggregator.config import Settings
+from orion_aggregator.config import Settings, get_settings
+from orion_aggregator.db.session import make_engine, make_sessionmaker
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal, PipelineStage
@@ -113,6 +116,80 @@ async def test_health_endpoint_returns_503_when_blob_store_is_not_writable(
     body = response.json()
     assert body["blob_store"] == "error"
     assert body["status"] == "error"
+
+
+def _closed_port() -> int:
+    """Порт, который заведомо никто не слушает: занимаем свободный порт у ядра
+    и тут же освобождаем. Константа вроде 1 была бы гаданием о чужой машине."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _dead_database_urls() -> list[tuple[str, str]]:
+    """Две ФОРМЫ отказа базы, умершей после старта приложения, — обе
+    воспроизведены прогоном на настоящем uvicorn (аудит этапа 0, находка 4.3):
+
+    * соединение не устанавливается — `OSError` (`ConnectionRefusedError`,
+      `socket.gaierror`);
+    * соединение устанавливается, а сервер отвергает его сам — НАТИВНОЕ
+      исключение asyncpg (`InvalidCatalogNameError`, `InvalidPasswordError`),
+      которое не является ни `SQLAlchemyError`, ни `OSError`.
+
+    Вторая форма стоит здесь именно потому, что различает две починки:
+    предложенное аудитом `except (SQLAlchemyError, OSError)` закрывает только
+    первую, и без этого случая узкий перехват дожил бы до следующего аудита.
+    """
+    live = urlsplit(str(get_settings().test_database_url))
+    return [
+        (
+            "соединение не устанавливается",
+            f"postgresql+asyncpg://orion:orion@127.0.0.1:{_closed_port()}/orion_test",
+        ),
+        ("сервер жив, базы нет", urlunsplit(live._replace(path="/no_such_database"))),
+    ]
+
+
+@pytest.mark.parametrize("label,database_url", _dead_database_urls(), ids=lambda v: v[:24])
+async def test_health_endpoint_returns_503_when_the_database_is_unreachable(
+    label: str, database_url: str, tmp_path: Path
+):
+    """База, умершая ПОСЛЕ старта, обязана давать 503 с `database: "error"`, а
+    не 500 без тела (аудит этапа 0, находка 4.3).
+
+    Проба ходит в НАСТОЯЩИЙ движок с нерабочим адресом, а не в заглушку с
+    заранее заданным исключением: смысл теста ровно в том, ЧЕМ на самом деле
+    падает asyncpg на фазе установления связи, — а это ровно тот вопрос, на
+    котором ошибся узкий перехват.
+
+    `raise_app_exceptions=False` у транспорта — чтобы тест видел то же, что
+    видит оператор через uvicorn (HTTP 500, `text/plain`), а не получал
+    исключение в лицо и не проверял вместо ответа трассировку.
+    """
+    engine = make_engine(database_url)
+    sessionmaker = make_sessionmaker(engine)
+
+    async def _dead_session() -> AsyncIterator[AsyncSession]:
+        async with sessionmaker() as s:
+            yield s
+
+    app.dependency_overrides[get_session] = _dead_session
+    app.dependency_overrides[get_app_settings] = _override_settings(Settings(blob_root=tmp_path))
+    try:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            response = await ac.get("/health")
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+    assert response.status_code == 503, f"{label}: {response.status_code} {response.text[:80]!r}"
+    body = response.json()
+    assert body["database"] == "error"
+    assert body["status"] == "error"
+    # Проба хранилища от отказа базы не страдает: оператор обязан видеть, ЧТО
+    # именно сломано, — ради этого пробы и делались настоящими.
+    assert body["blob_store"] == "ok"
 
 
 async def test_acceptance_metrics_endpoint_returns_values_and_thresholds(
