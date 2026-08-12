@@ -9,9 +9,10 @@ import sqlalchemy as sa
 from sqlalchemy import select
 
 from orion_aggregator.config import Settings
+from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.task import Task
-from orion_aggregator.queue.protocol import TaskKind, TaskStatus
+from orion_aggregator.queue.protocol import TaskKind, TaskSpec, TaskStatus
 
 from .conftest import advance_clock_to, drain
 
@@ -117,6 +118,13 @@ async def test_the_worker_loop_drains_the_queue_by_waiting_for_the_gate(
     await pipeline.enqueue_source(source)
     result = await drain(pipeline, session)
     assert (result.claimed, result.settled) == (4, 4)
+    # Кругов ровно столько же, сколько задач: все четыре живут на одном хосте
+    # (`a.example`), а ворота отдают по одной задаче на хост за круг, поэтому
+    # каждый круг берёт ровно одну и последний останавливает цикл, вернув
+    # `next_ready_at is None`. Число названо явно, потому что цикл, тратящий
+    # холостой круг на задачу, дошёл бы до полки с теми же публикациями и
+    # остался бы незамеченным до упора в `max_rounds`.
+    assert result.rounds == 4
     publications = list((await session.execute(select(Publication))).scalars().all())
     assert len(publications) == 3
     statuses = list((await session.execute(select(Task.status))).scalars().all())
@@ -124,12 +132,24 @@ async def test_the_worker_loop_drains_the_queue_by_waiting_for_the_gate(
 
 
 async def test_the_drain_helper_refuses_to_release_a_deadline_the_round_did_not_name(
-    session, pipeline, source
+    session, queue, pipeline, source
 ):
     """СТОРОЖ на тестовый помощник. `advance_clock_to` отматывает назад ТОЛЬКО
     те сроки, которые круг сам назвал в `next_ready_at`. Иначе помощник открыл
     бы и задачу, отложенную бэкоффом на час, — и тесты повторов (задача 2)
-    проходили бы вакуумно, проверяя не то, что написано в их имени."""
+    проходили бы вакуумно, проверяя не то, что написано в их имени.
+
+    Половин у срока две, и проверяются обе: `task.run_after` и
+    `host_gate.next_allowed_at`. Вторая — не симметрия ради симметрии, она
+    измерена: со сторожем только по `run_after` снятие фильтра
+    `WHERE next_allowed_at <= moment` из помощника оставляло весь пакет
+    зелёным. Цена невидимости конкретная и ближайшая: хост с собственным
+    большим `min_interval_ms` (очередь позволяет ему разойтись с дефолтом —
+    это рычаг ответа на `RATE_LIMITED`) стоит рядом с обычным, круг называет
+    время пробуждения по обычному, а помощник без фильтра открывает заодно и
+    дальние ворота. Тест «воркер не ходит к хосту раньше ЕГО интервала»
+    (задача 2) на таком помощнике пройдёт, не проверив ничего.
+    """
     await pipeline.enqueue_source(source)
     await pipeline.run_once("w1")
 
@@ -142,14 +162,32 @@ async def test_the_drain_helper_refuses_to_release_a_deadline_the_round_did_not_
     await session.execute(
         sa.update(Task).where(Task.id == deferred_id).values(run_after=deferred_until)
     )
+
+    # Соседний хост со своим, много большим интервалом: его ворота закрыты на
+    # час, и задача за ними ждёт своей очереди честно.
+    far_host = "slow-gate.example"
+    gate_closed_until = datetime.now(UTC) + timedelta(hours=1)
+    session.add(HostGate(host=far_host, next_allowed_at=gate_closed_until, min_interval_ms=600_000))
+    await queue.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{far_host}/article",
+            host=far_host,
+            payload={"url_raw": f"https://{far_host}/article"},
+        )
+    )
     await session.flush()
 
     gated = await pipeline.run_once("w1")
-    assert gated.claimed == 0
+    assert gated.claimed == 0, "ворота обоих хостов закрыты — брать нечего"
     assert gated.next_ready_at is not None
     assert gated.next_ready_at < deferred_until, (
         "круг назвал сроком пробуждения бэкофф отложенной задачи, хотя две "
         "другие ждут только ворот хоста"
+    )
+    assert gated.next_ready_at < gate_closed_until, (
+        "круг назвал сроком пробуждения дальние ворота соседнего хоста"
     )
 
     await advance_clock_to(session, gated.next_ready_at)
@@ -159,4 +197,10 @@ async def test_the_drain_helper_refuses_to_release_a_deadline_the_round_did_not_
     assert still_deferred.run_after == deferred_until, (
         "помощник отмотал срок, которого круг не называл: тест повтора после "
         "такого помощника проверял бы не то, что написано в его имени"
+    )
+    still_closed = await session.get(HostGate, far_host, populate_existing=True)
+    assert still_closed is not None
+    assert still_closed.next_allowed_at == gate_closed_until, (
+        "помощник открыл ворота, которых круг не называл: тест вежливости к "
+        "хосту после такого помощника проверял бы не то, что написано в его имени"
     )

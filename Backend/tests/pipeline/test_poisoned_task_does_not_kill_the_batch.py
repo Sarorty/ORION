@@ -50,6 +50,7 @@ from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
+from orion_aggregator.pipeline import RoundResult
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
 
 from .conftest import _load_fixture, _Route, advance_clock_to, drain
@@ -225,10 +226,19 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
     poisoned = sources[0]
     await pipeline.enqueue_source(poisoned)
 
+    # Предпосылка теста, а не украшение: при нулевом пределе попыток цикл ниже
+    # не выполнится ни разу, и тест упал бы `NameError` на `last_round` вместо
+    # отказа по существу — `.env` разработчика превратил бы осмысленное
+    # падение в невнятное (та же болезнь, от которой стоит сторож на фикстуру
+    # `settings` в `test_round_result.py`).
+    assert settings.task_max_attempts > 0, (
+        "тест о смерти задачи по исчерпании попыток вакуумен при нулевом пределе попыток"
+    )
+    last_round: RoundResult | None = None
     for attempt in range(1, settings.task_max_attempts + 1):
-        result = await pipeline.run_once("w1")
-        assert result.claimed == 1
-        assert result.settled == (1 if attempt == settings.task_max_attempts else 0), (
+        last_round = await pipeline.run_once("w1")
+        assert last_round.claimed == 1
+        assert last_round.settled == (1 if attempt == settings.task_max_attempts else 0), (
             "очередь покидает только умершая задача, а не каждая упавшая"
         )
         if attempt == settings.task_max_attempts:
@@ -238,13 +248,14 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
         # готовой. Двигаем именно срок, а не системные часы, — и ровно тот,
         # который круг САМ назвал (прежний ручной `UPDATE` двигал все готовые
         # задачи без разбора).
-        assert result.next_ready_at is not None
-        await advance_clock_to(session, result.next_ready_at)
+        assert last_round.next_ready_at is not None
+        await advance_clock_to(session, last_round.next_ready_at)
         await session.commit()
 
     # Задача умерла — будить больше некого, и это тоже часть контракта:
     # `None` означает «готовых задач нет вовсе».
-    assert result.next_ready_at is None
+    assert last_round is not None
+    assert last_round.next_ready_at is None
 
     task = await _collect_task(session, poisoned)
     assert task.status == TaskStatus.DEAD
