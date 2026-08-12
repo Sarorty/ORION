@@ -512,6 +512,29 @@ def _plain_text_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, 
     return (prefix.decode(_body_encoding(headers, body), errors="replace").lower(),)
 
 
+def _captions(kind: _ContentKind, body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
+    """Подписи ответа — ОДНА область поиска для ОБОИХ семейств маркеров, у
+    каждого типа содержимого своя: у разметки это `<title>` и `<h1>`
+    (`_html_captions`), у простого текста — открывающая строка
+    (`_plain_text_captions`), у остального подписи нет вовсе.
+
+    Считаются РАНЬШЕ обеих проверок и один раз. Пока аналог подписи для
+    `text/plain` вычислялся прямо в ветке «не найдено», он этой ветке и
+    доставался: защита от роботов получала пустой кортеж и держалась на
+    одном заголовке `cf-mitigated`. Асимметрия была семейственная, а не
+    типовая — та же область поиска для «не найдено» в `text/plain`
+    работала, — и цена у неё дорогая: интерстишиал, отданный с
+    `content-type: text/plain` и без заголовка Cloudflare, уходил прямо в
+    терминальный `ACCEPTED`. Семейства различаются словарём маркеров,
+    возвращаемым исходом и одним свойством самих формулировок (см.
+    `_MarkerFamily`), но не тем, ГДЕ ищется подпись."""
+    if kind in ("html", "feed"):
+        return _html_captions(body, headers)
+    if kind == "text":
+        return _plain_text_captions(body, headers)
+    return ()
+
+
 def _normalized(text: str) -> str:
     """Схлопывает внутренние пробелы и обрезает краевую пунктуацию
     (`_TITLE_STRIP_CHARS`)."""
@@ -697,9 +720,10 @@ def _looks_like_bot_protection(headers: Mapping[str, str], captions: Iterable[st
     безусловна — она к тому же бесплатная, это чтение словаря.
 
     Текстовые маркеры — запасной путь для интерстишиалов без характерного
-    заголовка; они ищутся в подписях страницы (`_html_captions`) по общему
-    правилу `_marker_constitutes_fragment`, то есть ровно так же и ровно
-    там же, где маркеры «не найдено». Длина ТЕЛА в решении не участвует:
+    заголовка; они ищутся в подписях ответа (`_captions` — и разметка, и
+    открывающая строка `text/plain`) по общему правилу
+    `_marker_constitutes_fragment`, то есть ровно так же и ровно там же,
+    где маркеры «не найдено». Длина ТЕЛА в решении не участвует:
     она не разделяет короткий интерстишиал и короткую статью ПРО
     интерстишиалы — разделяет форма подписи."""
     if _BOT_PROTECTION_HEADER in _lowered_headers(headers):
@@ -722,19 +746,22 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
     записывался бы как `UNKNOWN_FAILURE` — то есть в метрику
     `generic_outcome_share` попадало бы то, что мы прекрасно определили.
 
-    Разбор тела при этом делается один раз и только для типов, у которых
-    есть разметка (`"html"` и feed-типы)."""
+    Подписи ответа вычисляются один раз, ДО обеих проверок маркеров, и
+    подаются обоим семействам одни и те же (`_captions`). Разбор тела как
+    разметки при этом по-прежнему делается только для типов, у которых
+    разметка есть (`"html"` и feed-типы)."""
     if status_code in (404, 410):
         return Outcome.PAGE_NOT_FOUND
     if status_code == 429:
         return Outcome.RATE_LIMITED
     kind = _content_kind(headers)
-    # Feed-типы разбираются наравне с HTML. Оставленные без проверки
+    # Feed-типы разбираются наравне с HTML, а у `text/plain` подписью служит
+    # открывающая строка (см. `_captions`). Оставленные без проверки
     # подписи, они давали дорогую ошибку тривиально: заглушка, отданная с
     # `content-type: application/xml`, падала прямо в терминальный
     # `ACCEPTED` — адрес закрыт навсегда, на полке лежит интерстишиал.
     # Настоящей ленте это ничем не грозит: её `<title>` — название ленты.
-    captions = _html_captions(body, headers) if kind in ("html", "feed") else ()
+    captions = _captions(kind, body, headers)
     if _looks_like_bot_protection(headers, captions):
         return Outcome.BOT_PROTECTION
     if status_code in (401, 402, 403):
@@ -758,14 +785,8 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
     if _marker_is_the_caption(captions, _NOT_FOUND_FAMILY):
         # Ровно случай предшественника (§3.7): код 200, а подпись
         # страницы — «страница не найдена». Условия по `kind` здесь нет:
-        # подписи непусты ровно у тех типов, у которых есть разметка.
-        return Outcome.PAGE_NOT_FOUND
-    if kind == "text" and _marker_is_the_caption(
-        _plain_text_captions(body, headers), _NOT_FOUND_FAMILY
-    ):
-        # Тот же случай, но для text/plain: у него нет `<title>`, поэтому
-        # подпись — открывающая строка (`_plain_text_captions`). Правило
-        # сравнения — общее.
+        # подписи непусты ровно у тех типов, у которых подпись вообще есть,
+        # и `text/plain` среди них (см. `_captions`).
         return Outcome.PAGE_NOT_FOUND
     if _is_empty_or_near_empty(body):
         # Признаков не нашлось, и смотреть больше не на что: пустая

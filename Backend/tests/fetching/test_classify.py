@@ -929,3 +929,56 @@ def test_a_json_body_is_left_exactly_as_it_was() -> None:
     long = b'{"error": "page not found", "detail": "' + b"x" * 80 + b'"}'
     assert classify_body(200, _JSON, short) is Outcome.UNKNOWN_FAILURE
     assert classify_body(200, _JSON, long) is Outcome.ACCEPTED
+
+
+# --- Аудит этапа 0, находка 1.2: подпись text/plain и защита от роботов ---
+
+_TEXT_TAIL = "\nДальше идёт текст, чтобы тело было заведомо длиннее порога пустоты."
+"""Хвост, уводящий тело за `_MIN_BODY_BYTES`: подпись `text/plain` — это
+первая строка, и хвост в неё не входит, но без него срабатывала бы ветка
+«тело почти пустое» и проверяемое различие пряталось бы за ней."""
+
+
+def test_text_plain_interstitial_is_bot_protection() -> None:
+    """Асимметрия была СЕМЕЙСТВЕННОЙ, а не типовой: подпись `text/plain`
+    (`_plain_text_captions`) подставлялась исключительно семейству «не
+    найдено», а защита от роботов получала пустой кортеж и держалась на
+    одном заголовке `cf-mitigated`. Интерстишиал, отданный с
+    `content-type: text/plain` и без этого заголовка, уходил прямо в
+    терминальный `ACCEPTED` — адрес закрыт навсегда, на полке лежит
+    заглушка. Область поиска у семейств общая, как и правило сравнения."""
+    body = ("Just a moment..." + _TEXT_TAIL).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.BOT_PROTECTION
+
+
+def test_text_plain_checking_your_browser_is_bot_protection() -> None:
+    """Второй маркер того же семейства: заглушка достраивает фразу адресом
+    самого источника (`continues_its_own_phrase`)."""
+    body = ("Checking your browser before accessing example.com" + _TEXT_TAIL).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.BOT_PROTECTION
+
+
+def test_text_plain_attention_required_with_a_site_name_is_bot_protection() -> None:
+    """Третий маркер, и здесь же — общее правило про имя сайта за
+    разделителем: остаток `cloudflare` похож на имя сайта."""
+    body = ("Attention Required! | Cloudflare" + _TEXT_TAIL).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.BOT_PROTECTION
+
+
+def test_text_plain_article_quoting_an_interstitial_marker_is_still_accepted() -> None:
+    """Обратная сторона: правило сравнения общее, поэтому расширение
+    области поиска не делает из цитаты заглушку — маркер внутри фразы, а не
+    на краю сегмента, остаётся цитатой ровно как у «не найдено»."""
+    body = (
+        "Разбор того, как выглядит сообщение Just a moment у типовых CDN и "
+        "почему оно ломает сборщики." + _TEXT_TAIL
+    ).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.ACCEPTED
+
+
+def test_text_plain_not_found_stub_stays_page_not_found() -> None:
+    """Контроль того, что общая подпись ничего не отняла у семейства, ради
+    которого она изначально и заводилась."""
+    for lead in ("404 Not Found", "Страница не найдена"):
+        body = (lead + _TEXT_TAIL).encode()
+        assert classify_body(200, _TEXT, body) is Outcome.PAGE_NOT_FOUND
