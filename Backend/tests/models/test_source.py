@@ -43,6 +43,59 @@ async def test_retired_sources_are_never_scheduled(session):
     assert due == []
 
 
+async def test_every_schedulable_state_is_actually_scheduled(session):
+    """Планируются ВСЕ три рабочих состояния, включая DORMANT.
+
+    `test_retired_sources_are_never_scheduled` сторожит исключение состояний —
+    включение не сторожил никто, и выпадение DORMANT из списка не роняло
+    ничего. Цена ровно та, что уже была измерена у предшественника: дремлющий
+    источник (публикует редко — тот самый класс, который он терял) перестаёт
+    обходиться навсегда и не даёт при этом ни одной ошибки. Он просто
+    исчезает из потока, и заметить это можно только по отсутствию того, чего
+    никто не ждал.
+    """
+    now = datetime.now(UTC)
+    schedulable = (SourceState.ACTIVE, SourceState.DEGRADED, SourceState.DORMANT)
+    for minutes, state in enumerate(schedulable, start=1):
+        await make_source(
+            session,
+            home_url=f"https://{state.value}.example/",
+            state=state,
+            next_crawl_at=now - timedelta(minutes=minutes),
+        )
+
+    due = await SourceRepository(session).due_for_crawl(now, limit=10)
+
+    assert {s.state for s in due} == set(schedulable)
+
+
+async def test_the_most_overdue_sources_are_taken_first(session):
+    """При `limit`, меньшем числа готовых источников, берутся САМЫЕ
+    просроченные.
+
+    Существующие тесты зовут `due_for_crawl` с запасом по `limit`, поэтому
+    порядок в них ни на что не влияет и развёрнутая сортировка их не роняет.
+    В проде `limit` меньше очереди — это норма, и при обратном порядке самые
+    просроченные систематически оказываются в хвосте и не обходятся
+    неопределённо долго. Голодание тихое: источник числится активным, ошибок
+    нет, материал не приходит.
+    """
+    now = datetime.now(UTC)
+    for hours in (1, 2, 3):
+        await make_source(
+            session,
+            home_url=f"https://overdue-{hours}h.example/",
+            next_crawl_at=now - timedelta(hours=hours),
+        )
+
+    due = await SourceRepository(session).due_for_crawl(now, limit=2)
+
+    assert [s.home_url_normalized for s in due] == [
+        "https://overdue-3h.example/",
+        "https://overdue-2h.example/",
+    ]
+
+
 async def test_only_sources_past_next_crawl_at_are_scheduled(session):
     now = datetime.now(UTC)
     await make_source(
