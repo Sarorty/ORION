@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -567,14 +568,33 @@ async def test_claim_advances_updated_at(session, source):
     assert after.updated_at > original_updated_at
 
 
-async def test_host_gate_min_interval_ms_defaults_from_settings(session):
+async def test_host_gate_min_interval_ms_defaults_from_settings(session, monkeypatch):
     """`HostGate.min_interval_ms` несёт Python-side default (models/host_gate.py)
     для строк, создаваемых через ORM напрямую — в отличие от `gate_upsert`
-    в `_CLAIM_SQL`, который сам передаёт значение и этот default не проходит."""
-    gate = HostGate(host="orm-default.example", next_allowed_at=datetime.now(UTC))
-    session.add(gate)
-    await session.flush()
-    assert gate.min_interval_ms == get_settings().default_host_interval_ms
+    в `_CLAIM_SQL`, который сам передаёт значение и этот default не проходит.
+
+    Ожидаемое значение задаётся ЛИТЕРАЛОМ, а настройка переопределяется через
+    окружение. Раньше тест сверял `gate.min_interval_ms` с
+    `get_settings().default_host_interval_ms` — то есть обе стороны равенства
+    вычислялись одним и тем же выражением, и он оставался зелёным, даже если
+    default вообще переставал смотреть на настройки (`default=2000` константой).
+    Единственное, что он был способен поймать, — полное отсутствие
+    Python-side default'а: тогда NOT NULL дал бы IntegrityError.
+
+    `cache_clear()` обязателен с обеих сторон: `get_settings` кэширован
+    `lru_cache`, и без сброса ни новое значение не подхватится, ни старое не
+    вернётся следующим тестам.
+    """
+    monkeypatch.setenv("ORION_DEFAULT_HOST_INTERVAL_MS", "777")
+    get_settings.cache_clear()
+    try:
+        gate = HostGate(host="orm-default.example", next_allowed_at=datetime.now(UTC))
+        session.add(gate)
+        await session.flush()
+        assert gate.min_interval_ms == 777
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
 
 
 async def test_complete_leaves_alone_a_task_that_is_not_running(session, source):
@@ -985,3 +1005,549 @@ async def test_a_task_with_run_after_in_the_future_is_not_claimed_until_it_comes
     )
     claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
     assert [c.id for c in claimed] == [task_id]
+
+
+# ---------------------------------------------------------------------------
+# Ворота хоста: ветка ON CONFLICT. Существующий тест ворот
+# (`test_host_gate_defers_the_next_task_of_the_same_host`) проходит только по
+# ветке INSERT — по ней хост идёт РОВНО ОДИН РАЗ за свою жизнь, а все
+# последующие claim() идут по ветке DO UPDATE, которую не сторожил никто.
+# ---------------------------------------------------------------------------
+
+
+async def test_the_gate_of_a_known_host_advances_by_the_interval_stored_in_its_row(session, source):
+    """Ворота уже существующего хоста продвигаются, и продвигаются на ЕГО
+    собственный интервал, а не на дефолт из настроек.
+
+    Две мутации, обе выживавшие. `ON CONFLICT DO NOTHING` вместо `DO UPDATE`:
+    хост ограничивается один раз за всю жизнь, дальше очередь ходит к нему без
+    единой паузы — 429, защита от роботов, и источник выпадает целиком.
+    Интервал из настроек вместо `host_gate.min_interval_ms`: обнуляется ровно
+    тот рычаг, которым более поздняя задача поднимает интервал в ответ на
+    `RATE_LIMITED`/`BOT_PROTECTION` (см. докстринг `queue/postgres.py`,
+    Р-reap) — поднятый до десяти минут интервал молча схлопывается обратно в
+    двухсекундный дефолт.
+
+    `min_interval_ms` строки намеренно на три порядка больше дефолта: разницу
+    между «взяли из строки» и «взяли из настроек» должно быть видно без
+    измерения времени с точностью до миллисекунд.
+    """
+    q = PostgresTaskQueue(session)
+    host = "gated.example"
+    session.add(
+        HostGate(
+            host=host,
+            # Ворота открыты (срок в прошлом) — иначе задача не была бы выдана
+            # вовсе и ветка ON CONFLICT не исполнилась бы.
+            next_allowed_at=datetime.now(UTC) - timedelta(hours=1),
+            min_interval_ms=600_000,
+        )
+    )
+    await session.flush()
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{host}/x",
+            host=host,
+            payload={},
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert len(claimed) == 1  # иначе ворота не трогались и проверка ниже вакуумна
+
+    gate = await session.get(HostGate, host, populate_existing=True)
+    assert gate is not None
+    now = (await session.execute(sa.text("SELECT clock_timestamp()"))).scalar_one()
+    deferred_by = gate.next_allowed_at - now
+    assert deferred_by > timedelta(minutes=9), (
+        f"ворота существующего хоста сдвинуты на {deferred_by} вместо ~10 минут: "
+        "либо строка не обновилась вовсе, либо интервал взят не из неё"
+    )
+    assert deferred_by <= timedelta(minutes=10)
+
+
+async def test_a_gate_closed_under_a_running_claim_is_not_rolled_back_by_it(
+    session_factory, source_id
+):
+    """`GREATEST(host_gate.next_allowed_at, clock_timestamp())` — не украшение:
+    без него claim(), заставший чужой отложенный срок, СБРАСЫВАЕТ его.
+
+    Сценарий именно тот, который докстринг `queue/postgres.py` называет
+    незакрытым: ворота хоста перепроверяются только в CTE `candidates`, то есть
+    по снапшоту. Пока оператор claim() считает кандидатов, соседняя транзакция
+    успевает отодвинуть `next_allowed_at` на час вперёд (так этап 1 будет
+    отвечать на `RATE_LIMITED`/`BOT_PROTECTION`). Задача всё равно будет
+    выдана — это принятая цена, — но `gate_upsert` обязан НАСЛОИТЬ свой
+    интервал на чужой срок, а не заменить его собой: иначе один опоздавший
+    claim() снимает часовую паузу, назначенную после реального рейт-лимита, и
+    хост получает шквал ровно тогда, когда попросил подождать.
+
+    Гонка здесь детерминированная, а не вероятностная: соседняя транзакция
+    ДЕРЖИТ строку `host_gate` незакоммиченной, поэтому claim() читает ворота
+    старой версии (candidates идёт без блокировки), доходит до `gate_upsert` и
+    встаёт на блокировке уникального индекса. Отпускаем её ровно тогда, когда
+    claim() уже внутри окна — и `ON CONFLICT DO UPDATE` видит уже НОВУЮ,
+    закоммиченную версию строки.
+    """
+    host = "greatest.example"
+    interval_ms = 600_000
+    deferred_until = datetime.now(UTC) + timedelta(hours=1)
+
+    setup = session_factory()
+    rival = session_factory()
+    worker = session_factory()
+    check = session_factory()
+    task_id: uuid.UUID | None = None
+    claim_task: asyncio.Task[list[ClaimedTask]] | None = None
+    try:
+        q_setup = PostgresTaskQueue(setup)
+        task_id = await q_setup.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source_id,
+                url_normalized=f"https://{host}/x",
+                host=host,
+                payload={},
+            )
+        )
+        setup.add(
+            HostGate(
+                host=host,
+                next_allowed_at=datetime.now(UTC) - timedelta(hours=1),
+                min_interval_ms=interval_ms,
+            )
+        )
+        await setup.commit()
+
+        # Соседняя транзакция закрывает ворота и НЕ коммитит: строка заперта,
+        # но для чужого снапшота ворота всё ещё открыты.
+        await rival.execute(
+            sa.update(HostGate).where(HostGate.host == host).values(next_allowed_at=deferred_until)
+        )
+
+        claim_task = asyncio.create_task(
+            PostgresTaskQueue(worker).claim(
+                "w-greatest", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60)
+            )
+        )
+        # claim() обязан упереться в блокировку строки host_gate: если он
+        # успевает завершиться, окна нет и тест ничего не проверил.
+        await asyncio.sleep(0.3)
+        assert not claim_task.done(), (
+            "claim() завершился, не дойдя до заблокированной строки host_gate: "
+            "гоночного окна не было, тест ничего не проверил"
+        )
+
+        await rival.commit()
+        claimed = await asyncio.wait_for(claim_task, timeout=10)
+        await worker.commit()
+        assert [c.id for c in claimed] == [task_id]
+
+        gate = await check.get(HostGate, host)
+        assert gate is not None
+        assert gate.next_allowed_at == deferred_until + timedelta(milliseconds=interval_ms), (
+            f"ворота стоят на {gate.next_allowed_at}: отложенный соседом срок "
+            f"{deferred_until} потерян, интервал наложен на «сейчас»"
+        )
+    finally:
+        # Провалившийся ассерт оставляет claim() висеть на блокировке, которую
+        # уже некому отпустить: снимаем его до того, как закрывать сессии.
+        if claim_task is not None and not claim_task.done():
+            claim_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await claim_task
+        for s in (rival, worker, check):
+            await s.rollback()
+        if task_id is not None:
+            await setup.execute(sa.delete(Task).where(Task.id == task_id))
+        await setup.execute(sa.delete(HostGate).where(HostGate.host == host))
+        await setup.commit()
+        for s in (setup, rival, worker, check):
+            await s.close()
+
+
+# ---------------------------------------------------------------------------
+# Отбор кандидатов: срок, вид, хост, приоритет и размер пачки.
+# ---------------------------------------------------------------------------
+
+
+async def test_a_deferred_task_does_not_shadow_a_ready_task_of_the_same_host(session, source):
+    """Отложенная задача не заслоняет собой готовую задачу того же хоста.
+
+    `candidates` берёт `DISTINCT ON (host)` — РОВНО ОДНУ задачу на хост, — и
+    отбор внутри хоста идёт по приоритету. Если из этого отбора убрать проверку
+    срока, представителем хоста становится задача, до которой очередь ещё не
+    дошла: следующий шаг (`locked`) её отбросит по тому же сроку, но вторую
+    задачу того же хоста уже никто не предложит. Хост, у которого одна задача
+    ушла в часовой бэкофф после 429, перестаёт обходиться целиком — молча и до
+    истечения чужого срока.
+
+    Проверка срока в `locked` этого не лечит и лечить не может: она отсекает
+    неготовую задачу, а не подставляет вместо неё готовую.
+    """
+    q = PostgresTaskQueue(session)
+    host = "shadow.example"
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{host}/deferred",
+            host=host,
+            payload={},
+            # Приоритет выше — значит внутри хоста представителем стала бы
+            # именно она, если бы срок не проверялся.
+            priority=10,
+            run_after=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    ready_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{host}/ready",
+            host=host,
+            payload={},
+            priority=0,
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+
+    assert [c.id for c in claimed] == [ready_id]
+
+
+async def test_claim_returns_only_the_kinds_it_was_asked_for(session, source):
+    """`claim(kinds=...)` — часть контракта очереди, и её не проверял никто:
+    единственный сегодняшний вызывающий просит оба вида сразу.
+
+    Цена промаха не сегодняшняя, а завтрашняя, и она конкретная: задача уходит
+    в чужую ветку обработки, `payload` не той формы, `KeyError` — и цикл
+    падений вместо работы. Отказ при этом шумный, поэтому тест дешёвый; но
+    контракт, который не проверен ничем, перестаёт быть контрактом.
+    """
+    q = PostgresTaskQueue(session)
+    collect_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.COLLECT_LIST,
+            source_id=source.id,
+            url_normalized=None,
+            host="kinds-a.example",
+            payload={"entry_point_url": "https://kinds-a.example/feed/"},
+        )
+    )
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://kinds-b.example/x",
+            host="kinds-b.example",
+            payload={},
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.COLLECT_LIST], limit=10, lease=timedelta(seconds=60))
+
+    assert [(c.id, c.kind) for c in claimed] == [(collect_id, TaskKind.COLLECT_LIST)]
+
+
+async def test_claim_hands_out_no_more_tasks_than_the_limit(session, source):
+    """`limit` — не пожелание: воркер берёт задачи ПОД АРЕНДУ, и взятое сверх
+    того, что он успеет обработать, доживает до истечения аренды, возвращается
+    `reap_expired` в очередь и качается заново. Плюс каждая такая задача тратит
+    попытку: несколько кругов — и материал молча уходит в `dead`.
+
+    Хост у задач намеренно отсутствует: с хостом «одна задача на хост за вызов»
+    ограничило бы выдачу раньше `LIMIT`, и проверялись бы ворота, а не размер
+    пачки.
+    """
+    q = PostgresTaskQueue(session)
+    for number in range(5):
+        await q.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source.id,
+                url_normalized=f"https://no-host.example/{number}",
+                host=None,
+                payload={},
+            )
+        )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=2, lease=timedelta(seconds=60))
+
+    assert len(claimed) == 2
+
+
+async def test_the_urgent_task_of_a_host_is_the_one_claimed(session, source):
+    """Приоритет внутри хоста: представителем хоста в `candidates` становится
+    САМАЯ срочная его задача, а не любая.
+
+    `TaskSpec.priority` — заведённое и используемое поле (на нём стоит,
+    например, отбор цели в гоночном тесте ниже), но что очередь его уважает, не
+    проверял ни один тест. Инверсия порядка не теряет материал, а откладывает
+    его: срочная задача уезжает за обычной, и каждая такая перестановка стоит
+    целого интервала ворот хоста.
+    """
+    q = PostgresTaskQueue(session)
+    host = "prio.example"
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{host}/ordinary",
+            host=host,
+            payload={},
+            priority=0,
+        )
+    )
+    urgent_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=f"https://{host}/urgent",
+            host=host,
+            payload={},
+            priority=10,
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+
+    assert [c.id for c in claimed] == [urgent_id]
+
+
+async def test_the_urgent_task_wins_the_last_place_in_the_batch(session, source):
+    """Тот же приоритет, но на ДРУГОМ шаге: `locked` режет пачку по `LIMIT`, и
+    порядок внутри неё решает, кто в пачку попадёт, а кто подождёт следующего
+    вызова. Хосты разные — здесь отбор идёт уже между хостами, а не внутри
+    одного, то есть проверяется вторая сортировка, а не первая.
+    """
+    q = PostgresTaskQueue(session)
+    await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://prio-slow.example/x",
+            host="prio-slow.example",
+            payload={},
+            priority=0,
+        )
+    )
+    urgent_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://prio-fast.example/x",
+            host="prio-fast.example",
+            payload={},
+            priority=10,
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
+
+    assert [c.id for c in claimed] == [urgent_id]
+
+
+# ---------------------------------------------------------------------------
+# Аренда: кто её ставит, кто снимает и кого имеет право трогать reap_expired.
+# ---------------------------------------------------------------------------
+
+
+async def test_finishing_a_task_releases_its_lease(session, source):
+    """Аренду снимают ОБА завершающих оператора — и `complete()`, и `fail()`.
+
+    Аренда это утверждение «задачу СЕЙЧАС кто-то ведёт», и оставить её на
+    завершённой задаче значит соврать о состоянии очереди тому единственному
+    механизму, который по ней и работает: `reap_expired` отличает брошенную
+    задачу от живой ровно по паре «статус + аренда». Пока обе половины на
+    месте, каждая по отдельности кажется избыточной — и именно поэтому обе
+    выживали в мутационном прогоне поодиночке.
+
+    Владельца задачи снимает только `fail()`, и это не асимметрия ради
+    асимметрии: задача возвращается в очередь, и `worker_id` прошлой попытки в
+    ней был бы враньём, — а у `done` он остаётся историей «кто это сделал»,
+    которую больше взять неоткуда. Проверяется поэтому по-разному.
+
+    `claimed_at` проверяется здесь же: `claim()` — единственное место, где он
+    вообще пишется, и без него «когда задачу взяли в работу» не восстановить
+    ниоткуда.
+    """
+    q = PostgresTaskQueue(session)
+    done_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://lease.example/done",
+            host=None,
+            payload={},
+        )
+    )
+    failed_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://lease.example/failed",
+            host=None,
+            payload={},
+        )
+    )
+
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert {c.id for c in claimed} == {done_id, failed_id}
+    for task_id in (done_id, failed_id):
+        running = await session.get(Task, task_id, populate_existing=True)
+        assert running is not None
+        assert running.lease_until is not None
+        assert running.claimed_at is not None, "claim() не отметил, когда задача взята в работу"
+        assert running.worker_id == "w1"
+
+    await q.complete(done_id)
+    await q.fail(failed_id, Outcome.TIMEOUT, retry_after=timedelta(seconds=0))
+
+    for task_id, expected in ((done_id, TaskStatus.DONE), (failed_id, TaskStatus.READY)):
+        finished = await session.get(Task, task_id, populate_existing=True)
+        assert finished is not None
+        assert finished.status == expected
+        assert finished.lease_until is None, "аренда пережила завершение задачи"
+
+    returned = await session.get(Task, failed_id, populate_existing=True)
+    assert returned is not None
+    assert returned.claimed_at is None
+    assert returned.worker_id is None, "вернувшаяся в очередь задача числится за прошлым воркером"
+
+
+async def test_reap_clears_the_lease_and_leaves_alone_a_task_that_is_not_running(session, source):
+    """`reap_expired` реанимирует брошенные задачи по паре «статус + истёкшая
+    аренда», и первая половина этой пары не менее существенна, чем вторая.
+
+    Проверяется сам предикат, а не его композиция с дисциплиной соседей:
+    завершённой задаче аренда возвращается ПРЯМО, в обход `complete()`. Живого
+    пути к такому состоянию сегодня нет — его закрывает `lease_until = NULL` в
+    `complete()`/`fail()`, — но схема его допускает, и создать его может любой
+    другой путь (ремонтный скрипт, будущая ветка кода, забывшая занулить
+    аренду). Как только оно возникло, reap без проверки статуса воскрешает
+    завершённую задачу в READY: страница качается второй раз, а `attempts`
+    тикает в пустую. Ровно так же устроен и соседний тест предиката ворот
+    конвейера — инвариант не имеет права зависеть от чужой аккуратности.
+
+    Заодно проверяется, что реанимация СНИМАЕТ аренду: READY-задача с висящей
+    арендой врёт о состоянии очереди ровно так же, как `done` с арендой.
+    """
+    q = PostgresTaskQueue(session)
+    abandoned_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://reap.example/abandoned",
+            host=None,
+            payload={},
+        )
+    )
+    done_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://reap.example/done",
+            host=None,
+            payload={},
+        )
+    )
+    await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=-1))
+    await q.complete(done_id)
+    await session.execute(
+        sa.update(Task)
+        .where(Task.id == done_id)
+        .values(lease_until=datetime.now(UTC) - timedelta(hours=1))
+    )
+    await session.flush()
+
+    assert await q.reap_expired(datetime.now(UTC)) == 1
+
+    abandoned = await session.get(Task, abandoned_id, populate_existing=True)
+    assert abandoned is not None
+    assert abandoned.status == TaskStatus.READY
+    assert abandoned.lease_until is None, "реанимированная задача осталась с чужой арендой"
+    assert abandoned.claimed_at is None
+    assert abandoned.worker_id is None
+
+    done = await session.get(Task, done_id, populate_existing=True)
+    assert done is not None
+    assert done.status == TaskStatus.DONE, "reap воскресил завершённую задачу"
+
+
+async def test_reap_kills_a_task_that_has_exhausted_its_attempts(session, source):
+    """Порог попыток у `reap_expired` — тот же, что у `fail()`.
+
+    Порог существует в двух копиях: Python-функция `_attempts_exhausted` и
+    строка `_ATTEMPTS_EXHAUSTED_SQL`, потому что пакетный `UPDATE` не может
+    вызвать Python построчно. Комментарий у обеих прямо просит менять их
+    вместе — а сторожила до сих пор только Python-копия
+    (`test_attempts_are_capped_and_the_task_dies` идёт через `fail()`).
+    Разъехавшись, копии дают реанимированной задаче лишнюю попытку сверх
+    `task_max_attempts`: лишний поход в сеть по адресу, который уже признан
+    безнадёжным.
+
+    Аренда выдаётся заведомо истёкшей (`lease=-1`), поэтому «падение воркера»
+    здесь не ждёт реального времени.
+    """
+    q = PostgresTaskQueue(session)
+    settings = get_settings()
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://exhausted.example/x",
+            host=None,
+            payload={},
+        )
+    )
+
+    for attempt in range(1, settings.task_max_attempts + 1):
+        claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
+        assert [c.id for c in claimed] == [task_id]
+        assert claimed[0].attempts == attempt
+        await q.reap_expired(datetime.now(UTC))
+
+    task = await session.get(Task, task_id, populate_existing=True)
+    assert task is not None
+    assert task.attempts == settings.task_max_attempts
+    assert task.status == TaskStatus.DEAD
+    assert await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60)) == []
+
+
+async def test_extend_lease_does_not_revive_a_task_the_reaper_took_back(session, source):
+    """Продлить можно только ту аренду, которая ещё существует.
+
+    Сценарий: аренда воркера истекла, `reap_expired` вернул задачу в очередь —
+    и тут приходит `extend_lease()` от прежнего воркера, который об этом ещё не
+    знает. Без проверки статуса он ставит аренду задаче, которая сейчас в
+    READY (а то и уже ведётся другим воркером): задача исчезает из выдачи до
+    конца этой призрачной аренды, а `reap_expired` реанимировать её не может —
+    она не `running`.
+
+    Чего проверка НЕ закрывает — перехват задачи новым владельцем: там статус
+    как раз `running`, и отличить своего от чужого нечем, пока в контракте
+    `TaskQueue` нет `worker_id` (см. докстринг `queue/postgres.py`,
+    Р-владелец-задачи).
+    """
+    q = PostgresTaskQueue(session)
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://stale.example/x",
+            host=None,
+            payload={},
+        )
+    )
+    await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
+    assert await q.reap_expired(datetime.now(UTC)) == 1
+
+    await q.extend_lease(task_id, timedelta(minutes=5))
+
+    task = await session.get(Task, task_id, populate_existing=True)
+    assert task is not None
+    assert task.status == TaskStatus.READY
+    assert task.lease_until is None, "extend_lease выдал аренду задаче, которую никто не ведёт"
