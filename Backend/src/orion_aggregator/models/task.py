@@ -118,6 +118,11 @@ class Task(Base):
     worker_id: Mapped[str | None] = mapped_column(nullable=True)
     attempts: Mapped[int] = mapped_column(nullable=False, default=0)
     last_outcome: Mapped[Outcome | None] = mapped_column(_enum_column(Outcome), nullable=True)
+    # Пара к `last_outcome`: ЧТО за отказ (словарь исходов) и ПОЧЕМУ (текст).
+    # Обе колонки пишет `PostgresTaskQueue.fail` одним оператором. До правки
+    # находки 6.1 аудита писать сюда было нечем — `fail()` текста не принимал,
+    # и колонка оставалась NULL всегда: `dead`-задача была неотличима от
+    # соседней `dead`-задачи с тем же обобщённым исходом.
     last_error: Mapped[str | None] = mapped_column(nullable=True)
 
     created_at: Mapped[dt.datetime] = mapped_column(

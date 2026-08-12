@@ -273,7 +273,18 @@ class Pipeline:
         восстановить. Признак «задача умерла» при этом стоит в `details`
         отдельным полем, а не выводится из текста причины.
         """
-        status = await self._queue.fail(task.id, Outcome.UNKNOWN_FAILURE, None)
+        # Текст отказа идёт И в очередь (`task.last_error`), И в журнал
+        # решений ниже (аудит этапа 0, находка 6.1): в журнале он часть
+        # причины, по которой считаются метрики, а в строке очереди — ответ
+        # на вопрос «чем упала ВОТ ЭТА задача» тому, кто смотрит на очередь, а
+        # не на журнал. Тип исключения стоит перед сообщением: сообщение
+        # бывает пустым, тип — никогда.
+        status = await self._queue.fail(
+            task.id,
+            Outcome.UNKNOWN_FAILURE,
+            None,
+            error=f"{type(error).__name__}: {_short_error(error)}",
+        )
         journal = DecisionJournal(session, self._config_snapshot_id)
         if status is TaskStatus.DEAD:
             fate = "попытки исчерпаны, задача переведена в dead и больше не будет выполнена"

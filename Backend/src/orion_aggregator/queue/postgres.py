@@ -330,6 +330,9 @@ _FAIL_UPDATE_SQL = sa.text(
     SET status = :status,
         run_after = CASE WHEN :dead THEN run_after ELSE clock_timestamp() + :delay END,
         last_outcome = :outcome,
+        -- Рядом с исходом, одним оператором и под той же блокировкой: две
+        -- записи о ЧТО и ПОЧЕМУ в разных местах разъезжаются (находка 6.1).
+        last_error = :error,
         worker_id = NULL,
         claimed_at = NULL,
         lease_until = NULL,
@@ -420,7 +423,11 @@ class PostgresTaskQueue:
         await self._session.execute(_COMPLETE_SQL, {"id": task_id})
 
     async def fail(
-        self, task_id: uuid.UUID, outcome: Outcome, retry_after: timedelta | None
+        self,
+        task_id: uuid.UUID,
+        outcome: Outcome,
+        retry_after: timedelta | None,
+        error: str | None = None,
     ) -> TaskStatus:
         """Возвращает статус, В КОТОРОМ задача оказалась: READY (будет
         повторена) или DEAD (попытки исчерпаны).
@@ -445,6 +452,23 @@ class PostgresTaskQueue:
         Проверка НЕ отличает нас от нового владельца, перехватившего задачу
         после истечения нашей аренды: для этого нужен `worker_id` в контракте
         `TaskQueue` — решение этапа 1.
+
+        `error` — текст отказа в `task.last_error` (аудит этапа 0, находка
+        6.1). Пишется ВСЕГДА, в том числе `NULL`, когда текста не передали:
+        колонка описывает ПОСЛЕДНИЙ отказ, ровно как соседняя `last_outcome`,
+        и оставить в ней текст позапрошлого отказа значило бы приписать
+        нынешнему чужую причину. Успешное завершение (`complete()`) поле не
+        чистит — тоже как `last_outcome`: «последний отказ» и «текущее
+        состояние» отвечают на разные вопросы, а история отказов задачи,
+        которая в итоге прошла, стоит дороже симметрии.
+
+        Дублирования с журналом решений тут нет, хотя текст тот же:
+        `Pipeline._record_task_failure` пишет причину в журнал, по которому
+        считаются приёмочные метрики, а `last_error` живёт в самой строке
+        очереди — там, куда смотрит человек, разбирающий очередь
+        (`SELECT status, last_outcome, last_error FROM task WHERE status =
+        'dead'`), и где ему не нужно знать про JSONB-поле `details` чужой
+        таблицы, чтобы узнать, чем именно упала задача.
         """
         current = await self._session.execute(_FAIL_READ_SQL, {"id": task_id})
         attempts, status = current.one()
@@ -460,6 +484,7 @@ class PostgresTaskQueue:
                 "dead": dead,
                 "delay": delay,
                 "outcome": outcome.value,
+                "error": error,
                 "id": task_id,
             },
         )

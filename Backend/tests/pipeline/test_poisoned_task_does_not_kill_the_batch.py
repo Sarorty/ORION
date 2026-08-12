@@ -175,9 +175,14 @@ async def test_a_failed_task_records_its_outcome_and_returns_to_the_queue(
     """Аудит, находка 7.4: `fail()` можно было заставить не писать
     `last_outcome`, и ни один тест этого не замечал (grep по `tests/` давал
     ноль вхождений). После правки 4.2 у `fail()` появился рабочий
-    вызывающий, и `last_outcome` стал ЕДИНСТВЕННЫМ местом, где хранится
-    причина отказа: `task.last_error` сигнатурой `fail()` не принимается
-    вовсе.
+    вызывающий, и `last_outcome` стал местом, где хранится ИСХОД отказа.
+
+    Находка 6.1 добавила к нему вторую половину: `task.last_error` — текст
+    отказа. Раньше колонка была недостижима через интерфейс очереди
+    (`fail()` текста не принимал вовсе) и оставалась NULL всегда, поэтому
+    `SELECT status, last_outcome, last_error FROM task WHERE status = 'dead'`
+    — первое, что делает человек, разбирающий мёртвую очередь, — отвечал
+    «unknown_failure» и ничего больше.
 
     Заодно проверяется вторая половина: задача не остаётся висеть в
     `running` до истечения аренды, а возвращается в очередь с отложенным
@@ -195,6 +200,11 @@ async def test_a_failed_task_records_its_outcome_and_returns_to_the_queue(
     assert task.attempts == 1
     assert task.last_outcome == Outcome.UNKNOWN_FAILURE
     assert task.run_after > before  # бэкофф, а не немедленный повтор
+    # Тип исключения и его сообщение — то, чем отказ отличается от соседнего
+    # отказа с тем же обобщённым исходом.
+    assert task.last_error is not None
+    assert "OSError" in task.last_error
+    assert "симулированный отказ файловой системы" in task.last_error
 
 
 async def test_a_task_that_dies_writes_the_reason_to_the_journal(

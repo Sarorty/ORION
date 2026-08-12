@@ -913,3 +913,75 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
         await setup.commit()
         for s in (setup, worker, rival, monitor):
             await s.close()
+
+
+async def test_fail_records_the_error_text_passed_to_it(session, source):
+    """Аудит этапа 0, находка 6.1: `task.last_error` был недостижим через
+    собственный интерфейс очереди — `fail(task_id, outcome, retry_after)`
+    текста отказа не принимал вовсе, поэтому колонка оставалась NULL всегда,
+    ни писателя, ни читателя.
+
+    Колонка не удалена, а подключена: `last_outcome` отвечает на вопрос «что
+    это был за отказ» словарём исходов, а `last_error` — на вопрос «а что там
+    было на самом деле», и без второго `dead`-задача неотличима от соседней
+    `dead`-задачи с тем же обобщённым исходом. Текст пишется рядом с исходом,
+    одним оператором и под той же блокировкой: два разных места означали бы
+    две версии одного отказа.
+    """
+    q = PostgresTaskQueue(session)
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://a.example/boom",
+            host="a.example",
+            payload={},
+        )
+    )
+    await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+
+    status = await q.fail(
+        task_id, Outcome.UNKNOWN_FAILURE, retry_after=None, error="OSError: диск отвалился"
+    )
+
+    assert status is TaskStatus.READY
+    row = await session.get(Task, task_id, populate_existing=True)
+    assert row is not None
+    assert row.last_outcome == Outcome.UNKNOWN_FAILURE
+    assert row.last_error == "OSError: диск отвалился"
+
+
+async def test_a_task_with_run_after_in_the_future_is_not_claimed_until_it_comes_due(
+    session, source
+):
+    """`TaskSpec.run_after` заведён впрок (аудит этапа 0, находка 6.5): на
+    этапе 0 его не задаёт никто — отложенную постановку задачи здесь ставить
+    некому, а отложенный ПОВТОР идёт через `fail(retry_after=...)`, который
+    двигает ту же колонку.
+
+    Поле оставлено, а не удалено, и потому обязано БЫТЬ ПРОВЕРЕННЫМ: «заведено
+    впрок» без теста означает лишь, что дефект в нём обнаружит тот, кто первым
+    им воспользуется, — планировщик обхода этапа 1, который будет ставить
+    задачи по `source.next_crawl_at`. Здесь проверяется ровно то, ради чего
+    поле существует: задача со сроком в будущем не выдаётся, а та же задача,
+    когда срок настал, — выдаётся.
+    """
+    q = PostgresTaskQueue(session)
+    spec = TaskSpec(
+        kind=TaskKind.FETCH_PAGE,
+        source_id=source.id,
+        url_normalized="https://later.example/article",
+        host="later.example",
+        payload={},
+        run_after=datetime.now(UTC) + timedelta(hours=1),
+    )
+    task_id = await q.enqueue(spec)
+
+    assert await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60)) == []
+
+    # Срок настал — двигаем сам срок, а не системные часы.
+    await session.execute(
+        sa.update(Task).where(Task.id == task_id).values(run_after=sa.func.clock_timestamp())
+    )
+    claimed = await q.claim("w1", [TaskKind.FETCH_PAGE], limit=10, lease=timedelta(seconds=60))
+    assert [c.id for c in claimed] == [task_id]
