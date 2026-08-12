@@ -206,6 +206,43 @@ class Pipeline:
         entry_point_url = str(task.payload["entry_point_url"])
         result = await self._downloader.fetch(entry_point_url)
         entry_point_normalized = normalize_url(entry_point_url)
+
+        # Строка слоя загрузок пишется и здесь, на стадии COLLECT, — тем же
+        # набором полей, что и на стадии FETCH_PAGE (аудит этапа 0, находка
+        # 5.1). Раньше при успешной загрузке ленты тело попадало в хранилище
+        # копий, а ссылаться на него было нечему: `final_url`, `status_code`,
+        # `response_headers`, `elapsed_ms`, `fetched_at`, `cascade_step` —
+        # всё, что решение Р4 требует хранить рядом с телом, — для лент не
+        # сохранялось нигде. Единственным следом оставалась запись журнала, в
+        # которой стоит адрес ИЗ РЕЕСТРА: переезд точки входа на другой адрес
+        # (урок §3.5) по данным не восстанавливался, а слой загрузок был слеп
+        # к целой стадии — на редко публикующем источнике вплоть до всех
+        # запросов разом.
+        #
+        # Пишется ВСЕГДА, до и независимо от исхода, — ровно как в
+        # `_process_fetch_page`: слой загрузок хранит попытки, а не успехи,
+        # и `elapsed_ms` неудавшейся загрузки ленты для здоровья источника
+        # значит не меньше удавшейся.
+        session.add(
+            _fetch_row(
+                source_id=task.source_id,
+                # `url_normalized` в схеме NOT NULL, а нормализация может не
+                # состояться (точка входа с неподдерживаемой схемой, битый
+                # адрес в реестре). Тогда ключом становится адрес КАК ЕСТЬ:
+                # строка с ненормализованным ключом хуже нормализованной, но
+                # несравнимо лучше отсутствующей — потерять единственный след
+                # загрузки из-за того, что адрес некрасив, значит вернуть
+                # ровно ту слепоту, которую эта запись и лечит.
+                url_normalized=(
+                    entry_point_normalized.value
+                    if entry_point_normalized is not None
+                    else entry_point_url
+                ),
+                result=result,
+            )
+        )
+        await session.flush()
+
         await journal.record(
             stage=PipelineStage.COLLECT,
             outcome=result.outcome,
@@ -367,18 +404,7 @@ class Pipeline:
         # него ответит, фиксируется в `Fetch.final_url`.
         result = await self._downloader.fetch(url_raw)
 
-        fetch_row = Fetch(
-            source_id=task.source_id,
-            url_normalized=url,
-            final_url=result.final_url,
-            status_code=result.status_code,
-            response_headers=result.headers,
-            content_sha256=result.blob.sha256 if result.blob is not None else None,
-            content_size=result.blob.size if result.blob is not None else None,
-            elapsed_ms=result.elapsed_ms,
-            cascade_step=result.cascade_step,
-            outcome=result.outcome,
-        )
+        fetch_row = _fetch_row(source_id=task.source_id, url_normalized=url, result=result)
         session.add(fetch_row)
         await session.flush()
 
@@ -413,6 +439,36 @@ class Pipeline:
             fetch_id=fetch_row.id,
             content_sha256=result.blob.sha256 if result.blob is not None else None,
         )
+
+
+def _fetch_row(*, source_id: uuid.UUID | None, url_normalized: str, result: FetchResult) -> Fetch:
+    """Строка слоя загрузок по итогу одной попытки — ОДНА на обе стадии.
+
+    Общий конструктор, а не два одинаковых списка полей на COLLECT и
+    FETCH_PAGE (аудит этапа 0, находка 5.1): именно расхождение двух стадий
+    и было дефектом — у одной набор полей был полным, у другой строки не было
+    вовсе. Пока набор один на обе, разъехаться им нечем.
+
+    Ни одно поле здесь не необязательно, хотя схема почти всё разрешает
+    оставить пустым (находка 7.5): `response_headers` — единственное место,
+    где живут `etag`/`last-modified`/`content-type` ответа, а на них строится
+    условный GET этапа 1, которым держится приёмочный порог `refetch_ratio`;
+    `cascade_step` — единственный признак, каким шагом каскада получено тело;
+    `elapsed_ms` — единственный источник для здоровья источника. Их нельзя
+    переснять позже: страницы меняются.
+    """
+    return Fetch(
+        source_id=source_id,
+        url_normalized=url_normalized,
+        final_url=result.final_url,
+        status_code=result.status_code,
+        response_headers=result.headers,
+        content_sha256=result.blob.sha256 if result.blob is not None else None,
+        content_size=result.blob.size if result.blob is not None else None,
+        elapsed_ms=result.elapsed_ms,
+        cascade_step=result.cascade_step,
+        outcome=result.outcome,
+    )
 
 
 def _fetch_reason(result: FetchResult, *, subject: str) -> str:

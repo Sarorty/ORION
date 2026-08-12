@@ -222,15 +222,17 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
         processed += n
     assert processed >= 1
 
-    # Число строк fetch НА ОДИН url_normalized остаётся 1 — для ВСЕХ трёх
+    # Число строк fetch НА ОДИН url_normalized остаётся 1 — для ВСЕХ
     # адресов, не только для того, что попал под падение (порядок захвата
     # задач воротами по хосту гарантированно не фиксирован по номеру
-    # заголовка).
+    # заголовка). Адресов четыре, а не три: точка входа тоже оставляет
+    # строку слоя загрузок (аудит этапа 0, находка 5.1), и она тоже обязана
+    # быть ровно одна — обход был один.
     counts = await session.execute(
         select(Fetch.url_normalized, func.count()).group_by(Fetch.url_normalized)
     )
     by_url = dict(counts.all())
-    assert len(by_url) == 3
+    assert len(by_url) == 4
     assert set(by_url.values()) == {1}
 
     publications = await _all_publications(session)
