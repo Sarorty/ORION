@@ -29,6 +29,28 @@ class Settings(BaseSettings):
     task_lease_s: int = 300
     task_max_attempts: int = 5
 
+    # Воркер (`orion_aggregator.worker`). `worker_idle_sleep_s` — это ещё и
+    # ПОТОЛОК сна: круг воркера — единственное место, где вызываются
+    # обслуживание и планировщик обхода, поэтому ворота хоста, поднятые
+    # `Crawl-delay`'ом до часа, не имеют права выключить их на час.
+    # `worker_min_sleep_s` — пол: `next_ready_at` в прошлом законен (между
+    # концом круга и пробуждением проходит время), и нулевой сон превратил бы
+    # цикл в непрерывный опрос базы.
+    worker_id_prefix: str = "orion"
+    worker_batch_size: int = 8
+    worker_idle_sleep_s: float = 5.0
+    worker_min_sleep_s: float = 0.05
+    worker_lease_renew_interval_s: float = 60.0
+
+    # Обслуживание (`orion_aggregator.maintenance`): свой дроссель у каждого
+    # из дел. `decision_retention_months` — срок хранения журнала решений из
+    # решения Р2 этапа 0; удаление — отцеплением партиции, никогда построчным
+    # `DELETE`.
+    reap_interval_s: float = 30.0
+    maintenance_interval_s: float = 60.0
+    retention_interval_s: float = 3600.0
+    decision_retention_months: int = 18
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -37,26 +37,34 @@ brief, §Context, пункт D1): воркер падал МЕЖДУ скачи�
 задачи: релиз одного savepoint'а не откатывается более поздним rollback'ом
 к другому savepoint'у).
 
-Ревью задачи 9 (Finding 2): `queue` принимается как абстрактный
+Ревью задачи 9 (Finding 2): очередь принимается как абстрактный
 `queue.protocol.TaskQueue`, а не как конкретный `PostgresTaskQueue`, —
 `Pipeline` не импортирует и не конструирует конкретную реализацию нигде.
 Коммит остаётся полностью в руках `Pipeline` (см. выше) — он держит
-`session` и вызывает `session.commit()`/`session.rollback()` сам; `queue`
+`session` и вызывает `session.commit()`/`session.rollback()` сам; очередь
 лишь исполняет SQL НА ЭТОЙ ЖЕ сессии, что и остальные записи задачи, и не
-обязан уметь коммитить сам себя. Вызывающий код (в тестах —
-`tests/pipeline/conftest.py`) обязан связать `queue` и `session_factory`
-с ОДНОЙ и той же сессией — иначе `queue.complete()` окажется в другой
-транзакции, чем записи задачи, и решение 7 задачи (комментарий выше)
-нарушится. `Pipeline` этого не проверяет и не может: `TaskQueue` — Protocol,
-у него физически нет метода, которым можно было бы сверить сессию.
+обязана уметь коммитить сама себя.
+
+Связь очереди с сессией держится КОНСТРУКЦИЕЙ, а не дисциплиной вызывающего
+(задача 5, шаг 5). Раньше `Pipeline` получал готовую очередь, и требование
+«очередь и `session_factory` смотрят на одну сессию» держалось на докстринге:
+на тестах этапа 0 это работало, потому что тестовая фабрика отдавала одну и
+ту же сессию, а в проде не работало вовсе — `run_once` открывает сессию сам,
+и с настоящим `async_sessionmaker` захват и `commit()` уезжали в разные
+транзакции, то есть аренда не фиксировалась никогда. Теперь принимается
+`queue_factory: Callable[[AsyncSession], TaskQueue]`, и очередь строится
+ВНУТРИ той сессии, в которой идёт круг: другой сессии в этом месте взять
+негде.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import TracebackType
 from typing import Protocol
 from urllib.parse import urljoin
 
@@ -85,11 +93,6 @@ from orion_aggregator.queue.protocol import (
 from orion_aggregator.storage.protocol import BlobStore
 
 _CLAIM_KINDS: list[TaskKind] = [TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE]
-_CLAIM_BATCH_SIZE = 8
-"""Сколько задач берётся за один вызов `run_once`. Число не влияет на
-корректность — каждая задача всё равно обрабатывается в собственной
-транзакции (см. докстринг модуля), — только на то, сколько задач рискует
-остаться в RUNNING при падении посреди пачки."""
 
 _SOURCE_RULES_VERSION = 1
 """Этап 0 не содержит специфичных для источника правил разбора — версия
@@ -179,11 +182,57 @@ class SessionContext(Protocol):
     (`__aenter__` возвращает `self`), этому протоколу удовлетворяет "как
     есть"; тестовая фабрика может отдавать ОДНУ и ту же сессию на все
     вызовы, оборачивая её в `contextlib.asynccontextmanager`, ничего не
-    закрывая на выходе (см. `tests/pipeline/conftest.py`)."""
+    закрывая на выходе (см. `tests/pipeline/conftest.py`).
+
+    Три аргумента `__aexit__` объявлены ПОЗИЦИОННО-ТОЛЬКО (`/`), и это не
+    стиль. Раньше здесь стояло `*exc_info: object`, и `async_sessionmaker`
+    этому протоколу не удовлетворял вовсе: у `AsyncSession.__aexit__` ровно
+    три именованных параметра, а `*args` требует принимать их сколько угодно.
+    Тесты этого не замечали (их фабрика — `asynccontextmanager`), а прод-
+    сборка воркера — первое место, где фабрикой становится сам
+    `async_sessionmaker`, и утверждение докстринга «удовлетворяет как есть»
+    оказалось ложным. С `/` совпадают обе стороны: у `AsyncSession` параметры
+    зовутся `type_/value/traceback`, у `contextlib` — `typ/value/traceback`, и
+    разница в именах перестаёт что-либо значить.
+    """
 
     async def __aenter__(self) -> AsyncSession: ...
 
-    async def __aexit__(self, *exc_info: object) -> bool | None: ...
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool | None: ...
+
+
+class LeaseHolder(Protocol):
+    """Тот, кто продлевает аренду задачи, пока она обрабатывается.
+
+    Протокол здесь, а не импорт `worker.LeaseKeeper`, ровно потому, что
+    зависимость направлена в другую сторону: воркер собирает `Pipeline`, а не
+    наоборот, и импорт `worker` отсюда замкнул бы цикл. Заодно это делает
+    сторожа необязательным: тесты задач 1–4 и приёмочные скрипты собирают
+    конвейер без него.
+    """
+
+    def hold(self, task_id: uuid.UUID) -> AbstractAsyncContextManager[None]:
+        """Пока тело блока выполняется, аренда задачи продлевается."""
+        ...
+
+
+class NullLeaseKeeper:
+    """Сторож аренды, который ничего не делает, — умолчание `Pipeline`.
+
+    Не «заглушка ради типов»: без сторожа конвейер работоспособен целиком,
+    просто задача, обработка которой длиннее аренды, будет реанимирована
+    сторожем аренды как повисшая. Ровно так конвейер и работал весь этап 0.
+    """
+
+    @asynccontextmanager
+    async def hold(self, task_id: uuid.UUID) -> AsyncIterator[None]:
+        yield
 
 
 class Pipeline:
@@ -194,22 +243,36 @@ class Pipeline:
     def __init__(
         self,
         session_factory: Callable[[], SessionContext],
-        queue: TaskQueue,
+        queue_factory: Callable[[AsyncSession], TaskQueue],
         blobs: BlobStore,
         downloader: Downloader,
         config_snapshot_id: int,
         settings: Settings,
+        lease_keeper: LeaseHolder | None = None,
     ) -> None:
         self._session_factory = session_factory
-        self._queue = queue
+        # ФАБРИКА, а не готовая очередь (задача 5, шаг 5): очередь строится из
+        # той сессии, которую круг открыл сам, — см. докстринг модуля.
+        self._queue_factory = queue_factory
         self._blobs = blobs
         self._downloader = downloader
         self._config_snapshot_id = config_snapshot_id
-        # Используется только для длительности аренды claim() (task_lease_s)
-        # — сам `queue` уже сконструирован вызывающим кодом со своими
-        # настройками (в т.ч. default_host_interval_ms), Pipeline их не
-        # видит и не обязан видеть.
+        # Используется для длительности аренды claim() (`task_lease_s`),
+        # размера пачки (`worker_batch_size`) и текста записи о смерти
+        # (`task_max_attempts`). Настройки САМОЙ очереди (в т.ч.
+        # `default_host_interval_ms`) остаются за `queue_factory`: Pipeline их
+        # не видит и не обязан видеть.
         self._settings = settings
+        self._lease_keeper: LeaseHolder = (
+            lease_keeper if lease_keeper is not None else NullLeaseKeeper()
+        )
+
+    @property
+    def lease_keeper(self) -> LeaseHolder:
+        """Сторож аренды этого конвейера — читается воркером, который за него
+        отчитывается, и тестом, который спрашивает у сторожа, не потерял ли он
+        задачу."""
+        return self._lease_keeper
 
     async def enqueue_source(self, source: Source) -> uuid.UUID | None:
         """Ставит в очередь `COLLECT_LIST` для источника. `None` — живая
@@ -235,7 +298,7 @@ class Pipeline:
         entry_point = source.entry_point_url
         normalized_entry = normalize_url(entry_point)
         async with self._session_factory() as session:
-            task_id = await self._queue.enqueue(
+            task_id = await self._queue_factory(session).enqueue(
                 TaskSpec(
                     kind=TaskKind.COLLECT_LIST,
                     source_id=source.id,
@@ -280,10 +343,11 @@ class Pipeline:
         """
         settled = 0
         async with self._session_factory() as session:
-            claim_result = await self._queue.claim(
+            queue = self._queue_factory(session)
+            claim_result = await queue.claim(
                 worker_id,
                 _CLAIM_KINDS,
-                limit=_CLAIM_BATCH_SIZE,
+                limit=self._settings.worker_batch_size,
                 lease=timedelta(seconds=self._settings.task_lease_s),
             )
             # Аренда коммитится ОТДЕЛЬНО и НЕМЕДЛЕННО (см. докстринг
@@ -293,118 +357,139 @@ class Pipeline:
 
             for task in claim_result.tasks:
                 journal = DecisionJournal(session, self._config_snapshot_id)
-                try:
-                    if task.kind is TaskKind.COLLECT_LIST:
-                        outcome = await self._process_collect_list(session, journal, task)
-                    else:
-                        outcome = await self._process_fetch_page(session, journal, task)
-                    # Судьбу задачи решает ТАБЛИЦА исходов (Р5), а не ветвление
-                    # по коду и не группа: до этой правки любой исход закрывал
-                    # задачу через `complete()`, а `fail()` вызывался
-                    # единственный раз — из перехвата исключения ниже, то есть
-                    # механизм повторов был мёртв и одна временная сетевая
-                    # ошибка стоила адреса навсегда.
-                    if closes_the_task(outcome):
-                        completed = await self._queue.complete(task.id, worker_id)
-                        # complete() — В ТОЙ ЖЕ транзакции, что и записи этой
-                        # задачи (см. докстринг модуля, п.2): один
-                        # `session.commit()` на весь блок.
-                        await session.commit()
-                        # Задача покинула очередь — считается ПОСЛЕ коммита, а
-                        # не до: незакоммиченное завершение задачи не факт.
-                        # `False` от `complete()` (задача уже не наша — Р2)
-                        # считается несостоявшимся завершением: очередь эту
-                        # задачу не отпускала, и `settled` расти не имеет
-                        # права. Записи задачи при этом остаются
-                        # закоммиченными и потерей не являются — повторная
-                        # обработка того же адреса идемпотентна
-                        # (`PublicationRepository.upsert`, адресация копий по
-                        # SHA-256).
-                        if completed:
-                            settled += 1
-                    else:
-                        # `retry_after=None` — «взять растущую задержку из
-                        # очереди». Отдельный срок из заголовка `Retry-After`
-                        # появится вместе с исходом `RATE_LIMITED` в задаче 8;
-                        # заводить сейчас поле, которое некому заполнить, — та
-                        # же «заведено впрок, значит не проверено», от которой
-                        # этап 0 уже отбивался.
-                        failed = await self._queue.fail(task.id, worker_id, outcome, None)
-                        died = failed.recorded and failed.status is TaskStatus.DEAD
+                # Аренда продлевается ВСЁ ВРЕМЯ обработки задачи, включая
+                # запись её отказа: `try` стоит ВНУТРИ этого блока, а не
+                # снаружи. Иначе долгая задача выглядела бы для сторожа аренды
+                # повисшей, её вернули бы в очередь, второй воркер скачал бы ту
+                # же страницу, а первый довёл бы свою до конца — ровно тройная
+                # загрузка одной страницы у предшественника. По умолчанию здесь
+                # `NullLeaseKeeper`, то есть пустой контекст.
+                async with self._lease_keeper.hold(task.id):
+                    try:
+                        if task.kind is TaskKind.COLLECT_LIST:
+                            outcome = await self._process_collect_list(
+                                session, journal, queue, task
+                            )
+                        else:
+                            outcome = await self._process_fetch_page(session, journal, task)
+                        # Судьбу задачи решает ТАБЛИЦА исходов (Р5), а не
+                        # ветвление по коду и не группа: до этой правки любой
+                        # исход закрывал задачу через `complete()`, а `fail()`
+                        # вызывался единственный раз — из перехвата исключения
+                        # ниже, то есть механизм повторов был мёртв и одна
+                        # временная сетевая ошибка стоила адреса навсегда.
+                        if closes_the_task(outcome):
+                            completed = await queue.complete(task.id, worker_id)
+                            # complete() — В ТОЙ ЖЕ транзакции, что и записи
+                            # этой задачи (см. докстринг модуля, п.2): один
+                            # `session.commit()` на весь блок.
+                            await session.commit()
+                            # Задача покинула очередь — считается ПОСЛЕ
+                            # коммита, а не до: незакоммиченное завершение
+                            # задачи не факт. `False` от `complete()` (задача
+                            # уже не наша — Р2) считается несостоявшимся
+                            # завершением: очередь эту задачу не отпускала, и
+                            # `settled` расти не имеет права. Записи задачи при
+                            # этом остаются закоммиченными и потерей не
+                            # являются — повторная обработка того же адреса
+                            # идемпотентна (`PublicationRepository.upsert`,
+                            # адресация копий по SHA-256).
+                            if completed:
+                                settled += 1
+                        else:
+                            # `retry_after=None` — «взять растущую задержку из
+                            # очереди». Отдельный срок из заголовка
+                            # `Retry-After` появится вместе с исходом
+                            # `RATE_LIMITED` в задаче 8; заводить сейчас поле,
+                            # которое некому заполнить, — та же «заведено
+                            # впрок, значит не проверено», от которой этап 0
+                            # уже отбивался.
+                            failed = await queue.fail(task.id, worker_id, outcome, None)
+                            died = failed.recorded and failed.status is TaskStatus.DEAD
+                            if died:
+                                # Запись о смерти коммитится ВМЕСТЕ с самим
+                                # отказом: смерть без причины в журнале — та же
+                                # молчаливая потеря, только на один шаг позже.
+                                await record_task_death(
+                                    session,
+                                    journal,
+                                    _dead_task_of(task, outcome),
+                                    max_attempts=self._settings.task_max_attempts,
+                                )
+                            await session.commit()
+                            if died:
+                                settled += 1
+                    except Exception as error:  # noqa: BLE001
+                        # Перехват намеренно слепой, и `noqa` выше стоит
+                        # именно поэтому: любое исключение обработки одной
+                        # задачи — это ровно тот случай, ради которого написана
+                        # эта ветка, а перечислить заранее, чем именно упадёт
+                        # разбор чужого HTML, нельзя. `BLE001` молчит, когда
+                        # исключение пробрасывают дальше, — но пробрасывать его
+                        # здесь и значит вернуть находку 4.2.
+                        #
+                        # Исключение одной задачи НЕ прекращает обработку пачки
+                        # (аудит этапа 0, находка 4.2). Раньше здесь стоял
+                        # `raise`: задачи, стоявшие в пачке ПОСЛЕ отравленной,
+                        # не обрабатывались вовсе — при том что `claim()` уже
+                        # сжёг им попытку, а `reap_expired`/`fail` не двигают
+                        # `run_after`, поэтому порядок выдачи от раунда к
+                        # раунду один и тот же и отравленная задача каждый раз
+                        # снова оказывалась впереди. Хвост пачки
+                        # детерминированно доезжал до `dead`, не оставив ни
+                        # строки `fetch`, ни записи в журнале, ни публикации:
+                        # потерянное не попадало НИ В ЧИСЛИТЕЛЬ, НИ В
+                        # ЗНАМЕНАТЕЛЬ приёмочных метрик, и метрика улучшалась
+                        # ровно тем, что мы потеряли материал.
+                        #
+                        # Порядок ниже существенен: `rollback` откатывает
+                        # незавершённую транзакцию задачи целиком (см.
+                        # докстринг модуля, п.2), и только ПОСЛЕ него сессия
+                        # годится для записи отказа. `fail()` и запись в
+                        # журнал коммитятся вместе, одной транзакцией: отказ
+                        # без причины в журнале — та же молчаливая потеря,
+                        # только на один шаг позже.
+                        await session.rollback()
+                        outcome_of_failure = await self._record_task_failure(
+                            session, queue, task, worker_id, error
+                        )
+                        # Умершая задача очередь ПОКИНУЛА, вернувшаяся в
+                        # повтор — нет. Судьба берётся у очереди (`fail()`
+                        # применяет порог попыток), а не пересчитывается здесь.
+                        # Отказ, который очередь НЕ ПРИНЯЛА (`recorded is
+                        # False` — задача уже не наша), очередь никуда не
+                        # двигал вовсе, поэтому не считается ничем: сама по
+                        # себе `dead` в этом случае означает лишь, что задача
+                        # умерла раньше и не в этом круге.
+                        died = (
+                            outcome_of_failure.recorded
+                            and outcome_of_failure.status is TaskStatus.DEAD
+                        )
                         if died:
-                            # Запись о смерти коммитится ВМЕСТЕ с самим
-                            # отказом: смерть без причины в журнале — та же
-                            # молчаливая потеря, только на один шаг позже.
-                            await self._record_task_death(
-                                session, journal, _dead_task_of(task, outcome)
+                            # Смерть пишется ТОЙ ЖЕ функцией, что и на пути
+                            # маршрутизации выше: два места, пишущие о смерти
+                            # задачи, разъедутся молча — и разъедутся в
+                            # журнале, по которому считаются приёмочные
+                            # метрики. Исход здесь `UNKNOWN_FAILURE` не по
+                            # умолчанию, а потому, что он и есть последний
+                            # известный исход этой задачи: ровно его только что
+                            # записал `_record_task_failure`.
+                            await record_task_death(
+                                session,
+                                journal,
+                                _dead_task_of(task, Outcome.UNKNOWN_FAILURE),
+                                max_attempts=self._settings.task_max_attempts,
                             )
                         await session.commit()
                         if died:
                             settled += 1
-                except Exception as error:  # noqa: BLE001
-                    # Перехват намеренно слепой, и `noqa` выше стоит именно
-                    # поэтому: любое исключение обработки одной задачи — это
-                    # ровно тот случай, ради которого написана эта ветка, а
-                    # перечислить заранее, чем именно упадёт разбор чужого
-                    # HTML, нельзя. `BLE001` молчит, когда исключение
-                    # пробрасывают дальше, — но пробрасывать его здесь и
-                    # значит вернуть находку 4.2.
-                    #
-                    # Исключение одной задачи НЕ прекращает обработку пачки
-                    # (аудит этапа 0, находка 4.2). Раньше здесь стоял
-                    # `raise`: задачи, стоявшие в пачке ПОСЛЕ отравленной, не
-                    # обрабатывались вовсе — при том что `claim()` уже сжёг
-                    # им попытку, а `reap_expired`/`fail` не двигают
-                    # `run_after`, поэтому порядок выдачи от раунда к раунду
-                    # один и тот же и отравленная задача каждый раз снова
-                    # оказывалась впереди. Хвост пачки детерминированно
-                    # доезжал до `dead`, не оставив ни строки `fetch`, ни
-                    # записи в журнале, ни публикации: потерянное не попадало
-                    # НИ В ЧИСЛИТЕЛЬ, НИ В ЗНАМЕНАТЕЛЬ приёмочных метрик, и
-                    # метрика улучшалась ровно тем, что мы потеряли материал.
-                    #
-                    # Порядок ниже существенен: `rollback` откатывает
-                    # незавершённую транзакцию задачи целиком (см. докстринг
-                    # модуля, п.2), и только ПОСЛЕ него сессия годится для
-                    # записи отказа. `fail()` и запись в журнал коммитятся
-                    # вместе, одной транзакцией: отказ без причины в журнале
-                    # — та же молчаливая потеря, только на один шаг позже.
-                    await session.rollback()
-                    outcome_of_failure = await self._record_task_failure(
-                        session, task, worker_id, error
-                    )
-                    # Умершая задача очередь ПОКИНУЛА, вернувшаяся в повтор —
-                    # нет. Судьба берётся у очереди (`fail()` применяет порог
-                    # попыток), а не пересчитывается здесь. Отказ, который
-                    # очередь НЕ ПРИНЯЛА (`recorded is False` — задача уже не
-                    # наша), очередь никуда не двигал вовсе, поэтому не
-                    # считается ничем: сама по себе `dead` в этом случае
-                    # означает лишь, что задача умерла раньше и не в этом
-                    # круге.
-                    died = (
-                        outcome_of_failure.recorded and outcome_of_failure.status is TaskStatus.DEAD
-                    )
-                    if died:
-                        # Смерть пишется ТОЙ ЖЕ функцией, что и на пути
-                        # маршрутизации выше: два места, пишущие о смерти
-                        # задачи, разъедутся молча — и разъедутся в журнале,
-                        # по которому считаются приёмочные метрики. Исход
-                        # здесь `UNKNOWN_FAILURE` не по умолчанию, а потому,
-                        # что он и есть последний известный исход этой задачи:
-                        # ровно его только что записал `_record_task_failure`.
-                        await self._record_task_death(
-                            session, journal, _dead_task_of(task, Outcome.UNKNOWN_FAILURE)
-                        )
-                    await session.commit()
-                    if died:
-                        settled += 1
-                    continue
+                        continue
 
             # ПОСЛЕ обработки пачки и последнего коммита, а не при захвате:
             # круг сам порождает задачи (обход листинга ставит FETCH_PAGE), и
             # значение, взятое в начале, отчиталось бы о пустой очереди при
             # непочатых задачах — см. `TaskQueue.next_ready_at`.
-            next_ready_at = await self._queue.next_ready_at(_CLAIM_KINDS)
+            next_ready_at = await queue.next_ready_at(_CLAIM_KINDS)
             return RoundResult(
                 claimed=len(claim_result.tasks),
                 settled=settled,
@@ -412,7 +497,12 @@ class Pipeline:
             )
 
     async def _record_task_failure(
-        self, session: AsyncSession, task: ClaimedTask, worker_id: str, error: Exception
+        self,
+        session: AsyncSession,
+        queue: TaskQueue,
+        task: ClaimedTask,
+        worker_id: str,
+        error: Exception,
     ) -> FailResult:
         """Отказ задачи, упавшей с исключением: возврат в очередь (или смерть
         по исчерпании попыток) плюс запись причины в журнал решений.
@@ -438,7 +528,7 @@ class Pipeline:
         # на вопрос «чем упала ВОТ ЭТА задача» тому, кто смотрит на очередь, а
         # не на журнал. Тип исключения стоит перед сообщением: сообщение
         # бывает пустым, тип — никогда.
-        result = await self._queue.fail(
+        result = await queue.fail(
             task.id,
             worker_id,
             Outcome.UNKNOWN_FAILURE,
@@ -504,75 +594,8 @@ class Pipeline:
         # местах и мог бы разъехаться.
         return result
 
-    async def _record_task_death(
-        self, session: AsyncSession, journal: DecisionJournal, dead: DeadTask
-    ) -> None:
-        """Решение о СУДЬБЕ ЗАДАЧИ: попытки исчерпаны, задача больше не будет
-        выполнена. Общая запись для ОБОИХ путей смерти — `fail()`, вернувшего
-        `DEAD` (этот модуль), и `ReapResult.dead` сторожа аренды (задача 5).
-
-        Вход единственный — `DeadTask`, и второй сигнатуры у этой функции не
-        существует. Это не вкусовщина: у обслуживания нет ни `ClaimedTask`, ни
-        `worker_id` — оно получает готовые `DeadTask` в `ReapResult.dead`, — и
-        функцию, требующую захваченную задачу, ему просто нечем позвать. Путь
-        `fail()` строит `DeadTask` сам (`_dead_task_of`) из того, что уже
-        держит в руках. Общей эта запись может быть только по общему входу, а
-        общей она быть обязана: два места, пишущие о смерти задачи, разъедутся
-        молча — и разъедутся в журнале, по которому считаются приёмочные
-        метрики.
-
-        Стадия — `QUEUE`, не стадия задачи: разбор причины — в докстринге
-        `journal.PipelineStage.QUEUE`. Коротко: величина «попыток на страницу»
-        (Р9) считается по решениям СТАДИИ ЗАГРУЗКИ, и та же неудачная попытка
-        попала бы в её счёт дважды — как отказ загрузки и как смерть задачи.
-        Стадия НЕ выводит эту запись из метрик: доля обобщённых исходов видит
-        её наравне со всеми остальными, и это решение, а не забытый фильтр
-        (см. `metrics.generic_outcome_share`).
-
-        Исход — ПОСЛЕДНИЙ ИЗВЕСТНЫЙ исход задачи, а не выдуманный новый:
-        задача, пять раз подряд получившая «источник не отвечает», так и
-        записывается — и в доле обобщённых исходов она честно ничего не
-        поднимает, добавляя одну строку с названным исходом в знаменатель.
-        `UNKNOWN_FAILURE` ставится ТОЛЬКО при `dead.last_outcome is None` —
-        когда задача умерла по истечении аренды, ни разу не сообщив, что с ней
-        случилось; там он честен, и долю он законно поднимает: зависший
-        обработчик — ровно тот случай, ради которого метрика заведена.
-        Поставленный же на месте ИЗВЕСТНОГО исхода, он соврал бы про задачу, о
-        которой нам как раз всё известно, — отсюда условие, а не умолчание.
-
-        `session` в подписи — та транзакция, в которой запись обязана
-        оказаться; `journal` вызывающий строит поверх неё сам (у обслуживания
-        задачи 5 сессия своя, не сессия круга). Телом функции `session` не
-        используется — журнал уже связан с ней вызывающим и сам делает
-        `flush()`, — но параметр назван в «Интерфейсах» и оставлен намеренно:
-        он называет владельца транзакции, а журнал, собранный на чужой сессии,
-        закоммитился бы не с тем `fail()`, ради которого пишется.
-        """
-        await journal.record(
-            stage=PipelineStage.QUEUE,
-            outcome=(
-                dead.last_outcome if dead.last_outcome is not None else Outcome.UNKNOWN_FAILURE
-            ),
-            reason=(
-                f"попытки исчерпаны ({dead.attempts} из "
-                f"{self._settings.task_max_attempts}), задача больше не будет выполнена"
-            ),
-            source_id=dead.source_id,
-            url_normalized=dead.url_normalized,
-            url_raw=dead.url_raw,
-            source_rules_version=_SOURCE_RULES_VERSION,
-            details={
-                "task_id": str(dead.id),
-                "task_kind": dead.kind.value,
-                "attempts": dead.attempts,
-                # Признак смерти для тестов и будущих метрик — отдельное поле,
-                # а не текст причины: причина для человека.
-                "task_status": TaskStatus.DEAD.value,
-            },
-        )
-
     async def _process_collect_list(
-        self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
+        self, session: AsyncSession, journal: DecisionJournal, queue: TaskQueue, task: ClaimedTask
     ) -> Outcome:
         """Обходит ленту источника и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
         обхода (`run_once` спрашивает у него `closes_the_task`).
@@ -745,7 +768,7 @@ class Pipeline:
             # оба пути — сторож аренды и `fail()`), а `payload` остаётся
             # соглашением конвейера с самим собой (`_process_fetch_page`).
             request_url = urljoin(result.final_url, entry.url_raw)
-            queued = await self._queue.enqueue(
+            queued = await queue.enqueue(
                 TaskSpec(
                     kind=TaskKind.FETCH_PAGE,
                     source_id=task.source_id,
@@ -912,6 +935,78 @@ class Pipeline:
         return result.outcome
 
 
+async def record_task_death(
+    session: AsyncSession, journal: DecisionJournal, dead: DeadTask, *, max_attempts: int
+) -> None:
+    """Решение о СУДЬБЕ ЗАДАЧИ: попытки исчерпаны, задача больше не будет
+    выполнена. Общая запись для ОБОИХ путей смерти — `fail()`, вернувшего
+    `DEAD` (этот модуль), и `ReapResult.dead` сторожа аренды
+    (`maintenance.Maintenance`).
+
+    ФУНКЦИЯ МОДУЛЯ, а не метод `Pipeline`, ровно поэтому: у обслуживания нет
+    ни конвейера, ни его сессии — оно открывает свою и получает готовые
+    `DeadTask` в `ReapResult.dead`. Метод, требующий `Pipeline`, ему просто
+    нечем позвать, и второй, «своей» записи о смерти здесь заводить нельзя:
+    два места, пишущие о смерти задачи, разъедутся молча — и разъедутся в
+    журнале, по которому считаются приёмочные метрики. `max_attempts`
+    передаётся параметром по той же причине: настройки у обслуживания свои, а
+    порог, попадающий в текст причины, обязан быть тем же, каким его применила
+    очередь.
+
+    Вход единственный — `DeadTask`, и второй сигнатуры у этой функции не
+    существует. Путь `fail()` строит `DeadTask` сам (`_dead_task_of`) из того,
+    что уже держит в руках; путь обслуживания получает его от очереди. Общей
+    эта запись может быть только по общему входу.
+
+    Стадия — `QUEUE`, не стадия задачи: разбор причины — в докстринге
+    `journal.PipelineStage.QUEUE`. Коротко: величина «попыток на страницу»
+    (Р9) считается по решениям СТАДИИ ЗАГРУЗКИ, и та же неудачная попытка
+    попала бы в её счёт дважды — как отказ загрузки и как смерть задачи.
+    Стадия НЕ выводит эту запись из метрик: доля обобщённых исходов видит
+    её наравне со всеми остальными, и это решение, а не забытый фильтр
+    (см. `metrics.generic_outcome_share`).
+
+    Исход — ПОСЛЕДНИЙ ИЗВЕСТНЫЙ исход задачи, а не выдуманный новый:
+    задача, пять раз подряд получившая «источник не отвечает», так и
+    записывается — и в доле обобщённых исходов она честно ничего не
+    поднимает, добавляя одну строку с названным исходом в знаменатель.
+    `UNKNOWN_FAILURE` ставится ТОЛЬКО при `dead.last_outcome is None` —
+    когда задача умерла по истечении аренды, ни разу не сообщив, что с ней
+    случилось; там он честен, и долю он законно поднимает: зависший
+    обработчик — ровно тот случай, ради которого метрика заведена.
+    Поставленный же на месте ИЗВЕСТНОГО исхода, он соврал бы про задачу, о
+    которой нам как раз всё известно, — отсюда условие, а не умолчание.
+
+    `session` в подписи — та транзакция, в которой запись обязана
+    оказаться; `journal` вызывающий строит поверх неё сам (у обслуживания
+    сессия своя, не сессия круга). Телом функции `session` не используется —
+    журнал уже связан с ней вызывающим и сам делает `flush()`, — но параметр
+    назван в «Интерфейсах» и оставлен намеренно: он называет владельца
+    транзакции, а журнал, собранный на чужой сессии, закоммитился бы не с тем
+    `fail()`, ради которого пишется.
+    """
+    await journal.record(
+        stage=PipelineStage.QUEUE,
+        outcome=(dead.last_outcome if dead.last_outcome is not None else Outcome.UNKNOWN_FAILURE),
+        reason=(
+            f"попытки исчерпаны ({dead.attempts} из "
+            f"{max_attempts}), задача больше не будет выполнена"
+        ),
+        source_id=dead.source_id,
+        url_normalized=dead.url_normalized,
+        url_raw=dead.url_raw,
+        source_rules_version=_SOURCE_RULES_VERSION,
+        details={
+            "task_id": str(dead.id),
+            "task_kind": dead.kind.value,
+            "attempts": dead.attempts,
+            # Признак смерти для тестов и будущих метрик — отдельное поле,
+            # а не текст причины: причина для человека.
+            "task_status": TaskStatus.DEAD.value,
+        },
+    )
+
+
 def _fetch_row(*, source_id: uuid.UUID | None, url_normalized: str, result: FetchResult) -> Fetch:
     """Строка слоя загрузок по итогу одной попытки — ОДНА на обе стадии.
 
@@ -959,7 +1054,7 @@ def _short_error(error: Exception) -> str:
 def _dead_task_of(task: ClaimedTask, outcome: Outcome) -> DeadTask:
     """`DeadTask` для задачи, которую только что похоронил НАШ `fail()`.
 
-    Существует ровно потому, что вход у `_record_task_death` один и второй
+    Существует ровно потому, что вход у `record_task_death` один и второй
     сигнатуры у неё нет (см. её докстринг): у пути `fail()` на руках
     `ClaimedTask`, у пути обслуживания — готовый `DeadTask` из
     `ReapResult.dead`, и сводит их эта функция, а не развилка внутри записи.

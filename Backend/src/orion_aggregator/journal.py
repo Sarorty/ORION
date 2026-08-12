@@ -16,10 +16,10 @@
    запоминалась. Объём определяется числом УВИДЕННЫХ адресов, а не числом
    опубликованных материалов — отсюда `decision` партиционирована помесячно
    (см. модель `models.decision.Decision` и миграцию 0004). Ретенция —
-   18 месяцев; удаление — DETACH + DROP партиции целиком, никогда построчный
-   DELETE. Эта задача ретенцию не реализует — `ensure_decision_partition`
-   ниже лишь готовит партиционирование так, чтобы будущее удаление было
-   однострочным вызовом.
+   18 месяцев (`Settings.decision_retention_months`); удаление — DETACH + DROP
+   партиции целиком, никогда построчный DELETE
+   (`drop_decision_partitions_older_than` ниже, вызывается тактом обслуживания
+   воркера под своим дросселем и ОТДЕЛЬНОЙ транзакцией).
 3. Без записи о том, какая конфигурация породила решение, монитор дрейфа не
    отличит изменение входного потока от собственного изменения системы. Без
    версии правил разбора источника поломка этих правил (текст извлёкся
@@ -39,6 +39,7 @@ from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.domain.outcomes import Outcome, group_of
@@ -63,7 +64,7 @@ class PipelineStage(StrEnum):
 
     QUEUE = "queue"
     """Решение о СУДЬБЕ ЗАДАЧИ, а не об исходе очередной попытки: смерть задачи
-    по исчерпании попыток (`Pipeline._record_task_death` — оба её пути, `fail()`
+    по исчерпании попыток (`pipeline.record_task_death` — оба её пути, `fail()`
     и сторож аренды), а позже — решения планировщика обхода.
 
     Отдельная стадия, а не `FETCH`, по измеримой причине, и причина ровно одна.
@@ -212,6 +213,22 @@ async def ensure_decision_partition(session: AsyncSession, month: date) -> None:
     (`SELECT now()`), а не из процесса Python: расхождение часовых поясов
     между процессом и БД иначе могло бы оставить самую первую запись без
     партиции-дома.
+
+    `IF NOT EXISTS` НЕ ДЕЛАЕТ вызов безопасным относительно другого такого же:
+    проверка существования и создание не атомарны, и параллельный вызов
+    получает `DuplicateTableError` (обёрнутый SQLAlchemy в `ProgrammingError`)
+    вопреки написанному `IF NOT EXISTS`. Случается это ровно тогда, когда
+    воркеров запускают вместе — при выкатке и при масштабировании, — поэтому
+    отказ здесь означал бы падение второго воркера на старте. Гонка считается
+    успехом, но только после ПРОВЕРКИ (`to_regclass`): «упало, наверное это
+    гонка» — догадка, а «упало, и партиция на месте» — факт; если партиции
+    нет, исключение поднимается дальше, потому что журнал без партиции
+    останавливает конвейер целиком.
+
+    Оператор идёт в SAVEPOINT (`begin_nested`): упавший DDL отравляет
+    транзакцию целиком, а обслуживание делает в этой же транзакции ещё три
+    дела (см. `maintenance.Maintenance.run_due`), и терять их из-за
+    выигранной кем-то гонки незачем.
     """
     start = date(month.year, month.month, 1)
     end = _first_of_next_month(start)
@@ -224,12 +241,46 @@ async def ensure_decision_partition(session: AsyncSession, month: date) -> None:
     # "the server expects 0 arguments for this query"). Инъекции не
     # возникает: start/end — объекты datetime.date, вычисленные этой же
     # функцией, а не пользовательский ввод.
-    await session.execute(
-        sa.text(
-            f'CREATE TABLE IF NOT EXISTS "{partition_name}" PARTITION OF decision '
-            f"FOR VALUES FROM ('{start.isoformat()}') TO ('{end.isoformat()}')"
-        )
+    statement = sa.text(
+        f'CREATE TABLE IF NOT EXISTS "{partition_name}" PARTITION OF decision '
+        f"FOR VALUES FROM ('{start.isoformat()}') TO ('{end.isoformat()}')"
     )
+    try:
+        async with session.begin_nested():
+            await session.execute(statement)
+    except ProgrammingError:
+        created_by_someone_else = await session.execute(
+            sa.text("SELECT to_regclass(:name) IS NOT NULL"), {"name": partition_name}
+        )
+        if not created_by_someone_else.scalar_one():
+            raise
+
+
+async def ensure_decision_partitions_around(session: AsyncSession, month: date) -> None:
+    """Создаёт партиции журнала за `month` и за следующий месяц.
+
+    Месяц — ПАРАМЕТР, а не собственное вычисление: продовый путь берёт его из
+    часов БД (обёртка ниже), а обслуживание воркера сравнивает с ним
+    запомненный месяц и на границе месяца зовёт эту функцию заново. Тест
+    границы месяца при этом не ждёт календаря — он подменяет источник месяца,
+    а не эту функцию.
+    """
+    await ensure_decision_partition(session, month)
+    await ensure_decision_partition(session, _first_of_next_month(month))
+
+
+async def current_month_of_database(session: AsyncSession) -> date:
+    """Первое число текущего месяца ПО ЧАСАМ БД.
+
+    Одна функция на всех, кому нужен этот вопрос (обёртка ниже и обслуживание
+    воркера), и по той же причине, по которой месяц вообще берётся у базы:
+    процесс и база могут стоять в разных поясах, и в последние часы месяца
+    процесс считал бы текущим уже следующий — то есть первая же запись после
+    полуночи осталась бы без партиции-дома.
+    """
+    result = await session.execute(sa.text("SELECT date_trunc('month', now())::date"))
+    month: date = result.scalar_one()
+    return month
 
 
 async def ensure_decision_partitions_for_current_and_next_month(session: AsyncSession) -> None:
@@ -256,14 +307,79 @@ async def ensure_decision_partitions_for_current_and_next_month(session: AsyncSe
     при старте достаточным навсегда: он покрывает время только до первого
     числа месяца, следующего за созданными, и процесс, доживший без
     перезапуска до этой границы, упрётся в неё так же, как упирался бы без
-    вызова вовсе. Периодическое обновление (вместе с ретенцией — отцеплением
-    партиций старше 18 месяцев) — работа этапа 1.
+    вызова вовсе. Периодическое обновление — такт обслуживания воркера
+    (`maintenance.Maintenance.run_due`), который зовёт
+    `ensure_decision_partitions_around` при каждой смене месяца; ретенция —
+    `drop_decision_partitions_older_than` ниже.
 
     Коммит остаётся за вызывающим: DDL здесь ничем не отличается от прочей
     работы сессии, и решение о границе транзакции принимает тот, кто эту
     сессию открыл.
     """
-    result = await session.execute(sa.text("SELECT date_trunc('month', now())::date"))
-    current_month: date = result.scalar_one()
-    await ensure_decision_partition(session, current_month)
-    await ensure_decision_partition(session, _first_of_next_month(current_month))
+    await ensure_decision_partitions_around(session, await current_month_of_database(session))
+
+
+# Границы партиции читаются ИЗ КАТАЛОГА (`pg_inherits` + `pg_class.
+# relpartbound`), а не выводятся из имени: имя — удобство для человека, а
+# решение об удалении данных не должно опираться на строковый разбор имени,
+# которое эта система вправе однажды начать строить иначе.
+#
+# Горизонт — МЕСЯЦ ПО ЧАСАМ БД, минус `months`, и накрыт `LEAST` со СВОИМ
+# текущим месяцем. Второй член — не перестраховка ради симметрии: партиция
+# текущего месяца это та, в которую прямо сейчас пишет КАЖДАЯ стадия
+# конвейера, и её отцепление останавливает обработку целиком, а не теряет
+# журнал. Ошибка в настройке (ноль, отрицательное число) обязана стоить
+# лишней сохранённой партиции, а не остановленной обработки.
+_STALE_PARTITIONS_SQL = sa.text(
+    """
+    SELECT c.relname AS name
+    FROM pg_inherits i
+    JOIN pg_class c ON c.oid = i.inhrelid
+    WHERE i.inhparent = 'decision'::regclass
+      AND (
+            regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \\(''([^'']+)''\\)')
+          )[1]::timestamptz <= LEAST(
+              date_trunc('month', now()) - make_interval(months => :months),
+              date_trunc('month', now())
+          )
+    ORDER BY c.relname
+    """
+)
+
+
+async def drop_decision_partitions_older_than(
+    session: AsyncSession, months: int
+) -> tuple[str, ...]:
+    """Ретенция журнала (решение Р2 этапа 0): отцепляет и удаляет партиции
+    `decision`, чья ВЕРХНЯЯ граница раньше горизонта хранения. Возвращает
+    имена удалённых.
+
+    `DETACH PARTITION` + `DROP TABLE`, а НИКОГДА не построчный `DELETE`:
+    журнал ведётся по УВИДЕННЫМ адресам, а не по принятым публикациям, и это
+    самая быстрорастущая таблица системы — построчное удаление стоило бы
+    полного прохода и раздутия таблицы, тогда как отцепление партиции есть
+    операция над каталогом.
+
+    Каждая партиция идёт в СВОЁМ savepoint: проигравший гонку воркер видит
+    партицию уже отцепленной и получает `UndefinedTable`, а упавший DDL
+    отравляет транзакцию целиком — без savepoint одна проигранная гонка
+    стоила бы всей остальной уборки. Гонка при этом не ошибка: партиции нет
+    ровно потому, что её только что удалил другой воркер, и удалённой она
+    засчитывается ТОМУ, кто её удалил, а не обоим.
+
+    Коммит — за вызывающим, как и у соседей по модулю. Вызывающий обязан
+    держать эту работу ОТДЕЛЬНОЙ транзакцией: `DETACH` берёт на родителе
+    `ACCESS EXCLUSIVE`, и удерживать его вместе с возвратом зависших задач
+    значило бы остановить выдачу задач всем воркерам разом на время DDL.
+    """
+    stale = await session.execute(_STALE_PARTITIONS_SQL, {"months": months})
+    dropped: list[str] = []
+    for name in [str(row.name) for row in stale]:
+        try:
+            async with session.begin_nested():
+                await session.execute(sa.text(f'ALTER TABLE decision DETACH PARTITION "{name}"'))
+                await session.execute(sa.text(f'DROP TABLE "{name}"'))
+        except ProgrammingError:
+            continue
+        dropped.append(name)
+    return tuple(dropped)

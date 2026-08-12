@@ -1,0 +1,178 @@
+"""Обслуживание: партиции журнала, дросселированный reap, два воркера рядом."""
+
+import asyncio
+from datetime import date
+
+import pytest
+
+pytestmark = pytest.mark.asyncio
+
+
+class _FakeMonotonic:
+    """Монотонные часы, которыми управляет тест.
+
+    Дросселирование `reap` считается по `time.monotonic()` (Р «дросселирование
+    на стороне воркера»), и проверить его настоящим ожиданием нельзя: боевой
+    интервал — 30 секунд, а потолок времени на тест — 30 (`pyproject.toml`).
+    Подменяются именно часы, а не интервал: интервал — предмет проверки, и
+    тест, уменьшивший его до нуля, проверял бы уже не тот код, что работает в
+    проде.
+    """
+
+    def __init__(self, value: float) -> None:
+        self._value = value
+
+    def __call__(self) -> float:
+        return self._value
+
+    def advance(self, seconds: float) -> None:
+        self._value += seconds
+
+
+async def test_partitions_exist_before_the_first_round_even_without_the_api(
+    maintenance_factory, db_probe
+):
+    """Долг этапа 0: партиции журнала создавались ТОЛЬКО в `lifespan`
+    FastAPI-приложения. Воркер, запущенный без API (штатный режим —
+    это разные процессы), писал бы первое же решение в таблицу без партиции,
+    получал бы `no partition of relation "decision" found for row`, и вставал
+    бы весь конвейер, а не журнал."""
+    maintenance = await maintenance_factory()
+    await db_probe.drop_partition(date(2026, 8, 1))
+    report = await maintenance.run_due(force=True)
+    assert report.partitions_ensured_for == date(2026, 8, 1)
+    assert await db_probe.partition_exists(date(2026, 8, 1))
+    assert await db_probe.partition_exists(date(2026, 9, 1))
+
+
+async def test_a_partition_is_created_when_the_month_turns_under_a_running_worker(
+    maintenance_factory, db_probe
+):
+    """Вызов при старте покрывает время только до первого числа месяца,
+    следующего за созданными: процесс, доживший без перезапуска до этой
+    границы, упрётся в неё так же, как если бы вызова не было вовсе
+    (докстринг `ensure_decision_partitions_for_current_and_next_month`).
+    Здесь месяц «переводится» подменённым источником текущего месяца, а не
+    ожиданием календаря."""
+    maintenance = await maintenance_factory(month_source=[date(2026, 8, 1), date(2026, 9, 1)])
+    await maintenance.run_due(force=True)
+    report = await maintenance.run_due(force=True)
+    assert report.partitions_ensured_for == date(2026, 9, 1)
+    assert await db_probe.partition_exists(date(2026, 10, 1))
+
+
+async def test_reap_is_throttled_between_rounds_on_the_worker_side(maintenance_factory):
+    """Дросселирование — у воркера, а не в SQL: шестнадцать воркеров, зовущих
+    `reap_expired` каждым кругом, дают шестнадцать полных проходов по индексу
+    `lease_until` в секунду при полностью простаивающей очереди. Проверяется
+    именно ОТСУТСТВИЕ вызова, а не его дешевизна."""
+    clock = _FakeMonotonic(0.0)
+    maintenance = await maintenance_factory(monotonic=clock, counting_queue=True)
+    await maintenance.run_due(force=True)
+    await maintenance.run_due()
+    assert maintenance.queue.reap_calls == 1
+    clock.advance(maintenance.settings.reap_interval_s + 0.1)
+    await maintenance.run_due()
+    assert maintenance.queue.reap_calls == 2
+
+
+async def test_two_workers_creating_the_same_partition_do_not_crash(maintenance_factory, db_probe):
+    """`CREATE TABLE IF NOT EXISTS ... PARTITION OF` не атомарен относительно
+    другого такого же: параллельный вызов получает `DuplicateTableError`
+    вопреки `IF NOT EXISTS`. Обслуживание обязано считать это успехом — иначе
+    второй воркер падает на старте ровно в тот момент, когда их запускают
+    вместе (выкатка, масштабирование)."""
+    await db_probe.drop_partition(date(2026, 9, 1))
+    left, right = await maintenance_factory(), await maintenance_factory()
+    await asyncio.gather(left.run_due(force=True), right.run_due(force=True))
+    assert await db_probe.partition_count(date(2026, 9, 1)) == 1
+
+
+async def test_two_workers_reaping_concurrently_do_not_return_the_same_task_twice(
+    maintenance_factory, db_probe, expired_tasks
+):
+    """Возврат задачи двумя воркерами сразу сжёг бы ей две попытки за один
+    раз и приблизил бы её к `dead` вдвое быстрее заслуженного. Суммарный
+    возврат обязан равняться числу протухших задач, а не их удвоению."""
+    assert len(expired_tasks) > 1  # иначе равенство ниже выполняется само собой
+    left, right = await maintenance_factory(), await maintenance_factory()
+    reports = await asyncio.gather(left.run_due(force=True), right.run_due(force=True))
+    assert sum(r.requeued for r in reports) == len(expired_tasks)
+
+
+async def test_a_dead_task_is_recorded_with_its_last_known_outcome_at_stage_queue(
+    maintenance_factory, db_probe, exhausted_task
+):
+    """Р5 плюс «Интерфейсы»: запись о смерти идёт стадией `QUEUE`, а исход
+    берётся ПОСЛЕДНИЙ ИЗВЕСТНЫЙ, а не выдумывается. Стадия `FETCH` раздула бы
+    вторую публикуемую величину Р9 — «попыток на страницу», она считается по
+    решениям стадии загрузки, — и удвоила бы счёт в доле обобщённых исходов:
+    одна и та же неудачная загрузка попала бы в оба счёта и как отказ
+    загрузки, и как смерть задачи. Выдуманный `unknown_failure`
+    съел бы бюджет метрики обобщённых исходов (порог 1%) на задаче, про
+    которую нам как раз всё известно: пять раз подряд «источник не отвечает».
+
+    Запись делает общая `record_task_death` задачи 4 — своей копии здесь
+    нет, иначе две записи о смерти разъедутся молча."""
+    maintenance = await maintenance_factory()
+    report = await maintenance.run_due(force=True)
+    assert report.dead == 1
+    decision = await db_probe.single_decision_for(exhausted_task.url_normalized)
+    assert decision.stage == "queue"
+    assert decision.outcome == "source_unreachable"
+    assert decision.details["task_status"] == "dead"
+    assert decision.reason
+
+
+async def test_a_task_that_died_without_ever_reporting_an_outcome_is_the_generic_one(
+    maintenance_factory, db_probe, silently_expired_task
+):
+    """Единственный честный `unknown_failure`: `DeadTask.last_outcome is
+    None` — задача умерла по истечении аренды, ни разу не сообщив, что с ней
+    случилось. Такая запись действительно поднимает долю обобщённых исходов,
+    и это правильно: зависший обработчик — ровно тот случай, ради которого
+    метрика заведена."""
+    maintenance = await maintenance_factory()
+    report = await maintenance.run_due(force=True)
+    assert report.dead == 1
+    decision = await db_probe.single_decision_for(silently_expired_task.url_normalized)
+    assert decision.stage == "queue"
+    assert decision.outcome == "unknown_failure"
+
+
+async def test_partitions_older_than_the_retention_horizon_are_detached_and_dropped(
+    maintenance_factory, db_probe
+):
+    """Решение Р2 этапа 0: срок хранения 18 месяцев, удаление отцеплением
+    партиции, а не `DELETE`. Создание партиций без удаления есть рост базы без
+    предела, а журнал ведётся по УВИДЕННЫМ адресам — это самая быстрорастущая
+    таблица системы."""
+    stale = await db_probe.create_partition(months_ago=19)  # возвращает имя партиции
+    await db_probe.create_partition(months_ago=17)
+    report = await (await maintenance_factory()).run_due(force=True)
+    assert report.partitions_dropped == (stale,)
+    assert not await db_probe.partition_exists(months_ago=19)
+    assert await db_probe.partition_exists(months_ago=17)
+
+
+async def test_retention_never_drops_the_partition_that_is_being_written(
+    maintenance_factory, db_probe, journal_write
+):
+    """Отцепить партицию текущего месяца значило бы обрушить запись каждого
+    решения конвейера — то есть остановить обработку целиком, а не потерять
+    журнал. Горизонт считается от часов БД, и текущий месяц в него не
+    попадает ни при каком значении настройки."""
+    maintenance = await maintenance_factory(retention_months=0)
+    await maintenance.run_due(force=True)
+    await journal_write()  # запись за текущий месяц по-прежнему проходит
+    assert await db_probe.partition_exists(months_ago=0)
+
+
+async def test_two_workers_dropping_the_same_partition_do_not_crash(maintenance_factory, db_probe):
+    """Та же гонка, что и при создании, только с другой стороны: проигравший
+    получает `UndefinedTable` на уже отцепленной партиции. Обслуживание не
+    имеет права ронять воркера — оно обслуживание, а не обработка."""
+    await db_probe.create_partition(months_ago=19)
+    left, right = await maintenance_factory(), await maintenance_factory()
+    reports = await asyncio.gather(left.run_due(force=True), right.run_due(force=True))
+    assert sum(len(r.partitions_dropped) for r in reports) == 1

@@ -313,12 +313,22 @@ def pipeline(
     config_snapshot_id: int,
     settings: Settings,
 ) -> Pipeline:
-    # `queue` и `pipeline_session_factory` ОБЯЗАНЫ смотреть на одну и ту же
-    # сессию (см. докстринг `pipeline.py`, ревью Finding 2) — оба выше
-    # построены поверх той же самой фикстуры `session`, так что это
-    # гарантировано здесь же, в месте сборки, а не проверяется Pipeline'ом.
+    # `Pipeline` принимает ФАБРИКУ очереди от сессии (задача 5, шаг 5), и в
+    # проде она строит новую `PostgresTaskQueue` на каждый круг. Здесь фабрика
+    # отдаёт ТУ ЖЕ фикстуру `queue`, и это не обход контракта, а его
+    # выполнение: `pipeline_session_factory` отдаёт одну и ту же сессию теста,
+    # а `queue` построена поверх неё же — то есть очередь и сессия круга
+    # смотрят на одно соединение, чего фабрика и требует. Заодно очередь
+    # остаётся ДОСТИЖИМОЙ для теста: часть проверок подменяет её методы
+    # (`test_a_failure_to_complete_the_task_rolls_back_the_rows_it_wrote`), а
+    # подменять объект, который конвейер создаёт внутри себя, нечем.
     return Pipeline(
-        pipeline_session_factory, queue, blob_store, downloader, config_snapshot_id, settings
+        pipeline_session_factory,
+        lambda _session: queue,
+        blob_store,
+        downloader,
+        config_snapshot_id,
+        settings,
     )
 
 

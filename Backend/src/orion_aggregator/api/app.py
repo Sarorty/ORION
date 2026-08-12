@@ -92,6 +92,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # только журнал. Падение здесь намеренно не проглатывается: без
         # партиции приложение всё равно неработоспособно, и отказ на старте
         # честнее, чем отказ на первой же задаче.
+        #
+        # ТА ЖЕ функция, что и у такта обслуживания воркера (обе сходятся в
+        # `journal.ensure_decision_partitions_around`), а не своя копия: две
+        # копии этой логики разъедутся молча — и разъедутся именно на границе
+        # месяца, когда проверить будет уже нечем. `Maintenance` при этом
+        # HTTP-процессу не нужен целиком: возврат зависших задач, планировщик
+        # обхода и ретенция — работа воркера, а не API.
         async with sessionmaker() as session:
             await ensure_decision_partitions_for_current_and_next_month(session)
             await session.commit()

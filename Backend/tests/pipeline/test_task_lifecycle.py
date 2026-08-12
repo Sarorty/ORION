@@ -125,7 +125,9 @@ async def test_enqueue_source_commits_the_task_before_it_returns(
         async def factory() -> AsyncIterator[AsyncSession]:
             yield writer
 
-        pipeline = Pipeline(factory, queue, blob_store, downloader, snapshot_id, settings)
+        pipeline = Pipeline(
+            factory, lambda _session: queue, blob_store, downloader, snapshot_id, settings
+        )
         task_id = await pipeline.enqueue_source(committed_source)
 
         # `reader` — отдельное соединение и отдельная транзакция: незакоммиченной
