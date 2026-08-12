@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.journal import ConfigSnapshotRegistry
 from orion_aggregator.models.source import Source
@@ -173,10 +174,13 @@ def _make_handler(
 async def http_client(
     http_routes: dict[str, _Route], recorded_requests: list[httpx.Request], settings: Settings
 ) -> AsyncIterator[httpx.AsyncClient]:
+    # Клиент собирается ТОЙ ЖЕ фабрикой, что и в проде
+    # (`fetching.client.make_http_client`), а не своим вызовом конструктора с
+    # своими параметрами: иначе тесты конвейера проверяли бы объект, который
+    # никогда не уходит в сеть, и расхождение параметров прода с тестовыми
+    # осталось бы незамеченным — ровно то, чем стали находки 6.3 и 6.4.
     transport = httpx.MockTransport(_make_handler(http_routes, recorded_requests))
-    async with httpx.AsyncClient(
-        transport=transport, follow_redirects=True, timeout=settings.http_timeout_s
-    ) as client:
+    async with make_http_client(settings, transport=transport) as client:
         yield client
 
 

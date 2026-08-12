@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from orion_aggregator.config import get_settings
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.storage.filesystem import FilesystemBlobStore
 
@@ -31,7 +32,9 @@ async def make_downloader(
 
     def factory(handler: Callable[[httpx.Request], httpx.Response]) -> Downloader:
         transport = httpx.MockTransport(handler)
-        client = httpx.AsyncClient(transport=transport, follow_redirects=True)
+        # Через прод-фабрику, а не своим конструктором: параметры клиента —
+        # часть проверяемого поведения (см. tests/fetching/test_client.py).
+        client = make_http_client(get_settings(), transport=transport)
         clients.append(client)
         return Downloader(client, get_settings(), FilesystemBlobStore(tmp_path))
 
