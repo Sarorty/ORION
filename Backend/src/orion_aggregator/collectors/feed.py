@@ -58,8 +58,23 @@ class FeedCollectionResult:
     skipped: int
 
 
+_DATE_FIELDS_IN_PREFERENCE_ORDER: tuple[str, ...] = ("published_parsed", "updated_parsed")
+"""Порядок предпочтения дат записи (аудит этапа 0, находка 4.6).
+
+`<updated>` — момент ПРАВКИ, `<published>` — момент выхода, поэтому первый
+берётся только за неимением второго: взяв `updated` при наличии `published`,
+мы сообщили бы более поздним этапам, что статья вышла в день последней
+опечатки в ней.
+
+Обратный порядок в самом feedparser и создал дефект: он подставляет
+`published_parsed` вместо отсутствующего `updated_parsed`, но НЕ наоборот, —
+а в Atom обязателен как раз `<updated>`, тогда как `<published>`
+необязателен (так устроены, например, ленты релизов GitHub). Запись такой
+ленты теряла дату целиком, хотя дата в ленте есть."""
+
+
 def _published_at(entry: Any) -> datetime | None:
-    """`published_parsed` — 9-элементный `struct_time`, который feedparser
+    """`*_parsed` — 9-элементный `struct_time`, который feedparser
     уже приводит к UTC при разборе (см. docs/date-parsing.md проекта
     feedparser: «Universal Feed Parser automatically detects and parses
     various date formats ... into a standard Python 9-tuple in UTC»).
@@ -67,8 +82,20 @@ def _published_at(entry: Any) -> datetime | None:
     `time.mktime`/`calendar.timegm`: `time.mktime` интерпретировал бы поля
     в ЛОКАЛЬНОЙ зоне процесса и сдвинул бы момент публикации, а результат
     обязан быть timezone-aware UTC или `None` — никогда наивным (решение 4
-    задачи)."""
-    struct = getattr(entry, "published_parsed", None)
+    задачи).
+
+    Оба поля проверяются через `key in entry`, а не через `getattr`/`.get()`
+    — по той же причине, что и в `_entry_payload` (см. его докстринг):
+    `FeedParserDict.__getitem__` сам подставляет одно поле вместо другого и
+    кидает при этом `DeprecationWarning`. Здесь это не просто шум: подстановка
+    сделала бы обе ветки ниже неразличимыми, и порядок предпочтения
+    (`_DATE_FIELDS_IN_PREFERENCE_ORDER`) перестал бы что-либо значить."""
+    struct = None
+    for field in _DATE_FIELDS_IN_PREFERENCE_ORDER:
+        if field in entry:
+            struct = entry.get(field)
+            if struct is not None:
+                break
     if struct is None:
         return None
     # Индексация по отдельности, а не распаковка `*struct[:6]`: срез
