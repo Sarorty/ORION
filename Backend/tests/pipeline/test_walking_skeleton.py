@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import func, select
 
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
@@ -211,7 +212,7 @@ async def test_an_oversized_entry_point_is_journalled_with_the_specific_outcome(
 
 
 async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outcome(
-    session, pipeline
+    session, pipeline, settings: Settings
 ):
     """Тот же дефект (Finding 1), но на пути `FETCH_PAGE`:
     `Pipeline._process_fetch_page` пишет `result.outcome` не только в
@@ -225,7 +226,15 @@ async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outco
     исходом и пустым `content_sha256`, которую нельзя переписать
     (`upsert` умеет только `DO NOTHING`) и которая навсегда закрывала адрес
     для ворот. Проверка исхода никуда не делась, она переехала в `fetch` и
-    в журнал, где ей и место: полка хранит материал, а не следы неудач."""
+    в журнал, где ей и место: полка хранит материал, а не следы неудач.
+
+    ЧИСЛО СТРОК УТВЕРЖДАЕТСЯ, а не подразумевается. До задачи 4 здесь стоял
+    `scalar_one()` — «ровно одна строка», — и ослабление его до «хотя бы одна»
+    стоило теста: мутация `RESPONSE_TOO_LARGE: OutcomeRouting(False, False)` →
+    `(True, False)` теряет повторы ровно для того исхода, которым этот тест и
+    занят, и с «хотя бы одной» остаётся зелёной (измерено). Число названо через
+    `settings.task_max_attempts`: «сколько попыток» — вопрос к настройке,
+    «каждая попытка оставила строку своего исхода» — к слою загрузок."""
     source = Source(
         name="Oversized Article Source",
         home_url="https://a.example/oversized-article-source/",
@@ -239,16 +248,16 @@ async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outco
     await pipeline.enqueue_source(source)
     await drain(pipeline, session)
 
-    # Строк здесь столько, сколько было попыток: с задачи 4 `response_too_large`
+    # Строк ровно столько, сколько было попыток: с задачи 4 `response_too_large`
     # (группа «взять не удалось») не закрывает задачу, а возвращает её в очередь
-    # до исчерпания попыток. Проверяются ВСЕ строки, а не первая: подмена исхода
-    # на одной из попыток — ровно тот дрейф, ради которого этот тест написан.
+    # до исчерпания попыток. Список, а не множество: множество исходов зелено и
+    # при одной строке, а потеря повторов — ровно та поломка, от которой стоит
+    # эта проверка.
     fetch_rows = await session.execute(
         select(Fetch).where(Fetch.url_normalized == "https://a.example/huge")
     )
     fetches = list(fetch_rows.scalars().all())
-    assert fetches
-    assert {f.outcome for f in fetches} == {"response_too_large"}
+    assert [f.outcome for f in fetches] == ["response_too_large"] * settings.task_max_attempts
     assert all(f.content_sha256 is None for f in fetches)  # ничего не сохранено в хранилище
 
     publication_row = await session.execute(

@@ -428,25 +428,37 @@ async def test_generic_outcome_share_excludes_decisions_outside_window(session, 
     assert share == 0.0
 
 
-async def test_a_dead_task_does_not_inflate_the_generic_outcome_share(session, source):
-    """Та же арифметика для второй приёмочной метрики: `generic_outcome_share`
-    делит обобщённые исходы на решения групп 3-4 БЕЗ фильтра по стадии, и
-    записи стадии QUEUE (по построению — повтор уже посчитанной попытки)
-    исказили бы и числитель, и знаменатель. Порог метрики 1%, запаса на
-    двойной счёт у неё нет.
+async def test_the_death_of_a_task_is_counted_by_the_same_yardstick_as_any_decision(
+    session, source
+):
+    """Стадия `QUEUE` входит в метрику НАРАВНЕ со всеми: фильтра по стадии в
+    `generic_outcome_share` нет, и это решение, а не упущение.
 
-    Исключение — смерть по истечении аренды: там записи о попытке нет вовсе, и
-    обобщённый исход честен («Интерфейсы»). Её считает задача 5, которая и
-    вызывает `reap_expired`.
+    Запись о смерти задачи — решение о материале, и судится оно той же меркой.
+    Метрика спрашивает ровно одно: назвала ли система, что произошло. Спрятать
+    от неё именно ту стадию, где записывается честное «не знаем», значит
+    ослепить её на том единственном случае, ради которого она заведена: задача,
+    пять раз упавшая неназванным исключением, и умирает неназванной.
 
-    Четыре решения стадии загрузки, из них одно обобщённое, дают 0.25. Две
-    записи стадии QUEUE повторяют по одной из них — обобщённую и именованную,
-    ровно как это делает `_record_task_death`, ставя ПОСЛЕДНИЙ ИЗВЕСТНЫЙ исход
-    задачи. Результат численно различает все четыре реализации: фильтр в обоих
-    концах дроби — 0.25, без фильтра вовсе — 2/6, фильтр только в знаменателе
-    — 2/4, фильтр только в числителе — 1/6.
+    Опасение двойного счёта, из-за которого стадия `QUEUE` вообще появилась,
+    относится к ДРУГОЙ величине Р9 — «попыток на страницу», — она считается по
+    решениям стадии загрузки, и наличие отдельной стадии её и защищает (сторож
+    — `tests/pipeline/test_outcome_routing.py::
+    test_the_death_of_a_task_is_recorded_at_the_queue_stage_not_at_fetch`).
+    Прятать стадию `queue` от ВСЕХ метрик разом ради этого не нужно и нельзя.
+
+    Различать два пути смерти (свой `fail()` и сторож аренды) метрике не
+    требуется, и третьей стадии ради этого не заводится: арифметика честна в обе
+    стороны, что и проверяется двумя шагами ниже численно.
+
+    Числа подобраны так, чтобы отличать все четыре реализации фильтра. После
+    шага «названная смерть»: без фильтра 1/4, с фильтром в обоих концах 1/3, с
+    фильтром только в знаменателе 1/3. После шага «неназванная смерть»: без
+    фильтра 2/5, в обоих концах 1/3, только в знаменателе 2/3, только в
+    числителе 1/5. Возврат фильтра краснит уже на первом из двух утверждений.
     """
     journal = DecisionJournal(session, config_snapshot_id=await _snapshot(session))
+    # Попытки: три решения стадии загрузки, из них одно обобщённое.
     await journal.record(
         stage=PipelineStage.FETCH,
         outcome=Outcome.UNKNOWN_FAILURE,
@@ -455,7 +467,7 @@ async def test_a_dead_task_does_not_inflate_the_generic_outcome_share(session, s
         url_normalized="https://a.example/generic",
         source_rules_version=1,
     )
-    for i in range(3):
+    for i in range(2):
         await journal.record(
             stage=PipelineStage.FETCH,
             outcome=Outcome.SOURCE_UNREACHABLE,
@@ -467,23 +479,44 @@ async def test_a_dead_task_does_not_inflate_the_generic_outcome_share(session, s
 
     assert await generic_outcome_share(
         session, since=_WIDE_SINCE, until=_WIDE_UNTIL
-    ) == pytest.approx(0.25)
+    ) == pytest.approx(1 / 3)
 
-    for outcome in (Outcome.UNKNOWN_FAILURE, Outcome.SOURCE_UNREACHABLE):
-        await journal.record(
-            stage=PipelineStage.QUEUE,
-            outcome=outcome,
-            reason="попытки исчерпаны (5 из 5), задача больше не будет выполнена",
-            source_id=source.id,
-            url_normalized=f"https://a.example/dead-{outcome.value}",
-            source_rules_version=1,
-        )
+    # Задача, умершая с НАЗВАННЫМ исходом: одна строка в знаменатель, доля
+    # падает. Так и должно быть — про эту задачу нам всё известно.
+    await journal.record(
+        stage=PipelineStage.QUEUE,
+        outcome=Outcome.SOURCE_UNREACHABLE,
+        reason="попытки исчерпаны (5 из 5), задача больше не будет выполнена",
+        source_id=source.id,
+        url_normalized="https://a.example/dead-named",
+        source_rules_version=1,
+    )
 
     assert await generic_outcome_share(
         session, since=_WIDE_SINCE, until=_WIDE_UNTIL
     ) == pytest.approx(0.25), (
-        "смерть задачи посчитана как ещё одна попытка: та же неудача попала в "
-        "метрику дважды, а запаса на двойной счёт у порога в 1% нет"
+        "смерть с названным исходом не попала в знаменатель: фильтр по стадии "
+        "вернулся, и метрика больше не видит целую стадию решений"
+    )
+
+    # Задача, умершая НЕНАЗВАННОЙ (пять падений с исключением либо смерть по
+    # истечении аренды, где исхода не сообщили ни разу): единица в оба конца.
+    # Это правда, а не искажение: мы действительно не смогли назвать, что
+    # произошло, — и метрика заведена ровно для этого случая.
+    await journal.record(
+        stage=PipelineStage.QUEUE,
+        outcome=Outcome.UNKNOWN_FAILURE,
+        reason="попытки исчерпаны (5 из 5), задача больше не будет выполнена",
+        source_id=source.id,
+        url_normalized="https://a.example/dead-unnamed",
+        source_rules_version=1,
+    )
+
+    assert await generic_outcome_share(
+        session, since=_WIDE_SINCE, until=_WIDE_UNTIL
+    ) == pytest.approx(0.4), (
+        "смерть с обобщённым исходом не подняла долю: метрика ослеплена на том "
+        "единственном случае, ради которого она заведена"
     )
 
 

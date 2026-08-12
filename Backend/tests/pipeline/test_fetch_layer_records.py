@@ -142,6 +142,13 @@ async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(
     устроен, а потому, что повтора не случалось вовсе. Число названо через
     `settings.task_max_attempts`, а не константой: «сколько попыток» — вопрос к
     настройке, а «каждая попытка оставила строку» — к слою загрузок.
+
+    Содержательные поля проверяются У КАЖДОЙ строки, а не у первой из пяти, и
+    это выбор, а не инерция: находка 7.5 в том и состояла, что содержимое
+    строки `fetch` не проверял никто, — а полупроверенный набор строк, где
+    сторожится только первая, воспроизводит ту же слепоту на всех остальных
+    попытках. Каждая попытка — полноценная запись, и требовать от неё меньшего
+    не за что.
     """
     protected = "https://a.example/bot-protected"
     source = Source(
@@ -158,11 +165,12 @@ async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(
 
     rows = await _fetches(session, protected)
     assert [row.outcome for row in rows] == [Outcome.BOT_PROTECTION] * settings.task_max_attempts
-    assert rows[0].content_sha256 is None  # тело не принято — в хранилище ничего нет
-    assert rows[0].status_code == 403
-    assert rows[0].response_headers
-    assert rows[0].elapsed_ms is not None
-    assert rows[0].cascade_step == "plain"
+    # Тело не принято ни на одной попытке — в хранилище ничего нет.
+    assert all(row.content_sha256 is None for row in rows)
+    assert [row.status_code for row in rows] == [403] * settings.task_max_attempts
+    assert all(row.response_headers for row in rows)
+    assert all(row.elapsed_ms is not None for row in rows)
+    assert {row.cascade_step for row in rows} == {"plain"}
 
 
 async def test_a_publication_points_at_the_fetch_that_produced_it(session, pipeline, source):
