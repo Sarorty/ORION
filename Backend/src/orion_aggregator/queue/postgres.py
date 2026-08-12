@@ -237,6 +237,18 @@ _CLAIM_SQL = sa.text(
         WHERE t.status = 'ready'
           AND t.run_after <= clock_timestamp()
           AND t.kind IN :kinds
+          -- Без этой строки задачи без хоста попадают в `all_candidates`
+          -- ДВАЖДЫ: `DISTINCT ON (host)` считает NULL одним значением и
+          -- добавляет одну из них поверх `null_host_candidates`. Сегодня это
+          -- ничего не ломает — планировщик схлопывает дубль на `UPDATE ...
+          -- FROM locked`, и `claim()` возвращает те же задачи (проверено
+          -- прогоном на PG 17: дубль виден прямым запросом к CTE, но на
+          -- результат claim() не влияет ни при какой форме пачки). Именно
+          -- поэтому строку нельзя снимать: она держит инвариант «в
+          -- `all_candidates` каждая задача ровно один раз», а его сохранность
+          -- сейчас обеспечивает не она, а форма плана, которая не обязана
+          -- остаться прежней. Юнит-теста на это нет и быть не может по той же
+          -- причине: снаружи разницы не видно.
           AND t.host IS NOT NULL
           AND (hg.next_allowed_at IS NULL OR hg.next_allowed_at <= clock_timestamp())
         ORDER BY t.host, t.priority DESC, t.run_after ASC
