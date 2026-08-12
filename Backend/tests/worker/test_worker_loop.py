@@ -3,7 +3,7 @@
 
 import asyncio
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
@@ -186,7 +186,7 @@ async def test_a_long_task_keeps_its_lease_only_while_it_is_renewed(
     runner = asyncio.create_task(worker.run(max_rounds=1))
     await asyncio.sleep(2.0)
     assert await db_probe.count_tasks(status=TaskStatus.RUNNING) == 1
-    reaped = await queue_on_own_session.reap_expired(datetime.now(UTC))
+    reaped = await queue_on_own_session.reap_expired()
     assert reaped.requeued == expected_requeued
     await runner
 

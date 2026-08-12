@@ -246,8 +246,14 @@ class Maintenance:
     async def _reap(self, session: AsyncSession) -> tuple[int, int]:
         """Возврат зависших задач и запись о смерти тех, у кого кончились
         попытки. Смерть пишет `pipeline.record_task_death` — см. докстринг
-        модуля."""
-        result = await self._queue_factory(session).reap_expired(datetime.now(UTC))
+        модуля.
+
+        Момент истечения аренды НЕ передаётся: `lease_until` назначил сервер, и
+        сравнивать его с `datetime.now(UTC)` этого процесса значило бы мерить
+        двумя часами (см. `queue.postgres.PostgresTaskQueue.reap_expired`).
+        Процесс, чьи часы ушли вперёд, забирал бы у живого воркера задачу с
+        ещё не истёкшей арендой."""
+        result = await self._queue_factory(session).reap_expired()
         if result.dead:
             journal = DecisionJournal(session, self._config_snapshot_id)
             for dead_task in result.dead:
@@ -273,6 +279,22 @@ class Maintenance:
         источник взят этим тактом и его срок продвинут, а различает эти два
         случая `ScheduledCrawl.task_id` — знание планировщика, которое такту
         обслуживания не принадлежит (у него на руках `Sequence[object]`).
+
+        `now` ЗДЕСЬ ОСТАЁТСЯ ЧАСАМИ ПРОЦЕССА, и это названный, а не
+        просмотренный путь. Он той же природы, что вылеченный дефект срока
+        задачи: `sources.next_crawl_at` назначает сервер (`clock_timestamp() +
+        interval` в `SourceRepository._CLAIM_DUE_SQL`), а сравнивается он
+        здесь с меткой процесса. Разница в цене. У задачи срок измеряется
+        миллисекундами от постановки до захвата, и рассинхронизация в 40 мс
+        задерживала КАЖДУЮ задачу либо выдавала повтор раньше его задержки; у
+        источника срок измеряется часами (`crawl_interval_s`), и та же
+        рассинхронизация сдвигает обход на свою величину, ничего не ломая:
+        рано взятый источник всё равно упирается в ворота хоста (часы
+        сервера), поздно взятый берётся следующим тактом, а само отставание
+        измеримо — оно уезжает в `overdue_s`, который считает сервер. Второе:
+        `now` тут не только предикат, но и `scheduled_at` в payload задачи, —
+        сделать его серверным значит либо развести две метки, либо ходить за
+        временем в базу отдельным запросом.
         """
         assert self._scheduler is not None
         scheduled = await self._scheduler.schedule_due(

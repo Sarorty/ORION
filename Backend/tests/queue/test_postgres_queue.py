@@ -342,7 +342,7 @@ async def test_expired_lease_returns_the_task_to_ready(session, source):
         )
     )
     await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
-    assert (await q.reap_expired(datetime.now(UTC))).requeued == 1
+    assert (await q.reap_expired()).requeued == 1
     # Возврат по аренде теперь откладывает задачу растущей задержкой (Р3), и
     # без отматывания срока второй claim() не нашёл бы её вовсе. Тест — про
     # то, что задача ВЕРНУЛАСЬ в очередь и сохранила счётчик попыток; саму
@@ -1530,7 +1530,7 @@ async def test_reap_clears_the_lease_and_leaves_alone_a_task_that_is_not_running
     )
     await session.flush()
 
-    assert (await q.reap_expired(datetime.now(UTC))).requeued == 1
+    assert (await q.reap_expired()).requeued == 1
 
     abandoned = await session.get(Task, abandoned_id, populate_existing=True)
     assert abandoned is not None
@@ -1582,7 +1582,7 @@ async def test_reap_kills_a_task_that_has_exhausted_its_attempts(session, source
         ).tasks
         assert [c.id for c in claimed] == [task_id]
         assert claimed[0].attempts == attempt
-        await q.reap_expired(datetime.now(UTC))
+        await q.reap_expired()
 
     task = await session.get(Task, task_id, populate_existing=True)
     assert task is not None
@@ -1619,7 +1619,7 @@ async def test_extend_lease_does_not_revive_a_task_the_reaper_took_back(session,
         )
     )
     await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
-    assert (await q.reap_expired(datetime.now(UTC))).requeued == 1
+    assert (await q.reap_expired()).requeued == 1
 
     assert await q.extend_lease(task_id, "w1", timedelta(minutes=5)) is False
 
@@ -1897,7 +1897,7 @@ async def _hand_the_task_over_to_a_new_owner(
         )
     )
     await q.claim("A", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
-    assert (await q.reap_expired(datetime.now(UTC))).requeued == 1
+    assert (await q.reap_expired()).requeued == 1
     await _reopen_after_the_reaper(session, task_id)
     taken_by_b = (
         await q.claim("B", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
@@ -2032,7 +2032,7 @@ async def test_a_task_returned_by_the_reaper_is_not_claimable_at_once(session, s
     await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=-1))
 
     before = await _clock(session)
-    assert (await q.reap_expired(datetime.now(UTC))).requeued == 1
+    assert (await q.reap_expired()).requeued == 1
 
     assert (
         await q.claim("w2", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
@@ -2092,7 +2092,7 @@ async def test_the_reaper_and_fail_apply_the_same_backoff(session, source, attem
     await session.flush()
 
     before = await _clock(session)
-    result = await q.reap_expired(datetime.now(UTC))
+    result = await q.reap_expired()
 
     assert (result.requeued, result.dead) == (1, [])
     row = await session.get(Task, task_id, populate_existing=True)
@@ -2142,7 +2142,7 @@ async def test_the_reaper_reports_the_tasks_it_buried(session, source):
     )
     await session.flush()
 
-    result = await q.reap_expired(datetime.now(UTC))
+    result = await q.reap_expired()
 
     assert result.requeued == 0
     assert len(result.dead) == 1
@@ -2186,7 +2186,7 @@ async def test_a_task_that_died_without_ever_reporting_has_no_last_outcome(sessi
         assert [c.id for c in claimed] == [task_id]
         assert claimed[0].attempts == attempt
         # `fail()` не вызывается ни разу: задача каждый раз просто повисает.
-        reaped = await q.reap_expired(datetime.now(UTC))
+        reaped = await q.reap_expired()
 
     assert reaped is not None
     assert reaped.requeued == 0
@@ -2226,7 +2226,7 @@ async def test_the_reaper_does_not_defer_a_task_it_buried(session, source):
     )
     await session.flush()
 
-    result = await q.reap_expired(datetime.now(UTC))
+    result = await q.reap_expired()
 
     assert [d.id for d in result.dead] == [task_id]
     row = await session.get(Task, task_id, populate_existing=True)
@@ -2268,7 +2268,7 @@ async def test_the_reaper_still_leaves_the_host_gate_alone(session, source):
     )
     await session.flush()
 
-    assert (await q.reap_expired(datetime.now(UTC))).requeued == 1
+    assert (await q.reap_expired()).requeued == 1
 
     gate = await session.get(HostGate, host, populate_existing=True)
     assert gate is not None
@@ -2733,7 +2733,7 @@ async def test_the_queue_takes_the_raw_address_from_its_own_column_not_from_payl
     )
     await session.flush()
 
-    reaped = await q.reap_expired(datetime.now(UTC))
+    reaped = await q.reap_expired()
 
     assert [d.id for d in reaped.dead] == [task_id]
     assert reaped.dead[0].url_raw == raw, (

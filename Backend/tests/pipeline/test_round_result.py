@@ -234,7 +234,7 @@ async def test_a_failure_refused_because_the_task_was_already_buried_is_not_sett
                 lease_until=datetime.now(UTC) - timedelta(hours=1),
             )
         )
-        reaped = await queue.reap_expired(datetime.now(UTC))
+        reaped = await queue.reap_expired()
         assert [d.id for d in reaped.dead] == [task_id], (
             "сцена не построена: такт обслуживания задачу не похоронил, и "
             "отвергать `fail()` очереди не за что"

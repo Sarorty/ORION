@@ -485,7 +485,7 @@ class _CommittingQueue:
         self._session_factory = session_factory
         self._settings = settings
 
-    async def reap_expired(self, now: datetime) -> ReapResult:
+    async def reap_expired(self, now: datetime | None = None) -> ReapResult:
         async with self._session_factory() as session:
             result = await PostgresTaskQueue(session, self._settings).reap_expired(now)
             await session.commit()
@@ -690,7 +690,7 @@ class _CountingQueue:
         self._session = session
         return self
 
-    async def reap_expired(self, now: datetime) -> ReapResult:
+    async def reap_expired(self, now: datetime | None = None) -> ReapResult:
         self.reap_calls += 1
         assert self._session is not None
         return await PostgresTaskQueue(self._session, self._settings).reap_expired(now)
@@ -701,7 +701,7 @@ class _FailingQueue:
     уборки берут строки в разном порядке и получают взаимоблокировку. Отказ
     сторожа аренды — не гипотеза, а штатное событие на нескольких воркерах."""
 
-    async def reap_expired(self, now: datetime) -> ReapResult:
+    async def reap_expired(self, now: datetime | None = None) -> ReapResult:
         raise RuntimeError("симулированная взаимоблокировка двух сторожей аренды")
 
 

@@ -154,10 +154,39 @@ class Task(Base):
     host: Mapped[str | None] = mapped_column(nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     priority: Mapped[int] = mapped_column(nullable=False, default=0)
+    # СРОК СТАВЯТ ТЕ ЖЕ ЧАСЫ, ПО КОТОРЫМ ЕГО ПОТОМ СВЕРЯЮТ, — часы базы.
+    # До этой ревизии здесь стояло Python-умолчание (`dt.datetime.now(dt.UTC)`),
+    # то есть часы ПРОЦЕССА, а предикат выдачи (`run_after <=
+    # clock_timestamp()` в `queue/postgres._CLAIM_SQL`, там же в `locked`, и
+    # `GREATEST(run_after, ...)` в `_NEXT_READY_SQL`) сравнивает эту метку с
+    # часами СЕРВЕРА. Разница двух часов — не настройка, а данность: измерено
+    # прямым соединением с поправкой на круговорот (минимальный RTT 0.43 мс) —
+    # хост опережает контейнер PostgreSQL на +0.76 ± 0.21 мс, то есть на
+    # величину, сравнимую со временем между постановкой и захватом. Поэтому
+    # задача, поставленная «сейчас», не готова СЕЙЧАС. Отпечаток — мигающие
+    # `test_different_hosts_are_claimed_together` и
+    # `test_null_host_tasks_are_not_limited_to_one_per_claim` (`assert 1 == 2`),
+    # трижды за ветку списанные на нагрузку. Величина расхождения при этом не
+    # наша: она гуляет сама по себе, и в проде, где воркер и база — разные
+    # машины, та же рассинхронизация в другую сторону выдаёт задачу РАНЬШЕ
+    # назначенного срока, обходя растущую задержку повтора (Р3).
+    #
+    # `clock_timestamp()`, а не `now()`: `now()` неподвижен внутри транзакции,
+    # и все задачи, поставленные одной транзакцией (пачка адресов с одного
+    # листинга, весь круг конвейера, весь тест целиком), получили бы ОДИН срок
+    # — момент её начала. Это и неправда про «когда задача стала готова», и
+    # ничья в `ORDER BY priority DESC, run_after ASC`, разрешаемая
+    # произвольно. Тот же выбор и по той же причине сделан для `updated_at`
+    # ниже.
+    #
+    # Умолчание СЕРВЕРНОЕ (`server_default`), а не Python-овское с
+    # `sa.func.clock_timestamp()` в качестве значения: серверное живёт в DDL и
+    # потому накрывает ЛЮБУЮ вставку — ORM-путь, `INSERT` из миграции, ручной
+    # `INSERT` из psql, — а не только те, что прошли через SQLAlchemy.
     run_after: Mapped[dt.datetime] = mapped_column(
         sa.DateTime(timezone=True),
         nullable=False,
-        default=lambda: dt.datetime.now(dt.UTC),
+        server_default=sa.func.clock_timestamp(),
     )
     claimed_at: Mapped[dt.datetime | None] = mapped_column(
         sa.DateTime(timezone=True), nullable=True
