@@ -6,15 +6,21 @@
 денормализация `outcome_group`, от которой зависят запросы `metrics.py`.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 
-from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
+from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
 from orion_aggregator.domain.source_state import SourceType
-from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal, PipelineStage
+from orion_aggregator.journal import (
+    ConfigSnapshotRegistry,
+    DecisionJournal,
+    PipelineStage,
+    ensure_decision_partition,
+)
 from orion_aggregator.metrics import generic_outcome_share, outcome_breakdown, refetch_ratio
+from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.source import Source
 
@@ -44,6 +50,28 @@ async def source(session) -> Source:
 
 async def _snapshot(session) -> int:
     return await ConfigSnapshotRegistry(session).ensure({"v": 1})
+
+
+def _decision_at(
+    decided_at: datetime, outcome: Outcome, *, config_snapshot_id: int, source: Source
+) -> Decision:
+    """Решение с ЗАДАННЫМ `decided_at` — прямой вставкой строки, а не через
+    `DecisionJournal.record`: журнал намеренно не принимает `decided_at`
+    (он всегда server-side `now()`), а проверить границу окна можно только на
+    метках, выбранных тестом. `outcome_group` заполняется тем же `group_of`,
+    которым его заполняет журнал, — денормализация, на которой стоят запросы
+    `metrics.py`, остаётся согласованной с `outcome`."""
+    return Decision(
+        decided_at=decided_at,
+        stage=PipelineStage.CLASSIFY,
+        outcome=outcome,
+        outcome_group=group_of(outcome),
+        reason=f"решение на границе окна: {outcome.value}",
+        source_id=source.id,
+        url_normalized=f"https://a.example/boundary/{outcome.value}",
+        config_snapshot_id=config_snapshot_id,
+        source_rules_version=1,
+    )
 
 
 # --- refetch_ratio ---------------------------------------------------------
@@ -346,3 +374,44 @@ async def test_outcome_breakdown_omits_groups_with_no_rows(session, source):
     assert OutcomeGroup.NOT_MATERIAL not in breakdown
     assert OutcomeGroup.FETCH_FAILED not in breakdown
     assert OutcomeGroup.EXTRACT_FAILED not in breakdown
+
+
+async def test_outcome_breakdown_window_is_half_open(session, source):
+    """Решение ровно в `since` входит в окно, решение ровно в `until` — нет.
+
+    По образцу `test_refetch_ratio_window_is_half_open` — у двух соседних
+    метрик оконный тест был, у этой не было ни одного: оба её теста звали
+    метрику столетним окном (2000-01-01 … 2100-01-01), а третий утверждал
+    `== {}` на пустой базе. Фильтр окна поэтому не сторожил никто — удаление
+    `.where(decided_at >= since, decided_at < until)` оставляло прогон
+    зелёным целиком.
+
+    Два решения взяты из РАЗНЫХ групп, поэтому результат численно различает
+    три возможных исхода: если посчитаны обе строки — в словаре два ключа,
+    TAKEN и NOT_MATERIAL; если ни одной — пустой словарь; и только при верной
+    полуоткрытой границе (`since` включена, `until` — нет) остаётся ровно
+    один ключ TAKEN с одним `accepted`.
+    """
+    since = datetime(2026, 3, 1, tzinfo=UTC)
+    until = datetime(2026, 3, 2, tzinfo=UTC)
+    # `decision` партиционирована помесячно, а миграция 0004 создаёт партиции
+    # только на текущий и следующий месяц — под выбранные тестом метки
+    # партиция-дом нужна своя, иначе вставка падает с «no partition of
+    # relation "decision" found for row».
+    await ensure_decision_partition(session, date(2026, 3, 1))
+    config_snapshot_id = await _snapshot(session)
+    session.add_all(
+        [
+            _decision_at(
+                since, Outcome.ACCEPTED, config_snapshot_id=config_snapshot_id, source=source
+            ),
+            _decision_at(
+                until, Outcome.OFF_TOPIC, config_snapshot_id=config_snapshot_id, source=source
+            ),
+        ]
+    )
+    await session.flush()
+
+    breakdown = await outcome_breakdown(session, since=since, until=until)
+
+    assert breakdown == {OutcomeGroup.TAKEN: {Outcome.ACCEPTED: 1}}
