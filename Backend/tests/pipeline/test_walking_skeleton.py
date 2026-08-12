@@ -85,6 +85,33 @@ async def test_a_publication_points_at_the_raw_item_it_came_from(session, pipeli
         assert raw_items[publication.raw_item_id].url_normalized == publication.url_normalized
 
 
+async def test_the_raw_item_keeps_the_payload_of_the_feed_entry_it_came_from(
+    session, pipeline, source
+):
+    """`RawItem.payload` — вход для переизвлечения на этапах 1-2, и другого
+    источника этих данных не будет: лента отдаёт запись один раз, а сама
+    страница заголовка, аннотации и даты ленты не содержит.
+
+    Схема этому не мешает: `payload` объявлен с `default=dict`, поэтому пустой
+    словарь проходит молча и остаётся пустым навсегда. `tests/models` проверяет
+    ORM-round-trip словаря, который тест сам и составил; сюда payload попадает
+    из настоящего разбора ленты — то есть проверяется, что конвейер вообще
+    доносит его от `collect_feed` до строки сырья.
+    """
+    await pipeline.enqueue_source(source)
+    while await pipeline.run_once("w1"):
+        pass
+
+    raw_items = list((await session.execute(select(RawItem))).scalars().all())
+    assert raw_items  # непусто — иначе цикл ниже проходит вакуумно
+    for item in raw_items:
+        assert item.payload, f"пустой payload у записи сырья {item.url_normalized}"
+        # `link` и `title` есть у КАЖДОЙ записи фикстуры `unit42_feed.xml` —
+        # именно те поля, ради которых сырьё и хранится.
+        assert {"link", "title"} <= set(item.payload)
+        assert item.payload["title"].strip()
+
+
 async def test_every_step_writes_a_typed_outcome_to_the_journal(session, pipeline, source):
     """Урок предшественника (журнал §Context, п.1): единственное сообщение
     «не удалось определить дату» встретилось 3165 раз и скрывало под собой
@@ -110,8 +137,19 @@ async def test_every_step_writes_a_typed_outcome_to_the_journal(session, pipelin
     decisions = await _all_decisions(session)
     assert decisions  # непусто — иначе проверка ниже проходит вакуумно
     assert {d.stage for d in decisions} >= {"collect", "gate", "fetch"}
-    assert all(d.reason for d in decisions)
     assert not any(d.outcome == "unknown_failure" for d in decisions)
+
+    # Проверка непустоты причины была бы вакуумной: `DecisionJournal.record`
+    # бросает `ValueError` на пустой и пробельной строке, поэтому непустая
+    # причина гарантирована по построению, а не типизацией. Урок
+    # предшественника был другой: ОДНА И ТА ЖЕ фраза стояла у четырёх разных
+    # состояний. Значит и сторожить надо это — одна причина не имеет права
+    # покрывать две разные пары (стадия, исход).
+    states_by_reason: dict[str, set[tuple[str, str]]] = {}
+    for decision in decisions:
+        states_by_reason.setdefault(decision.reason, set()).add((decision.stage, decision.outcome))
+    ambiguous = {reason: states for reason, states in states_by_reason.items() if len(states) > 1}
+    assert ambiguous == {}, f"одна причина скрывает несколько состояний: {ambiguous}"
 
 
 async def test_downloader_rejects_a_not_found_page_served_with_status_200(downloader):

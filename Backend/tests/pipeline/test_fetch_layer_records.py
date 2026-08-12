@@ -35,6 +35,7 @@ from sqlalchemy import select
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.fetch import Fetch
+from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
 
 from .conftest import _load_fixture, _Route
@@ -144,6 +145,36 @@ async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(session, pi
     assert rows[0].response_headers
     assert rows[0].elapsed_ms is not None
     assert rows[0].cascade_step == "plain"
+
+
+async def test_a_publication_points_at_the_fetch_that_produced_it(session, pipeline, source):
+    """`Publication.fetch_id` — единственная связь публикации с её
+    происхождением: каким запросом, с каким кодом ответа и какими заголовками
+    получено то, что лежит на полке.
+
+    Колонка и FK заведены, а в рабочем конвейере ссылка не проверялась нигде —
+    ровно та же болезнь, что была у `raw_item_id` (аудит этапа 0, находка 6.2),
+    и с тем же следствием: связь можно перестать проставлять, и набор остаётся
+    зелёным. Восстановить её постфактум по совпадению `url_normalized` нельзя —
+    строк `fetch` на один адрес со временем становится несколько (повторные
+    обходы, неудачные попытки, условный GET этапа 1), и «та самая» среди них не
+    определяется ничем.
+
+    Проверяется не только сам факт ссылки, но и её содержательность: сумма тела
+    в строке загрузки и на полке — одна и та же, то есть публикация ссылается на
+    ТУ загрузку, из которой выросла, а не на любую строку подходящего типа.
+    """
+    await _crawl(pipeline, source)
+
+    publications = list((await session.execute(select(Publication))).scalars().all())
+    assert publications  # непусто — иначе цикл ниже проходит вакуумно
+    for publication in publications:
+        assert publication.fetch_id is not None
+        fetch = await session.get(Fetch, publication.fetch_id)
+        assert fetch is not None
+        assert fetch.url_normalized == publication.url_normalized
+        assert fetch.content_sha256 == publication.content_sha256
+        assert fetch.outcome == publication.outcome
 
 
 async def test_both_stages_keep_the_headers_elapsed_and_cascade_step(session, pipeline, source):
