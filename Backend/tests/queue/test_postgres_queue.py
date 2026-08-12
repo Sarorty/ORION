@@ -18,6 +18,7 @@ from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
+from orion_aggregator.pipeline import _task_url_raw
 from orion_aggregator.queue.postgres import PostgresTaskQueue, backoff_for_attempt
 from orion_aggregator.queue.protocol import (
     ClaimedTask,
@@ -2265,3 +2266,224 @@ async def test_the_reaper_still_leaves_the_host_gate_alone(session, source):
         f"ворота хоста откачены на {gate.next_allowed_at}: пауза, назначенная после "
         "рейт-лимита, снята реанимацией нашей же зависшей задачи"
     )
+
+
+# Пары «payload -> ожидаемый исходный адрес» для сверки двух копий разбора
+# (см. `test_the_queue_and_the_pipeline_read_the_same_raw_url`). Ожидание
+# задано ЛИТЕРАЛОМ, а не вычислено любой из копий: тест, сравнивающий копии
+# только друг с другом, зеленеет и когда обе врут одинаково.
+_URL_NORMALIZED_OF_THE_SEAM = "https://seam.example/article"
+_RAW_URL_CASES: list[tuple[str, dict[str, object], str]] = [
+    (
+        "обход листинга",
+        {"entry_point_url": "https://seam.example/feed/"},
+        "https://seam.example/feed/",
+    ),
+    (
+        "загрузка страницы",
+        {"url_raw": "https://seam.example/article/?utm=1"},
+        "https://seam.example/article/?utm=1",
+    ),
+    # Порядок ключей: обе копии обязаны предпочесть `entry_point_url`.
+    (
+        "оба ключа сразу",
+        {
+            "entry_point_url": "https://seam.example/feed/",
+            "url_raw": "https://seam.example/article/",
+        },
+        "https://seam.example/feed/",
+    ),
+    # Пустая строка — НЕ адрес. Ровно здесь `COALESCE` без `NULLIF` расходился
+    # с Python-копией: SQL отдавал `''`, Python проваливался дальше.
+    ("пустой url_raw", {"url_raw": ""}, _URL_NORMALIZED_OF_THE_SEAM),
+    (
+        "пустой entry_point_url поверх непустого url_raw",
+        {"entry_point_url": "", "url_raw": "https://seam.example/article/"},
+        "https://seam.example/article/",
+    ),
+    ("пустой payload", {}, _URL_NORMALIZED_OF_THE_SEAM),
+    ("явный null", {"entry_point_url": None}, _URL_NORMALIZED_OF_THE_SEAM),
+    # Значение не-строкового типа — тоже не адрес. Здесь копии расходились
+    # вторым способом: `0` в Python ложен, а его текст `'0'` в SQL истинен.
+    ("нуль вместо адреса", {"url_raw": 0}, _URL_NORMALIZED_OF_THE_SEAM),
+    (
+        "false вместо адреса поверх непустого url_raw",
+        {"entry_point_url": False, "url_raw": "https://seam.example/article/"},
+        "https://seam.example/article/",
+    ),
+    ("пустой список вместо адреса", {"url_raw": []}, _URL_NORMALIZED_OF_THE_SEAM),
+]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [(payload, expected) for _, payload, expected in _RAW_URL_CASES],
+    ids=[name for name, _, _ in _RAW_URL_CASES],
+)
+async def test_the_queue_and_the_pipeline_read_the_same_raw_url(session, source, payload, expected):
+    """Исходный адрес задачи разбирается ДВУМЯ копиями — Python
+    (`pipeline._task_url_raw`, построчный путь записи об отказе) и SQL
+    (`queue.postgres._TASK_URL_RAW_SQL`, пакетный путь сторожа аренды), — по
+    той же причине, по которой уже раздвоены `_ATTEMPTS_EXHAUSTED_SQL` и
+    формула задержки: пакетный `UPDATE` не может вызвать Python на строку.
+
+    Раз копии две, их парность обязана быть закреплена прогоном, а не
+    комментарием. Цена расхождения конкретная и ближайшая: `DeadTask.url_raw`
+    уезжает в журнал решений задачей 4, и на первой же задаче, где копии
+    отвечают по-разному, очередь запишет в журнал один адрес, а конвейер той
+    же задачи — другой. Молча.
+
+    Оба измеренных расхождения закреплены отдельными случаями: обратный
+    порядок ключей и пустая строка, которую `COALESCE` без `NULLIF` считает
+    значением. Ожидаемый ответ задан литералом, а не вычислен одной из копий:
+    иначе тест остался бы зелёным, когда обе копии врут одинаково.
+    """
+    q = PostgresTaskQueue(session)
+    settings = get_settings()
+    task_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=_URL_NORMALIZED_OF_THE_SEAM,
+            host=None,
+            payload=payload,
+        )
+    )
+    await session.execute(
+        sa.update(Task)
+        .where(Task.id == task_id)
+        .values(
+            status=TaskStatus.RUNNING.value,
+            worker_id="w1",
+            attempts=settings.task_max_attempts,
+            claimed_at=datetime.now(UTC),
+            lease_until=datetime.now(UTC) - timedelta(hours=1),
+        )
+    )
+    await session.flush()
+
+    # SQL-копия — через тот единственный путь, по которому она и работает.
+    reaped = await q.reap_expired(datetime.now(UTC))
+    assert len(reaped.dead) == 1
+    from_the_queue = reaped.dead[0].url_raw
+
+    # Python-копия — на том же payload и том же нормализованном адресе.
+    from_the_pipeline = _task_url_raw(
+        ClaimedTask(
+            id=task_id,
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=_URL_NORMALIZED_OF_THE_SEAM,
+            host=None,
+            payload=payload,
+            attempts=settings.task_max_attempts,
+            lease_until=datetime.now(UTC),
+        )
+    )
+
+    assert from_the_queue == expected, "SQL-копия разбора прочитала не тот адрес"
+    assert from_the_pipeline == expected, "Python-копия разбора прочитала не тот адрес"
+    assert from_the_queue == from_the_pipeline, (
+        f"копии разбора разъехались на payload {payload}: очередь читает "
+        f"{from_the_queue!r}, конвейер — {from_the_pipeline!r}, и в журнал "
+        "решений уедут два разных адреса одной задачи"
+    )
+
+
+async def test_fail_reads_the_owner_under_a_lock_not_from_its_snapshot(session_factory, source_id):
+    """Сверка владельца в `fail()` — на ДВУХ реальных соединениях, а не внутри
+    одной сессии в savepoint'е.
+
+    Остальные тесты владельца строят сцену в одной сессии, и там «прочитали
+    статус и владельца под `FOR UPDATE`» неотличимо от «прочитали их из своего
+    снапшота»: конкурента, который меняет строку между двумя операторами
+    `fail()`, в одной сессии просто нет. То, что окно между чтением и записью
+    закрыто блокировкой, до этого теста оставалось РАССУЖДЕНИЕМ о механике
+    PostgreSQL — ровно тем сортом утверждения, которое этот модуль уже дважды
+    ловил на неверности (см. докстринг модуля про EvalPlanQual и про дубль
+    предиката ворот).
+
+    Гонка здесь детерминированная, а не вероятностная — тем же приёмом, что и
+    в `test_a_gate_closed_under_a_running_claim_is_not_rolled_back_by_it`:
+    соседняя транзакция ДЕРЖИТ строку задачи незакоммиченной, поэтому `fail()`
+    воркера A обязан на ней встать. Пока он стоит, для его снапшота владельцем
+    всё ещё числится A. Отпускаем соседа ровно тогда, когда `fail()` уже внутри
+    окна, — и ответ обязан быть посчитан по НОВОЙ, закоммиченной версии строки:
+    `recorded is False`, задача не наша.
+
+    Сосед меняет владельца прямым `UPDATE`, а не парой «reap + claim»: тесту
+    нужна ровно одна вещь — чтобы строка сменила владельца в ДРУГОЙ
+    транзакции, — а путь, которым она его сменила, к предмету проверки
+    отношения не имеет и стоил бы отдельной сцены с отматыванием срока.
+    """
+    setup = session_factory()
+    worker = session_factory()
+    rival = session_factory()
+    task_id: uuid.UUID | None = None
+    fail_task: asyncio.Task[object] | None = None
+    try:
+        q_setup = PostgresTaskQueue(setup)
+        task_id = await q_setup.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=source_id,
+                url_normalized="https://two-connections.example/x",
+                host=None,
+                payload={},
+            )
+        )
+        await setup.commit()
+
+        claimed = (
+            await PostgresTaskQueue(worker).claim(
+                "A", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60)
+            )
+        ).tasks
+        assert [c.id for c in claimed] == [task_id]
+        await worker.commit()
+
+        # Сосед перехватывает задачу и НЕ коммитит: строка заперта, но для
+        # чужого снапшота владельцем по-прежнему числится A.
+        await rival.execute(sa.update(Task).where(Task.id == task_id).values(worker_id="B"))
+
+        fail_task = asyncio.create_task(
+            PostgresTaskQueue(worker).fail(task_id, "A", Outcome.TIMEOUT, retry_after=None)
+        )
+        await asyncio.sleep(0.3)
+        assert not fail_task.done(), (
+            "fail() не встал на заблокированной строке, то есть читал владельца "
+            "из своего снапшота: гоночного окна не было, тест ничего не проверил"
+        )
+
+        await rival.commit()
+        result = await asyncio.wait_for(fail_task, timeout=10)
+        await worker.commit()
+
+        assert result.recorded is False, (
+            "fail() записал отказ в задачу, которую перехватили, пока он ждал "
+            "блокировки: между чтением и обновлением осталось окно"
+        )
+        assert result.status is TaskStatus.RUNNING
+
+        check = await worker.execute(
+            sa.text("SELECT status, worker_id, last_outcome FROM task WHERE id = :id"),
+            {"id": task_id},
+        )
+        row = check.one()
+        assert row.status == TaskStatus.RUNNING.value
+        assert row.worker_id == "B", "чужой отказ снял с задачи её нынешнего владельца"
+        assert row.last_outcome is None
+    finally:
+        # Провалившийся ассерт оставляет fail() висеть на блокировке, которую
+        # уже некому отпустить: снимаем его до того, как закрывать сессии.
+        if fail_task is not None and not fail_task.done():
+            fail_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await fail_task
+        for s in (rival, worker):
+            await s.rollback()
+        if task_id is not None:
+            await setup.execute(sa.delete(Task).where(Task.id == task_id))
+            await setup.commit()
+        for s in (setup, worker, rival):
+            await s.close()

@@ -24,6 +24,21 @@ _ARTICLE_MARKER = b"<article>"
 `unit42_feed.xml`. То есть отравлена ровно стадия FETCH_PAGE, а обход ленты
 проходит как обычно — иначе первый круг теста не состоялся бы вовсе."""
 
+_FEED_MARKER = b"<subtitle>"
+"""Зеркало `_ARTICLE_MARKER`: этот маркер есть в ленте `unit42_feed.xml` и
+отсутствует в статьях. Отравляет стадию COLLECT_LIST, то есть САМУЮ ПЕРВУЮ
+задачу источника, — тестам ниже нужен круг, который падает сразу, без
+предварительного обхода ленты и без ожидания ворот хоста."""
+
+
+async def _the_collect_task(session) -> Task:
+    rows = await session.execute(
+        select(Task)
+        .where(Task.kind == TaskKind.COLLECT_LIST)
+        .execution_options(populate_existing=True)
+    )
+    return rows.scalar_one()
+
 
 async def test_the_pipeline_fixture_runs_at_the_production_host_interval(settings: Settings):
     """СТОРОЖ на саму фикстуру. Этап 0 обнулял `default_host_interval_ms`, и
@@ -150,6 +165,94 @@ async def test_a_completion_refused_by_the_queue_does_not_count_as_settled(
     task = collected.scalar_one()
     assert task.status == TaskStatus.RUNNING, "чужая задача закрыта нашим завершением"
     assert task.worker_id == "w2"
+
+
+async def test_a_death_the_round_itself_recorded_counts_as_settled(
+    session, pipeline, source, queue, blob_store, settings: Settings
+):
+    """Первая половина пары про `settled`: смерть задачи, записанную СВОИМ
+    `fail()`, круг обязан засчитать. Без этой половины реализация «никогда не
+    считать смерть» прошла бы парный тест ниже, ничего не сломав.
+
+    Предел попыток занижен не настройкой, а состоянием самой задачи: круг
+    доводит `attempts` до предела своим `claim()`, и первый же отказ хоронит
+    задачу — без пяти кругов на растущей задержке.
+    """
+    assert settings.task_max_attempts > 0, (
+        "тест о смерти по исчерпании попыток вакуумен при нулевом пределе попыток"
+    )
+    blob_store.poison_marker = _FEED_MARKER
+    await pipeline.enqueue_source(source)
+    await session.execute(
+        sa.update(Task)
+        .where(Task.kind == TaskKind.COLLECT_LIST)
+        .values(attempts=settings.task_max_attempts - 1)
+    )
+
+    result = await pipeline.run_once("w1")
+
+    assert result.claimed == 1
+    assert result.settled == 1, "смерть задачи, записанная самим кругом, не засчитана"
+    task = await _the_collect_task(session)
+    assert task.status == TaskStatus.DEAD
+
+
+async def test_a_failure_refused_because_the_task_was_already_buried_is_not_settled(
+    session, pipeline, source, queue, blob_store, settings: Settings, monkeypatch
+):
+    """Вторая половина пары: `dead` сама по себе основанием НЕ является.
+
+    Сцена — стык круга с тактом обслуживания (задача 5). Аренда круга истекла,
+    такт обслуживания забрал задачу и похоронил её по исчерпании попыток,
+    и только потом до очереди доходит `fail()` этого круга. Очередь его
+    отвергает (`recorded is False`), а статус называет фактический — `dead`.
+
+    Засчитать такую задачу в `settled` значило бы посчитать ОДНУ смерть дважды
+    на двух разных поверхностях отчётности: такт обслуживания уже отчитался о
+    ней через `ReapResult.dead`, откуда она и уедет в журнал решений. Разница
+    видна только в поведении — в типах `FailResult.status` в обоих случаях
+    один и тот же, — поэтому сторож обязателен: без него условие круга
+    сворачивается обратно к `status is DEAD`, и весь пакет остаётся зелёным
+    (проверено мутационным прогоном).
+
+    Задачу хоронит НАСТОЯЩИЙ `reap_expired`, а не подменённый ответ: подмена
+    только выставляет истёкшую аренду и исчерпанные попытки — то есть ровно
+    то состояние, в котором такт обслуживания и застал бы её, — а дальше
+    делегирует настоящему `fail()`.
+    """
+    blob_store.poison_marker = _FEED_MARKER
+    await pipeline.enqueue_source(source)
+
+    real_fail = queue.fail
+
+    async def bury_then_fail(task_id, worker_id, outcome, retry_after, error=None):
+        await session.execute(
+            sa.update(Task)
+            .where(Task.id == task_id)
+            .values(
+                attempts=settings.task_max_attempts,
+                lease_until=datetime.now(UTC) - timedelta(hours=1),
+            )
+        )
+        reaped = await queue.reap_expired(datetime.now(UTC))
+        assert [d.id for d in reaped.dead] == [task_id], (
+            "сцена не построена: такт обслуживания задачу не похоронил, и "
+            "отвергать `fail()` очереди не за что"
+        )
+        return await real_fail(task_id, worker_id, outcome, retry_after, error)
+
+    monkeypatch.setattr(queue, "fail", bury_then_fail)
+
+    result = await pipeline.run_once("w1")
+
+    assert result.claimed == 1
+    assert result.settled == 0, (
+        "круг засчитал смерть, которую записал не он: та же смерть уже "
+        "отчитана тактом обслуживания через ReapResult.dead, и в метриках "
+        "она удвоится"
+    )
+    task = await _the_collect_task(session)
+    assert task.status == TaskStatus.DEAD
 
 
 async def test_the_worker_loop_drains_the_queue_by_waiting_for_the_gate(
