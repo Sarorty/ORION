@@ -29,12 +29,71 @@ async def test_address_is_the_sha256_of_the_content(store):
     assert ref.size == len(content)
 
 
+async def test_two_documents_with_a_long_common_prefix_get_different_addresses(store):
+    """Адрес — sha256 ВСЕГО содержимого, а не его начала.
+
+    `test_address_is_the_sha256_of_the_content` кладёт восемнадцать байт: для
+    них любой префикс длиной в сотни или тысячи байт совпадает со всем
+    содержимым, и подмена «хэш содержимого» на «хэш первых N байт» ими не
+    различима. В проде же общее начало — норма, а не редкость: шапка сайта,
+    навигация, шаблон пресс-релиза. Два таких документа получили бы ОДИН
+    адрес, и дальше всё происходит молча, без единой ошибки: `put` второго —
+    не-операция (файл по адресу уже есть), `get` отдаёт чужой текст, конвейер
+    публикует по чужому телу и закрывает адрес навсегда (`_is_settled` +
+    `on_conflict_do_nothing`).
+
+    Общее начало здесь — 4 КиБ: типичная шапка страницы, а не искусственные
+    несколько байт.
+    """
+    shared_header = b"<html><head>" + b"<meta name=boilerplate>" * 200
+    assert len(shared_header) >= 4096
+    first = shared_header + b"<body>\xd0\xbf\xd0\xb5\xd1\x80\xd0\xb2\xd1\x8b\xd0\xb9</body>"
+    second = shared_header + b"<body>\xd0\xb2\xd1\x82\xd0\xbe\xd1\x80\xd0\xbe\xd0\xb9</body>"
+
+    first_ref = await store.put(first)
+    second_ref = await store.put(second)
+
+    assert first_ref.sha256 != second_ref.sha256
+    assert first_ref.sha256 == hashlib.sha256(first).hexdigest()
+    assert second_ref.sha256 == hashlib.sha256(second).hexdigest()
+    # Оба документа действительно лежат на диске и читаются каждый своим.
+    assert first_ref.path.exists()
+    assert second_ref.path.exists()
+    assert await store.get(first_ref.sha256) == first
+    assert await store.get(second_ref.sha256) == second
+
+
 async def test_putting_the_same_content_twice_is_idempotent(store, tmp_path):
     """Идемпотентность повторной обработки после падения обработчика (решение Р1)."""
     first = await store.put(b"same")
     second = await store.put(b"same")
     assert first == second
     assert len(list(tmp_path.rglob("*.gz"))) == 1
+
+
+async def test_putting_the_same_content_twice_does_not_rewrite_the_file(store):
+    """Повторная запись — НЕ-операция, а не перезапись тем же самым.
+
+    Число `.gz`-файлов (единственное, что проверяет тест выше) одинаково и
+    когда файл не трогали, и когда его переписали через `os.replace`. Разница
+    существенна: адресуемая содержимым копия обязана быть неизменной с
+    момента первой записи — на этом стоит и дедупликация по I/O, и любой
+    будущий аудит целостности хранилища. Если проверка существования снята, а
+    содержимое по тому же адресу вдруг придёт другим, старая копия молча
+    затрётся и зацепиться будет не за что.
+
+    Inode — точный признак: `os.replace` подставляет НОВЫЙ файл, поэтому
+    перезапись всегда меняет его, даже если байты и mtime совпали.
+    """
+    ref = await store.put(b"immutable once written")
+    before = ref.path.stat()
+
+    again = await store.put(b"immutable once written")
+
+    assert again == ref
+    after = ref.path.stat()
+    assert after.st_ino == before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
 
 
 async def test_content_is_stored_compressed(store, tmp_path):
@@ -52,6 +111,23 @@ async def test_delete_removes_the_blob(store):
     ref = await store.put(b"x")
     assert await store.delete(ref.sha256) is True
     assert await store.exists(ref.sha256) is False
+
+
+async def test_delete_reports_whether_there_was_anything_to_delete(store):
+    """`delete` возвращает «удалили», а не «после вызова файла нет».
+
+    Возвращаемое значение — единственный способ отличить «копия была и
+    удалена» от «копии не было вовсе»; тест выше видит только успешный
+    случай, поэтому безусловное `True` его не роняет. Зачистка по требованию
+    правообладателя (решение Р5) на безусловном `True` отрапортовала бы об
+    удалении копии, которой не было, и расхождение «в БД удалено — на диске
+    лежит» перестало бы быть наблюдаемым в принципе.
+    """
+    assert await store.delete("00" * 32) is False
+
+    ref = await store.put(b"to be forgotten")
+    assert await store.delete(ref.sha256) is True
+    assert await store.delete(ref.sha256) is False
 
 
 async def test_filesystem_blob_store_satisfies_the_blob_store_protocol(store):
