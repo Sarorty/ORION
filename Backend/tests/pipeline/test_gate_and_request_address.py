@@ -175,6 +175,94 @@ async def test_an_address_settled_with_a_terminal_outcome_is_rejected_by_the_gat
     assert await _publication(session, "https://a.example/blog/campaign-two") is not None
 
 
+@pytest.mark.parametrize(
+    ("outcome", "closes_the_address"),
+    [
+        (Outcome.ACCEPTED, True),  # группа 1 — материал взят
+        (Outcome.NOT_AN_ARTICLE, True),  # группа 2 — материал оказался не тем
+        (Outcome.SOURCE_UNREACHABLE, False),  # группа 3 — взять не удалось
+        (Outcome.UNKNOWN_FAILURE, False),  # группа 4 — извлечь не удалось
+    ],
+)
+async def test_the_gate_predicate_closes_an_address_only_on_a_terminal_outcome(
+    session, pipeline, source, outcome, closes_the_address
+):
+    """Тест на САМ предикат ворот (`Pipeline._is_settled`), а не на его
+    композицию с соседним стражем.
+
+    Стражей у правила «неудача не закрывает адрес» два, и до этого теста оба
+    соседних теста (`test_a_transient_fetch_failure_does_not_lose_the_publication`
+    и `test_a_failed_fetch_writes_fetch_and_journal_but_no_publication`)
+    смотрели только на ВТОРОГО — на проверку группы в `_process_fetch_page`,
+    которая не даёт конвейеру создать публикацию на исходах групп 3-4. Пока
+    нетерминальной публикации в базе не возникает, предикат ворот с фильтром
+    по `_TERMINAL_OUTCOMES` и без него ведёт себя одинаково, поэтому снятие
+    фильтра не роняло ни одного теста: набор давал зелёный свет на удаление
+    «избыточной» проверки, возвращающее дефект 3.1 сверки.
+
+    Здесь публикация кладётся в базу НАПРЯМУЮ через репозиторий, мимо
+    конвейера, — ровно так, как её может создать другой путь (более поздний
+    этап, ручной ввод, ремонтный скрипт) и как схема это молча разрешает:
+    CHECK на `publication.outcome` перечисляет все исходы словаря, а не
+    только терминальные. Соседний страж на такую строку не влияет никак, и
+    ответ предиката определяется только его собственным фильтром.
+
+    Цена ошибки несимметрична (`fetching/classify.py`, докстринг): ложная
+    приёмка здесь означает `duplicate_by_url` на воротах, `_is_settled`
+    закрывает адрес НАВСЕГДА, `upsert` умеет только `DO NOTHING` — потеря
+    молчаливая и безвозвратная. Поэтому проверяются все четыре группы, а не
+    только та, ради которой правка делалась.
+    """
+    url = f"https://a.example/predicate/{outcome.value}"
+    repo = PublicationRepository(session)
+    await repo.upsert(
+        source_id=source.id,
+        url_normalized=url,
+        url_raw=f"{url}/",
+        outcome=outcome,
+    )
+    await session.flush()
+
+    assert await pipeline._is_settled(session, url) is closes_the_address
+
+
+async def test_a_non_terminal_publication_does_not_close_the_address_at_the_gate(
+    session, pipeline, source, recorded_requests
+):
+    """То же правило, но через настоящий обход: адрес, у которого на полке
+    уже лежит публикация с исходом группы «взять не удалось», обязан быть
+    взят снова.
+
+    Публикация кладётся напрямую через репозиторий: живого пути к
+    нетерминальной публикации сегодня нет (его закрывает проверка группы в
+    `_process_fetch_page`), поэтому воспроизвести состояние обходом
+    невозможно — а схема такую строку принимает, и как только она появится,
+    предикат без фильтра закроет адрес навсегда и молча.
+
+    Публикация после обхода остаётся нетерминальной: `upsert` умеет только
+    `ON CONFLICT DO NOTHING` и переписать чужую строку не может. Это здесь не
+    проверяется — ворота отвечают за то, чтобы адрес СНОВА ДОШЁЛ ДО СЕТИ, а
+    не за содержимое полки, и ремонт `upsert` не должен ронять этот тест.
+    """
+    unsettled = "https://a.example/blog/campaign-one"
+    repo = PublicationRepository(session)
+    await repo.upsert(
+        source_id=source.id,
+        url_normalized=unsettled,
+        url_raw="https://a.example/blog/campaign-one/",
+        outcome=Outcome.SOURCE_UNREACHABLE,
+    )
+    await session.flush()
+
+    await _crawl(pipeline, source)
+
+    gate = [d for d in await _decisions(session, unsettled) if d.stage == "gate"]
+    assert [d.outcome for d in gate] == []
+    # Обход реально дошёл до сети — по ИСХОДНОМУ адресу (сверка 3.2).
+    assert _requested(recorded_requests, "https://a.example/blog/campaign-one/") == 1
+    assert [f.outcome for f in await _fetches(session, unsettled)] == [Outcome.ACCEPTED]
+
+
 async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
     session, pipeline, http_routes
 ):
@@ -193,6 +281,52 @@ async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
     fetch_decisions = [d for d in await _decisions(session, article) if d.stage == "fetch"]
     assert [d.outcome for d in fetch_decisions] == [Outcome.BOT_PROTECTION]
     assert all(d.reason for d in fetch_decisions)
+
+
+async def test_a_terminal_not_material_outcome_reaches_the_shelf_under_its_own_name(
+    session, pipeline, http_routes, recorded_requests
+):
+    """Вторая половина ответа 1, пункт 2: полка хранит МАТЕРИАЛ — а «материал
+    оказался не тем» это тоже решение о материале, а не неудача.
+
+    Единственный живой путь к ТЕРМИНАЛЬНОМУ, но не `accepted` исходу на этапе
+    0 — `NOT_AN_ARTICLE` по названному сервером типу содержимого
+    (`fetching/classify.py`, `_NOT_ARTICLE_CONTENT_TYPES`).
+    До этого теста ни один тест конвейера такой публикации не создавал: вся
+    ветка `not_material` проверялась ТОЛЬКО вручную вставленной через
+    репозиторий строкой, поэтому `Publication.outcome` можно было заменить на
+    жёсткий `ACCEPTED`, и набор оставался зелёным.
+
+    Цена этой подмены — максимальная по правилу `fetching/classify.py`:
+    двоичный файл уезжает на полку как ПРИНЯТАЯ статья, а `_is_settled`
+    закрывает адрес навсегда (`upsert` умеет только `DO NOTHING`) — снаружи
+    такая строка неотличима от взятого материала. Обратная мутация (создавать
+    публикацию только на `ACCEPTED`) стоит дешевле, но противоположна:
+    `not_material` не оседает нигде, и адрес перекачивается на каждом обходе
+    вечно. Оба направления сторожит один тест, потому что оба живут в одном
+    условии.
+    """
+    article = "https://a.example/report.pdf"
+    http_routes["https://a.example/pdf-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
+    http_routes[article] = _Route(200, "application/pdf", body=b"%PDF-1.7\n" + b"x" * 200)
+    source = await _feed_source(session, "pdf", "https://a.example/pdf-feed/")
+
+    await _crawl(pipeline, source)
+
+    publication = await _publication(session, article)
+    assert publication is not None, "терминальный исход обязан оседать на полке"
+    assert publication.outcome == Outcome.NOT_AN_ARTICLE
+    # Тело не принято приёмкой и в хранилище не попадало — но строка на полке
+    # всё равно есть: она хранит РЕШЕНИЕ, а не содержимое.
+    assert publication.content_sha256 is None
+    assert [f.outcome for f in await _fetches(session, article)] == [Outcome.NOT_AN_ARTICLE]
+
+    # И этот исход терминален по-настоящему: второй обход не идёт в сеть.
+    requested_once = _requested(recorded_requests, article)
+    await _crawl(pipeline, source)
+    assert _requested(recorded_requests, article) == requested_once
+    gate = [d for d in await _decisions(session, article) if d.stage == "gate"]
+    assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
 
 
 async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
@@ -292,6 +426,47 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
 
     assert _requested(recorded_requests, "https://a.example/relative/article/") == 1
     publication = await _publication(session, "https://a.example/relative/article")
+    assert publication is not None
+    assert publication.outcome == Outcome.ACCEPTED
+
+
+async def test_a_moved_feed_resolves_its_relative_links_against_the_address_it_landed_on(
+    session, pipeline, http_routes, recorded_requests
+):
+    """Урок §3.5 дословно: база достройки относительных ссылок — ФИНАЛЬНЫЙ
+    адрес ленты, а не тот, что записан в реестре источников.
+
+    Ни одна фикстура этого пакета до сих пор не давала ленте переехать: у всех
+    остальных `result.final_url` совпадает с адресом из `payload` задачи, и
+    подмена одного другим неразличима — обе базы дают один и тот же ответ.
+    Здесь лента отвечает 301 и уезжает в другой раздел того же хоста (хост
+    намеренно тот же: смену хоста `Downloader` считает подозрительной и
+    отвечает `REDIRECT_OFFSITE`, до разбора ленты дело не дошло бы вовсе), а
+    единственная её запись ссылается на статью ОТНОСИТЕЛЬНО. Достройка от
+    адреса из реестра уводит запрос в исчезнувший раздел — ровно тот 404, из
+    которого §3.5 и вырос, — и делает это молча: неудачная загрузка публикации
+    не создаёт, источник просто перестаёт давать материал.
+
+    Обе базы проверяются разом, потому что их две и они разъезжаются
+    независимо: `collect_feed(..., result.final_url)` строит ключ
+    дедупликации (`url_normalized`), а `urljoin(result.final_url, ...)` в
+    `payload` — адрес, по которому реально уйдёт запрос.
+    """
+    configured = "https://a.example/old-section/feed/"
+    landed = "https://a.example/new-section/feed/"
+    article = "https://a.example/new-section/article/one/"
+    http_routes[configured] = _Route(301, _ATOM, body=b"", extra_headers={"location": landed})
+    http_routes[landed] = _Route(200, _ATOM, body=_atom_feed("../article/one/"))
+    http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
+    source = await _feed_source(session, "moved-section", configured)
+
+    await _crawl(pipeline, source)
+
+    assert _requested(recorded_requests, article) == 1
+    # Достройка от адреса из реестра дала бы вот это — раздел, которого больше
+    # нет; ни один запрос туда уйти не имеет права.
+    assert _requested(recorded_requests, "https://a.example/old-section/article/one/") == 0
+    publication = await _publication(session, "https://a.example/new-section/article/one")
     assert publication is not None
     assert publication.outcome == Outcome.ACCEPTED
 

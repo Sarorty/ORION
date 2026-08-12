@@ -90,8 +90,16 @@ def test_status_403_without_markers_is_paywall() -> None:
     assert classify_body(403, _HTML, body) is Outcome.PAYWALL
 
 
-def test_status_401_with_subscription_marker_is_paywall() -> None:
-    body = _html("<html><body>Subscribe to continue reading this article</body></html>")
+def test_status_401_is_paywall() -> None:
+    """401 входит в кортеж `(401, 402, 403)` наравне с 403 — это ЕДИНСТВЕННОЕ,
+    что здесь проверяется, и единственное место, где 401 проверяется вообще.
+
+    Тест назывался `…_with_subscription_marker_is_paywall`, и тело в нём
+    говорило про подписку. Читатель считал покрытым поведение, которого нет:
+    маркеров подписки в `classify_body` не существует, тело в решении не
+    участвует (проверено подстановкой тела без единого следа подписки — тест
+    остался зелёным). Тело теперь нейтральное, чтобы имя не обещало лишнего."""
+    body = _html("<html><body>Access denied for this account</body></html>")
     assert classify_body(401, _HTML, body) is Outcome.PAYWALL
 
 
@@ -131,34 +139,20 @@ def test_checking_your_browser_marker_in_body_text_is_accepted_not_bot_protectio
     (а не в `<title>`/`<h1>`), — обычный материал по профильной тематике
     агрегатора (разбор обходов защиты от роботов), а не сама защита.
     Область поиска маркеров — заголовок страницы (`<title>` и `<h1>`), одна
-    и та же для обоих семейств маркеров; проза в неё не входит."""
+    и та же для обоих семейств маркеров; проза в неё не входит.
+
+    Цитата вынесена ОТДЕЛЬНЫМ абзацем, а не спрятана внутри фразы. Пока она
+    стояла в середине предложения, тест держался не на границе области
+    поиска, а на правиле «маркер внутри сегмента — цитата»: расширение
+    области поиска на весь `<body>` (проверено мутацией) не красило его
+    вовсе. Отдельный абзац — единственная форма, при которой цитата
+    неотличима от подписи ничем, кроме того, ГДЕ её искали."""
     body = _html(
         "<html><head><title>Как исследователи обходят защиту CDN</title></head>"
-        "<body><p>В статье разбирается, как выглядит характерное сообщение "
-        '"Checking your browser before accessing example.com", которое '
-        "показывают некоторые CDN, и как боты обходят эту проверку. Текста "
-        "достаточно, чтобы тело не считалось пустым.</p></body></html>"
+        "<body><p>Just a moment...</p><p>Именно так выглядит заглушка, которую "
+        "показывают некоторые CDN, и ниже разобрано, как боты проходят эту "
+        "проверку. Текста достаточно, чтобы тело не считалось пустым.</p></body></html>"
     )
-    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
-
-
-def test_article_about_bypassing_cloudflare_with_marker_in_title_is_accepted() -> None:
-    """Дефект 3.3, основной случай: заголовок самой статьи содержит фразу
-    маркера интерстишиала («Just a moment»), но лишь как часть более
-    длинного заголовка, а не заголовок целиком — разделяющий признак
-    (ревью, находка 1), а не длина тела (тело здесь нарочно > 4 КБ, ровно
-    пример из сверки 3.3, чтобы показать, что дело не в пороге длины)."""
-    paragraph = (
-        "<p>В этом разборе показано, как устроен интерстишиал Cloudflare и "
-        "какие приёмы используются, чтобы автоматизированные проверки "
-        "проходили его без участия человека, оставаясь неотличимыми от "
-        "обычного посетителя браузера.</p>"
-    )
-    body = _html(
-        "<html><head><title>Bypassing Cloudflare Just a moment interstitial"
-        f"</title></head><body>{paragraph * 30}</body></html>"
-    )
-    assert len(body) > 4000
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
@@ -167,13 +161,18 @@ def test_short_article_with_marker_as_part_of_a_longer_title_is_accepted() -> No
     короткую статью про интерстишиалы — поднять порог нельзя (сверка 3.3
     даёт пример ложного срабатывания уже на 4 КБ), а опустить — не спасает
     именно этот случай. Разделяет форма заголовка: у интерстишиала маркер
-    — это весь заголовок, у статьи — часть более длинного. Здесь тело
-    КОРОТКОЕ (в отличие от предыдущего теста) — под старым (round-1)
-    условием «короткое тело + подстрока в title» это ложно засчиталось бы
-    как BOT_PROTECTION; корректный признак — точное совпадение заголовка
-    с маркером — не должен сработать и тут."""
+    СОСТАВЛЯЕТ сегмент подписи, у статьи — сидит внутри фразы. Тело здесь
+    КОРОТКОЕ: под старым (round-1) условием «короткое тело + подстрока в
+    title» это ложно засчиталось бы как BOT_PROTECTION.
+
+    Заголовок подобран так, чтобы решало ровно заявленное. Прежний
+    (`Bypassing Cloudflare Just a moment interstitial`) держался не на форме
+    подписи, а на ДЛИНЕ остатка — 33 символа против порога 28: снятие
+    правила «маркер на краю сегмента» не красило тест вовсе. Здесь остаток
+    короткий («обход на практике», 17), поэтому длина спасти не может, и
+    вердикт держится ровно на том, что маркер стоит ВНУТРИ сегмента."""
     body = _html(
-        "<html><head><title>Bypassing Cloudflare Just a moment interstitial"
+        "<html><head><title>Обход Just a moment на практике"
         "</title></head><body><p>Короткая заметка о теме.</p></body></html>"
     )
     assert len(body) < 300
@@ -181,11 +180,24 @@ def test_short_article_with_marker_as_part_of_a_longer_title_is_accepted() -> No
 
 
 def test_title_with_extra_whitespace_and_trailing_ellipsis_still_matches_marker() -> None:
-    """Разделяющий признак — «маркер занимает заголовок целиком или почти
-    целиком» — обязан переживать типографский шум вокруг маркера: лишние
-    пробелы и хвостовое многоточие, которое `<title>Just a moment...</title>`
-    несёт не как часть содержания, а как декоративный довесок."""
-    body = _html("<html><head><title>  Just A Moment...  </title></head><body></body></html>")
+    """Разделяющий признак обязан переживать типографский шум: лишние
+    пробелы и хвостовое многоточие, которое подпись несёт не как часть
+    содержания, а как декоративный довесок (или как след обрезки заголовка
+    шаблоном CMS).
+
+    Многоточие стоит в САМОМ конце подписи, после имени сайта, и это
+    единственная позиция, где снятие краевой пунктуации что-то решает.
+    Прежний вход (`  Just A Moment...  `) не сторожил её вовсе: там маркер
+    начинает сегмент и продолжает собственную фразу
+    (`continues_its_own_phrase`), поэтому вердикт не зависел от того,
+    отброшены точки или нет — удаление `.…!?` из `_TITLE_STRIP_CHARS` тест
+    не красило. Здесь три точки прибавляются к ОСТАТКУ («example security
+    analytics» — 26 символов, с точками 29 при пороге 28), и без их
+    отсечения заглушка уходит в `ACCEPTED`."""
+    body = _html(
+        "<html><head><title>  Just A Moment | Example Security Analytics...  "
+        "</title></head><body></body></html>"
+    )
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
 
 
@@ -205,31 +217,23 @@ def test_real_cloudflare_title_with_site_name_after_pipe_is_bot_protection() -> 
     assert classify_body(403, _HTML, body) is Outcome.BOT_PROTECTION
 
 
-def test_checking_your_browser_title_with_site_name_after_double_colon_is_bot_protection() -> None:
+def test_checking_your_browser_title_between_two_double_colons_is_bot_protection() -> None:
     """Тот же случай поломки 1, другой маркер и другой разделитель
-    (`::`, а не `|`) — оба входят в `_TITLE_SEGMENT_SEPARATORS`."""
+    (`::`, а не `|`) — оба входят в `_TITLE_SEGMENT_SEPARATORS`.
+
+    Маркер стоит в СРЕДНЕМ сегменте, и это единственная позиция, при которой
+    `"::"` в списке разделителей что-то решает. Прежний вход (`Checking your
+    browser :: Example CDN`) начинался с маркера, поэтому засчитывался и без
+    всякого разделения на сегменты (маркер начинает единственный сегмент и
+    продолжает собственную фразу) — удаление `"::"` из списка тест не
+    красило, то есть `"::"` не сторожил никто. Здесь без разделителя маркер
+    оказывается ВНУТРИ единственного сегмента, то есть цитатой, и заглушка
+    уходит в `ACCEPTED`."""
     body = _html(
-        "<html><head><title>Checking your browser :: Example CDN</title></head>"
+        "<html><head><title>Example :: Checking your browser :: please wait</title></head>"
         "<body>Please wait...</body></html>"
     )
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
-
-
-def test_title_with_long_meaningful_tail_after_dash_is_accepted() -> None:
-    """Обратная сторона поломки 1: если бы сегментное сравнение допускало
-    ЛЮБОЕ количество сегментов без ограничения на их длину, заголовок вида
-    «Just a moment — почему проверки Cloudflare ломают сборщики» (обычная
-    статья, использующая тире для присоединения содержательной придаточной
-    части, а не имени сайта) снова ложно засчитывался бы. Хвост здесь
-    длиннее `_TITLE_SITE_NAME_MAX_CHARS`, поэтому совпадение не
-    засчитывается."""
-    body = _html(
-        "<html><head><title>Just a moment — почему проверки Cloudflare "
-        "ломают сборщики</title></head><body><p>Короткая статья на тему "
-        "автоматизированного сбора данных и как его останавливают "
-        "антибот-системы.</p></body></html>"
-    )
-    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
 def test_non_html_content_type_is_not_an_article() -> None:
@@ -306,9 +310,39 @@ def test_short_text_plain_with_port_number_containing_404_is_accepted() -> None:
     """Ревью round 3, поломка 2, второе условие: `404` совпадала подстрокой
     внутри любого числа («12404» — порт, цена, айди) даже в пределах
     короткой «шапки» — сама по себе граница поиска этого не чинит. `404`
-    теперь засчитывается только как ОТДЕЛЬНЫЙ токен, а не подстрока."""
+    теперь засчитывается только как ОТДЕЛЬНЫЙ токен, а не подстрока.
+
+    Число ЗАКАНЧИВАЕТ первую строку, и это принципиально. Прежний вход
+    («Сервис слушает порт 12404 и это совершенно нормальная конфигурация»)
+    держался не на границе токена, а на правиле «маркер внутри сегмента —
+    цитата»: подстрочный поиск находил `404` в середине строки, там же её и
+    оставлял, и снятие `\\b` тест не красило. Здесь `404` пришёлся бы ровно
+    на конец сегмента, то есть на законное место подписи, и остаток («порт
+    12») сошёл бы за имя сайта — вердикт держится ровно на том, что внутри
+    `12404` отдельного токена `404` нет."""
     headers = {"content-type": "text/plain; charset=utf-8"}
-    body = "Сервис слушает порт 12404 и это совершенно нормальная конфигурация.".encode()
+    body = (
+        "Порт 12404\nСлужба слушает его штатно, и это совершенно нормальная конфигурация стенда."
+    ).encode()
+    assert body.split(b"\n")[0].endswith(b"12404")
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
+
+
+def test_short_text_plain_with_a_marker_inside_a_longer_word_is_accepted() -> None:
+    """Правая граница токена: `not found` совпадает подстрокой внутри `not
+    founder`, и совпадение приходится на НАЧАЛО сегмента — законное место
+    подписи, где правило края спасти уже не может. Остаток («er but owner»)
+    короткий и сходит за имя сайта, поэтому заметка ушла бы в
+    `PAGE_NOT_FOUND`: детерминированный ложный отказ на каждом обходе.
+
+    Левую границу того же токена сторожит соседний тест про `12404`,
+    правую — этот: `\\b` с одной стороны не защищает от промаха с другой,
+    и обе мутации (снятие правой границы и подстрочный поиск) проверены
+    прогоном порознь."""
+    headers = {"content-type": "text/plain; charset=utf-8"}
+    body = (
+        "Not founder but owner\nЗаметка о том, кому принадлежит инфраструктура и кто её создал."
+    ).encode()
     assert classify_body(200, headers, body) is Outcome.ACCEPTED
 
 
@@ -471,7 +505,14 @@ def test_title_with_hyphenated_word_in_a_long_tail_is_accepted() -> None:
     `-` — разделитель сегментов, поэтому содержательный хвост распадался
     на короткие куски и поштучная проверка «каждый сегмент ≤ порога»
     проходила. Теперь считается СУММАРНЫЙ остаток заголовка, и дробление
-    хвоста ничего не даёт."""
+    хвоста ничего не даёт.
+
+    Здесь же закрыто и «содержательный хвост через тире ⇒ ACCEPTED»: тест с
+    тем же заголовком, но без дефиса внутри слова
+    (`test_title_with_long_meaningful_tail_after_dash_is_accepted`), убран
+    как строго более слабый — множество красящих его мутаций проверено
+    прогоном и целиком содержится в множестве этого теста, а поштучный
+    подсчёт остатка по сегментам красит только этот."""
     body = _html_page("Just a moment — почему анти-бот проверки ломают сборщики", paragraphs=4)
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
@@ -595,9 +636,27 @@ def test_html_article_title_quoting_404_inside_a_phrase_is_accepted() -> None:
 def test_html_title_with_404_inside_a_longer_number_is_accepted() -> None:
     """Подстрока `404` внутри числа `12404` — тот самый дефект, который
     round 3 починил для `text/plain` и не тронул в HTML, притом что через
-    HTML идут практически все реальные статьи."""
-    body = _html_page("Порт 12404 в конфигурации", paragraphs=25)
+    HTML идут практически все реальные статьи.
+
+    Число ЗАКАНЧИВАЕТ заголовок по той же причине, что и в тесте
+    `text/plain`: пока за ним стояло «в конфигурации», подстрочное
+    совпадение оказывалось в середине сегмента и отбрасывалось правилом
+    «маркер внутри сегмента — цитата», то есть граница токена не решала
+    ничего и снятие `\\b` тест не красило."""
+    body = _html_page("Порт 12404", paragraphs=25)
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_a_stub_whose_marker_ends_the_last_segment_is_page_not_found() -> None:
+    """Маркер засчитывается на ЛЮБОМ краю сегмента, а не только в начале.
+    `Пример | Ошибка 404` — обычная форма русскоязычной заглушки: имя сайта
+    впереди, диагноз в конце. Все остальные тесты кладут маркер в начало
+    сегмента, поэтому условие `ends_segment` не сторожил никто, а его потеря
+    отправляет такую заглушку в терминальный `ACCEPTED`: тело ляжет в
+    хранилище с настоящей суммой, `pipeline._is_settled` закроет адрес
+    навсегда, и снаружи заглушка будет неотличима от взятой статьи."""
+    body = _html_page("Пример | Ошибка 404", paragraphs=4)
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
 
 
 def test_html_404_stub_with_site_name_in_title_is_page_not_found() -> None:
@@ -751,6 +810,22 @@ def test_body_one_byte_below_min_bytes_is_unknown_failure() -> None:
     body = b"<p>" + b"x" * 56 + b"</p>"
     assert len(body) == classify_module._MIN_BODY_BYTES - 1
     assert classify_body(200, _HTML, body) is Outcome.UNKNOWN_FAILURE
+
+
+def test_a_body_of_nothing_but_whitespace_is_unknown_failure() -> None:
+    """Пустота тела меряется ПО СОДЕРЖАНИЮ, а не по числу байт: ответ из
+    трёхсот пробелов (или переводов строк) — это пустой ответ CDN, а не
+    материал длиной 300 байт.
+
+    Направление ошибки дорогое: без `strip()` такое тело проходит порог
+    длины, маркеров в нём нет по определению, и `classify_body` выдаёт
+    `ACCEPTED` — `Downloader` кладёт пробелы в хранилище, публикация
+    получает НАСТОЯЩУЮ сумму (сумму пробелов), и адрес закрывается
+    навсегда. Соседние тесты пустоты подают только КОРОТКИЕ тела, где
+    вердикт даёт длина сама по себе, поэтому `strip()` они не сторожат."""
+    assert classify_body(200, _HTML, b" " * 300) is Outcome.UNKNOWN_FAILURE
+    assert classify_body(200, _HTML, b"\n" * 300) is Outcome.UNKNOWN_FAILURE
+    assert classify_body(200, _TEXT, b"\t \r\n" * 75) is Outcome.UNKNOWN_FAILURE
 
 
 # --- Финальное ревью, п.1: тело не в UTF-8 больше не ослепляет приёмку ---
@@ -929,3 +1004,120 @@ def test_a_json_body_is_left_exactly_as_it_was() -> None:
     long = b'{"error": "page not found", "detail": "' + b"x" * 80 + b'"}'
     assert classify_body(200, _JSON, short) is Outcome.UNKNOWN_FAILURE
     assert classify_body(200, _JSON, long) is Outcome.ACCEPTED
+
+
+# --- Аудит этапа 0, находка 1.2: подпись text/plain и защита от роботов ---
+
+_TEXT_TAIL = "\nДальше идёт текст, чтобы тело было заведомо длиннее порога пустоты."
+"""Хвост, уводящий тело за `_MIN_BODY_BYTES`: подпись `text/plain` — это
+первая строка, и хвост в неё не входит, но без него срабатывала бы ветка
+«тело почти пустое» и проверяемое различие пряталось бы за ней."""
+
+
+def test_text_plain_interstitial_is_bot_protection() -> None:
+    """Асимметрия была СЕМЕЙСТВЕННОЙ, а не типовой: подпись `text/plain`
+    (`_plain_text_captions`) подставлялась исключительно семейству «не
+    найдено», а защита от роботов получала пустой кортеж и держалась на
+    одном заголовке `cf-mitigated`. Интерстишиал, отданный с
+    `content-type: text/plain` и без этого заголовка, уходил прямо в
+    терминальный `ACCEPTED` — адрес закрыт навсегда, на полке лежит
+    заглушка. Область поиска у семейств общая, как и правило сравнения."""
+    body = ("Just a moment..." + _TEXT_TAIL).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.BOT_PROTECTION
+
+
+def test_text_plain_checking_your_browser_is_bot_protection() -> None:
+    """Второй маркер того же семейства: заглушка достраивает фразу адресом
+    самого источника (`continues_its_own_phrase`)."""
+    body = ("Checking your browser before accessing example.com" + _TEXT_TAIL).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.BOT_PROTECTION
+
+
+def test_text_plain_attention_required_with_a_site_name_is_bot_protection() -> None:
+    """Третий маркер, и здесь же — общее правило про имя сайта за
+    разделителем: остаток `cloudflare` похож на имя сайта."""
+    body = ("Attention Required! | Cloudflare" + _TEXT_TAIL).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.BOT_PROTECTION
+
+
+def test_text_plain_article_quoting_an_interstitial_marker_is_still_accepted() -> None:
+    """Обратная сторона: правило сравнения общее, поэтому расширение
+    области поиска не делает из цитаты заглушку — маркер внутри фразы, а не
+    на краю сегмента, остаётся цитатой ровно как у «не найдено»."""
+    body = (
+        "Разбор того, как выглядит сообщение Just a moment у типовых CDN и "
+        "почему оно ломает сборщики." + _TEXT_TAIL
+    ).encode()
+    assert classify_body(200, _TEXT, body) is Outcome.ACCEPTED
+
+
+def test_text_plain_not_found_stub_stays_page_not_found() -> None:
+    """Контроль того, что общая подпись ничего не отняла у семейства, ради
+    которого она изначально и заводилась."""
+    for lead in ("404 Not Found", "Страница не найдена"):
+        body = (lead + _TEXT_TAIL).encode()
+        assert classify_body(200, _TEXT, body) is Outcome.PAGE_NOT_FOUND
+
+
+# --- Аудит этапа 0, находка 1.1: разметка внутри подписи рвёт токен ---
+
+
+def test_a_marker_split_by_a_line_break_inside_the_heading_is_page_not_found() -> None:
+    """Куски `itertext()` склеивались ПУСТОЙ строкой, поэтому текстовые узлы,
+    разделённые разметкой без собственных пробелов, слипались в один токен
+    (`404not found`) и граница `\\b` не срабатывала. Заглушка, у которой
+    вёрстка переносит вторую половину диагноза на новую строку, уходила в
+    терминальный `ACCEPTED`."""
+    body = _html_page("Портал", heading="404<br>Not Found")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_marker_split_by_nested_elements_is_page_not_found() -> None:
+    """Тот же механизм на вложенных элементах — обычная вёрстка страницы
+    ошибки, где половинки диагноза стилизуются по-разному."""
+    body = _html_page("Портал", heading="<span>404</span><span>Not Found</span>")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_bot_protection_marker_split_by_nested_elements_is_bot_protection() -> None:
+    """Разрыв токена бьёт и по защите от роботов — то есть по семейству, у
+    которого цена пропуска выше."""
+    body = _html_page("Портал", heading="<span>Just a</span><span>moment...</span>")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+_GLUED_SITE_NAME = (
+    "<span>Cyber</span><span>Threat</span><span>Intelligence</span>"
+    "<span>Online</span><span>Portal</span>"
+)
+"""Имя сайта, разложенное вёрсткой по элементам. Склейкой без разделителя
+оно даёт ОДИН токен-домен (`cyberthreatintelligenceonlineportal`, 35
+символов без пробелов — имя сайта при любой длине), склейкой пробелом —
+многословный остаток в 39 символов, то есть длиннее
+`_MARKER_REMAINDER_MAX_CHARS`."""
+
+
+def test_a_stub_with_a_glued_site_name_stays_page_not_found() -> None:
+    """Контроль в дорогую сторону, ради которого подпись считается ОБОИМИ
+    способами, а не одним только пробельным: замена склейки на пробельную
+    чинит разрыв токена, но вносит свой класс промахов — слипшееся имя
+    сайта перестаёт быть одним токеном, остаток превышает порог, и заглушка
+    уходит в терминальный `ACCEPTED`. Маркер засчитывается, если нашёлся в
+    ЛЮБОЙ из двух форм, поэтому обе популяции закрыты сразу."""
+    body = _html_page("Портал", heading=f"404 Not Found | {_GLUED_SITE_NAME}")
+    assert classify_body(200, _HTML, body) is Outcome.PAGE_NOT_FOUND
+
+
+def test_an_interstitial_with_a_glued_site_name_stays_bot_protection() -> None:
+    """Тот же контроль для семейства защиты от роботов."""
+    body = _html_page("Портал", heading=f"{_GLUED_SITE_NAME} | Just a moment...")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_an_article_whose_heading_is_split_by_markup_is_still_accepted() -> None:
+    """Обратная сторона обеих форм: вёрстка внутри заголовка настоящей
+    статьи не создаёт маркера ни в склеенной, ни в пробельной форме —
+    маркер там внутри фразы, а не на краю сегмента."""
+    heading = "Abusing HTTP <code>404</code> responses for command and control"
+    body = _html_page("Портал", heading=heading, paragraphs=8)
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED

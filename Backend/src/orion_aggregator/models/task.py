@@ -91,8 +91,14 @@ class Task(Base):
     status: Mapped[TaskStatus] = mapped_column(
         _enum_column(TaskStatus), nullable=False, default=TaskStatus.READY
     )
+    # ON DELETE RESTRICT, а не CASCADE (аудит этапа 0, находка 5.7; общее
+    # правило — в докстринге models/publication.py). Задача — не корпус, но и
+    # не пустое место: невыполненная задача, стёртая вместе с источником,
+    # уносит обнаруженный адрес, который больше нигде не записан, и делает
+    # это молча. Единственная цена решения — удаляющий источник обязан сперва
+    # разобраться с его очередью явным `DELETE FROM task`.
     source_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, sa.ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+        Uuid, sa.ForeignKey("sources.id", ondelete="RESTRICT"), nullable=False
     )
     url_normalized: Mapped[str | None] = mapped_column(nullable=True)
     host: Mapped[str | None] = mapped_column(nullable=True)
@@ -112,6 +118,11 @@ class Task(Base):
     worker_id: Mapped[str | None] = mapped_column(nullable=True)
     attempts: Mapped[int] = mapped_column(nullable=False, default=0)
     last_outcome: Mapped[Outcome | None] = mapped_column(_enum_column(Outcome), nullable=True)
+    # Пара к `last_outcome`: ЧТО за отказ (словарь исходов) и ПОЧЕМУ (текст).
+    # Обе колонки пишет `PostgresTaskQueue.fail` одним оператором. До правки
+    # находки 6.1 аудита писать сюда было нечем — `fail()` текста не принимал,
+    # и колонка оставалась NULL всегда: `dead`-задача была неотличима от
+    # соседней `dead`-задачи с тем же обобщённым исходом.
     last_error: Mapped[str | None] = mapped_column(nullable=True)
 
     created_at: Mapped[dt.datetime] = mapped_column(

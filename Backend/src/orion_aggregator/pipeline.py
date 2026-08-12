@@ -18,7 +18,11 @@ brief, §Context, пункт D1): воркер падал МЕЖДУ скачи�
    коммита, транзакция откатывается целиком: blob уже мог быть записан на
    диск (адресация по содержимому делает повторную запись не-операцией —
    Р1 задачи 8), но ни одна строка БД не оказывается наполовину
-   зафиксированной.
+   зафиксированной. Отказ упавшей задачи (`fail()` плюс запись причины в
+   журнал решений) пишется ПОСЛЕ этого отката — своей, третьей транзакцией,
+   и обработка пачки продолжается со следующей задачи: исключение одной
+   задачи не должно стоить всех остальных (аудит этапа 0, находка 4.2, и
+   комментарий в `run_once`).
 
 `Pipeline.run_once` открывает ОДНУ сессию из `session_factory` на весь
 вызов и использует `session.commit()`/`session.rollback()` как границы
@@ -68,7 +72,7 @@ from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication, PublicationRepository
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
-from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskQueue, TaskSpec
+from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskQueue, TaskSpec, TaskStatus
 from orion_aggregator.storage.protocol import BlobStore
 
 _CLAIM_KINDS: list[TaskKind] = [TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE]
@@ -81,6 +85,22 @@ _CLAIM_BATCH_SIZE = 8
 _SOURCE_RULES_VERSION = 1
 """Этап 0 не содержит специфичных для источника правил разбора — версия
 зафиксирована на 1 до появления такого механизма на более поздних этапах."""
+
+_TASK_STAGES: dict[TaskKind, PipelineStage] = {
+    TaskKind.COLLECT_LIST: PipelineStage.COLLECT,
+    TaskKind.FETCH_PAGE: PipelineStage.FETCH,
+}
+"""Узел конвейера, к которому относится задача каждого вида. Нужен записи об
+отказе задачи, упавшей с исключением: своей стадии у такого отказа нет —
+исключение могло случиться на любом шаге обработки, — а стадия задачи
+известна всегда."""
+
+_MAX_ERROR_CHARS = 300
+"""Сообщение исключения в причине отказа обрезается: `Decision.reason` —
+`TEXT` без предела, но причина читается человеком в общем ряду с остальными,
+и трассировка чужой библиотеки на несколько килобайт делает журнал
+нечитаемым, не добавляя к диагнозу ничего сверх типа исключения и первой
+строки сообщения."""
 
 _TERMINAL_GROUPS: frozenset[OutcomeGroup] = frozenset(
     {OutcomeGroup.TAKEN, OutcomeGroup.NOT_MATERIAL}
@@ -167,7 +187,10 @@ class Pipeline:
     async def run_once(self, worker_id: str) -> int:
         """Захватывает пачку задач и обрабатывает их одну за другой.
 
-        Возвращает 0, когда очередь пуста, — этим завершается цикл
+        Возвращает число ЗАХВАЧЕННЫХ задач — включая те, что упали: пачка
+        обработана до конца в любом случае, а исход каждой задачи виден в
+        журнале решений и в её `last_outcome`, а не в этом числе. Ноль
+        означает пустую очередь и завершает цикл
         `while (n := await pipeline.run_once(...)):` (критерий готовности
         этапа 0).
         """
@@ -195,10 +218,112 @@ class Pipeline:
                     # задачи (см. докстринг модуля, п.2): один
                     # `session.commit()` на весь блок.
                     await session.commit()
-                except Exception:
+                except Exception as error:  # noqa: BLE001
+                    # Перехват намеренно слепой, и `noqa` выше стоит именно
+                    # поэтому: любое исключение обработки одной задачи — это
+                    # ровно тот случай, ради которого написана эта ветка, а
+                    # перечислить заранее, чем именно упадёт разбор чужого
+                    # HTML, нельзя. `BLE001` молчит, когда исключение
+                    # пробрасывают дальше, — но пробрасывать его здесь и
+                    # значит вернуть находку 4.2.
+                    #
+                    # Исключение одной задачи НЕ прекращает обработку пачки
+                    # (аудит этапа 0, находка 4.2). Раньше здесь стоял
+                    # `raise`: задачи, стоявшие в пачке ПОСЛЕ отравленной, не
+                    # обрабатывались вовсе — при том что `claim()` уже сжёг
+                    # им попытку, а `reap_expired`/`fail` не двигают
+                    # `run_after`, поэтому порядок выдачи от раунда к раунду
+                    # один и тот же и отравленная задача каждый раз снова
+                    # оказывалась впереди. Хвост пачки детерминированно
+                    # доезжал до `dead`, не оставив ни строки `fetch`, ни
+                    # записи в журнале, ни публикации: потерянное не попадало
+                    # НИ В ЧИСЛИТЕЛЬ, НИ В ЗНАМЕНАТЕЛЬ приёмочных метрик, и
+                    # метрика улучшалась ровно тем, что мы потеряли материал.
+                    #
+                    # Порядок ниже существенен: `rollback` откатывает
+                    # незавершённую транзакцию задачи целиком (см. докстринг
+                    # модуля, п.2), и только ПОСЛЕ него сессия годится для
+                    # записи отказа. `fail()` и запись в журнал коммитятся
+                    # вместе, одной транзакцией: отказ без причины в журнале
+                    # — та же молчаливая потеря, только на один шаг позже.
                     await session.rollback()
-                    raise
+                    await self._record_task_failure(session, task, error)
+                    await session.commit()
+                    continue
             return len(claimed)
+
+    async def _record_task_failure(
+        self, session: AsyncSession, task: ClaimedTask, error: Exception
+    ) -> None:
+        """Отказ задачи, упавшей с исключением: возврат в очередь (или смерть
+        по исчерпании попыток) плюс запись причины в журнал решений.
+
+        Исход — `UNKNOWN_FAILURE` (группа 4, «извлечь не удалось»): всё, что
+        `Downloader` умеет назвать, он уже назвал типизированным исходом и
+        исключением не бросает, — сюда попадает ровно то, чему мы имени не
+        нашли. Это и есть та доля, которую меряет `generic_outcome_share`;
+        прятать её под именуемым исходом значило бы ослепить метрику,
+        заведённую ровно для «мы систематически не умеем назвать, что
+        произошло».
+
+        Запись делается на КАЖДОМ падении, а не только на последнем (когда
+        задача умирает): промежуточные попытки иначе не видны нигде, кроме
+        `task.attempts`, а смерть задачи — не одномоментное событие, а итог
+        серии одинаковых отказов, который по одной последней записи не
+        восстановить. Признак «задача умерла» при этом стоит в `details`
+        отдельным полем, а не выводится из текста причины.
+        """
+        # Текст отказа идёт И в очередь (`task.last_error`), И в журнал
+        # решений ниже (аудит этапа 0, находка 6.1): в журнале он часть
+        # причины, по которой считаются метрики, а в строке очереди — ответ
+        # на вопрос «чем упала ВОТ ЭТА задача» тому, кто смотрит на очередь, а
+        # не на журнал. Тип исключения стоит перед сообщением: сообщение
+        # бывает пустым, тип — никогда.
+        status = await self._queue.fail(
+            task.id,
+            Outcome.UNKNOWN_FAILURE,
+            None,
+            error=f"{type(error).__name__}: {_short_error(error)}",
+        )
+        journal = DecisionJournal(session, self._config_snapshot_id)
+        if status is TaskStatus.DEAD:
+            fate = "попытки исчерпаны, задача переведена в dead и больше не будет выполнена"
+        elif status is TaskStatus.READY:
+            fate = "задача возвращена в очередь для повторной попытки"
+        else:
+            # `fail()` отказался трогать задачу: к моменту вызова она была уже
+            # не `running` — аренда истекла и её реанимировал `reap_expired`,
+            # её перехватил другой воркер или она уже завершена (см.
+            # queue/postgres.py, Р-владелец-задачи). Написать здесь
+            # «возвращена в очередь» значило бы соврать журналу, по которому
+            # считаются метрики, — ровно та болезнь предшественника, ради
+            # которой журнал и заведён.
+            fate = (
+                "отказ в очередь не записан: задача уже не принадлежала этому "
+                f"воркеру (статус {status.value})"
+            )
+        await journal.record(
+            stage=_TASK_STAGES[task.kind],
+            outcome=Outcome.UNKNOWN_FAILURE,
+            reason=(
+                f"обработка задачи {task.kind.value} прервана исключением "
+                f"{type(error).__name__} на попытке {task.attempts}: "
+                f"{_short_error(error)}; {fate}"
+            ),
+            source_id=task.source_id,
+            url_normalized=task.url_normalized,
+            url_raw=_task_url_raw(task),
+            source_rules_version=_SOURCE_RULES_VERSION,
+            details={
+                "task_id": str(task.id),
+                "task_kind": task.kind.value,
+                # Читается тестами и будущими метриками как признак смерти:
+                # текст причины для этого не годится, он для человека.
+                "task_status": status.value,
+                "attempts": task.attempts,
+                "error_type": type(error).__name__,
+            },
+        )
 
     async def _process_collect_list(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
@@ -206,6 +331,43 @@ class Pipeline:
         entry_point_url = str(task.payload["entry_point_url"])
         result = await self._downloader.fetch(entry_point_url)
         entry_point_normalized = normalize_url(entry_point_url)
+
+        # Строка слоя загрузок пишется и здесь, на стадии COLLECT, — тем же
+        # набором полей, что и на стадии FETCH_PAGE (аудит этапа 0, находка
+        # 5.1). Раньше при успешной загрузке ленты тело попадало в хранилище
+        # копий, а ссылаться на него было нечему: `final_url`, `status_code`,
+        # `response_headers`, `elapsed_ms`, `fetched_at`, `cascade_step` —
+        # всё, что решение Р4 требует хранить рядом с телом, — для лент не
+        # сохранялось нигде. Единственным следом оставалась запись журнала, в
+        # которой стоит адрес ИЗ РЕЕСТРА: переезд точки входа на другой адрес
+        # (урок §3.5) по данным не восстанавливался, а слой загрузок был слеп
+        # к целой стадии — на редко публикующем источнике вплоть до всех
+        # запросов разом.
+        #
+        # Пишется ВСЕГДА, до и независимо от исхода, — ровно как в
+        # `_process_fetch_page`: слой загрузок хранит попытки, а не успехи,
+        # и `elapsed_ms` неудавшейся загрузки ленты для здоровья источника
+        # значит не меньше удавшейся.
+        session.add(
+            _fetch_row(
+                source_id=task.source_id,
+                # `url_normalized` в схеме NOT NULL, а нормализация может не
+                # состояться (точка входа с неподдерживаемой схемой, битый
+                # адрес в реестре). Тогда ключом становится адрес КАК ЕСТЬ:
+                # строка с ненормализованным ключом хуже нормализованной, но
+                # несравнимо лучше отсутствующей — потерять единственный след
+                # загрузки из-за того, что адрес некрасив, значит вернуть
+                # ровно ту слепоту, которую эта запись и лечит.
+                url_normalized=(
+                    entry_point_normalized.value
+                    if entry_point_normalized is not None
+                    else entry_point_url
+                ),
+                result=result,
+            )
+        )
+        await session.flush()
+
         await journal.record(
             stage=PipelineStage.COLLECT,
             outcome=result.outcome,
@@ -262,8 +424,15 @@ class Pipeline:
             # RawItem пишется ВСЕГДА, вне зависимости от исхода ворот —
             # это сырая запись факта «мы это видели» (см. models/raw_item.py),
             # а не решение о том, стоит ли её обрабатывать дальше.
+            #
+            # `id` задаётся здесь, а не колоночным default'ом при вставке
+            # (аудит этапа 0, находка 6.2): он нужен ниже, в payload задачи
+            # FETCH_PAGE, ДО того как строка попадёт в базу, — иначе пришлось
+            # бы делать `flush()` на каждую запись ленты ради одного значения.
+            raw_item_id = uuid.uuid4()
             session.add(
                 RawItem(
+                    id=raw_item_id,
                     source_id=task.source_id,
                     kind=RawItemKind.FEED_ENTRY,
                     url_raw=entry.url_raw,
@@ -325,13 +494,44 @@ class Pipeline:
                     # достройка от адреса конфигурации теряла поддомен и
                     # превращала все ссылки в 404). Нормализация при этом НЕ
                     # применяется — она функция сравнения, см. ниже.
-                    payload={"url_raw": urljoin(result.final_url, entry.url_raw)},
+                    #
+                    # `raw_item_id` едет здесь же (аудит этапа 0, находка 6.2):
+                    # публикацию создаёт ДРУГАЯ задача в ДРУГОЙ транзакции, и
+                    # связать её с сырьём постфактум нечем — совпадение
+                    # `url_normalized` не тождество (одна ссылка приходит из
+                    # разных источников и обходов, строк сырья на один адрес
+                    # бывает несколько). Строка сырья и эта задача коммитятся
+                    # одной транзакцией, поэтому к моменту, когда задача будет
+                    # выдана, строка уже есть — FK выполним.
+                    payload={
+                        "url_raw": urljoin(result.final_url, entry.url_raw),
+                        "raw_item_id": str(raw_item_id),
+                    },
                 )
             )
 
     async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
         """Разобран ли адрес окончательно — есть ли публикация с исходом
-        терминальной группы. Это и есть предикат ворот (см. вызов выше)."""
+        терминальной группы. Это и есть предикат ворот (см. вызов выше).
+
+        Фильтр по `_TERMINAL_OUTCOMES` НЕ избыточен, хотя и выглядит таковым:
+        живого пути к нетерминальной публикации сегодня нет (его закрывает
+        проверка группы в `_process_fetch_page`), но схема такую строку
+        принимает молча — CHECK на `publication.outcome` перечисляет весь
+        словарь исходов, а не только терминальные, — и создать её может любой
+        другой путь (более поздний этап, ручной ввод, ремонтный скрипт). Как
+        только строка появилась, предикат без фильтра отвечает True, ворота
+        выдают `duplicate_by_url`, а `upsert` с его `DO NOTHING` переписать
+        её уже не может: адрес закрыт навсегда и молча. Это ровно дефект 3.1
+        сверки, один раз уже стоивший потерянных статей.
+
+        Снятие фильтра роняет
+        `tests/pipeline/test_gate_and_request_address.py::
+        test_the_gate_predicate_closes_an_address_only_on_a_terminal_outcome`
+        — тест кладёт нетерминальную публикацию напрямую через репозиторий,
+        поэтому проверяет предикат сам по себе, а не в композиции с соседним
+        стражем.
+        """
         settled = await session.execute(
             select(Publication.id)
             .where(
@@ -367,18 +567,7 @@ class Pipeline:
         # него ответит, фиксируется в `Fetch.final_url`.
         result = await self._downloader.fetch(url_raw)
 
-        fetch_row = Fetch(
-            source_id=task.source_id,
-            url_normalized=url,
-            final_url=result.final_url,
-            status_code=result.status_code,
-            response_headers=result.headers,
-            content_sha256=result.blob.sha256 if result.blob is not None else None,
-            content_size=result.blob.size if result.blob is not None else None,
-            elapsed_ms=result.elapsed_ms,
-            cascade_step=result.cascade_step,
-            outcome=result.outcome,
-        )
+        fetch_row = _fetch_row(source_id=task.source_id, url_normalized=url, result=result)
         session.add(fetch_row)
         await session.flush()
 
@@ -410,9 +599,91 @@ class Pipeline:
             url_normalized=url,
             url_raw=url_raw,
             outcome=result.outcome,
+            raw_item_id=_task_raw_item_id(task),
             fetch_id=fetch_row.id,
             content_sha256=result.blob.sha256 if result.blob is not None else None,
         )
+
+
+def _fetch_row(*, source_id: uuid.UUID | None, url_normalized: str, result: FetchResult) -> Fetch:
+    """Строка слоя загрузок по итогу одной попытки — ОДНА на обе стадии.
+
+    Общий конструктор, а не два одинаковых списка полей на COLLECT и
+    FETCH_PAGE (аудит этапа 0, находка 5.1): именно расхождение двух стадий
+    и было дефектом — у одной набор полей был полным, у другой строки не было
+    вовсе. Пока набор один на обе, разъехаться им нечем.
+
+    Ни одно поле здесь не необязательно, хотя схема почти всё разрешает
+    оставить пустым (находка 7.5): `response_headers` — единственное место,
+    где живут `etag`/`last-modified`/`content-type` ответа, а на них строится
+    условный GET этапа 1, которым держится приёмочный порог `refetch_ratio`;
+    `cascade_step` — единственный признак, каким шагом каскада получено тело;
+    `elapsed_ms` — единственный источник для здоровья источника. Их нельзя
+    переснять позже: страницы меняются.
+    """
+    return Fetch(
+        source_id=source_id,
+        url_normalized=url_normalized,
+        final_url=result.final_url,
+        status_code=result.status_code,
+        response_headers=result.headers,
+        content_sha256=result.blob.sha256 if result.blob is not None else None,
+        content_size=result.blob.size if result.blob is not None else None,
+        elapsed_ms=result.elapsed_ms,
+        cascade_step=result.cascade_step,
+        outcome=result.outcome,
+    )
+
+
+def _short_error(error: Exception) -> str:
+    """Первая строка сообщения исключения, обрезанная до `_MAX_ERROR_CHARS`.
+    Пустое сообщение (`raise OSError()`) заменяется на «без сообщения»:
+    `DecisionJournal.record` отклоняет пустую причину, а причина собирается
+    из этой строки."""
+    message = str(error).strip().splitlines()
+    first = message[0].strip() if message else ""
+    if not first:
+        return "без сообщения"
+    if len(first) > _MAX_ERROR_CHARS:
+        return first[:_MAX_ERROR_CHARS] + "…"
+    return first
+
+
+def _task_url_raw(task: ClaimedTask) -> str | None:
+    """Исходный адрес задачи из её `payload` — тот, по которому реально ушёл
+    бы запрос. Ключи разные у двух видов задач (`entry_point_url` у
+    COLLECT_LIST, `url_raw` у FETCH_PAGE), а сам payload мог оказаться
+    неожиданной формы — в том числе именно потому, что задача упала. Поэтому
+    читается защитно: отсутствие адреса не должно превращать запись об отказе
+    во второе исключение поверх первого."""
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("entry_point_url") or payload.get("url_raw") or task.url_normalized
+    return str(raw) if raw is not None else None
+
+
+def _task_raw_item_id(task: ClaimedTask) -> uuid.UUID | None:
+    """Строка сырья, из которой выросла эта задача, — если задача её несёт.
+
+    Читается защитно и МОЛЧА даёт `None` на всём, что не разбирается,
+    — по асимметрии цены (правило `fetching/classify.py`). Отсутствующая
+    связь стоит одной непроставленной ссылки: публикация всё равно создаётся,
+    материал не теряется. Исключение здесь стоило бы самой публикации:
+    payload у задачи один и тот же на каждой попытке, поэтому отказ был бы
+    детерминированным — задача доехала бы до `dead`, а адрес остался бы без
+    материала совсем.
+
+    Задачи, поставленные ДО появления этой связи, законно приходят без ключа:
+    очередь переживает перезапуск (в том числе развёртывание новой версии),
+    и на момент выкатки в ней лежат задачи старой формы.
+    """
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("raw_item_id")
+    if raw is None:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
 
 
 def _fetch_reason(result: FetchResult, *, subject: str) -> str:

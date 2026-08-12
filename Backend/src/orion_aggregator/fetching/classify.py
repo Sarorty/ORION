@@ -445,28 +445,54 @@ def _parse_html(body: bytes, encoding: str) -> lxml.etree._Element | None:
         return None
 
 
-def _element_text(tree: lxml.etree._Element, path: str) -> str:
-    """Текст первого узла по пути, в нижнем регистре.
+def _element_captions(tree: lxml.etree._Element, path: str) -> tuple[str, ...]:
+    """Текст первого узла по пути, в нижнем регистре, в ДВУХ формах склейки
+    кусков `itertext()` — без разделителя и через пробел.
 
     `.find(path)`, а не `.xpath(path)`: `xpath()` в заглушках lxml
     типизирован широким объединением (`_XPathObject` — может быть узлом,
     строкой, числом...), на котором дальнейшая работа с текстом статически
     не разрешается. `find()` даёт однозначно `_Element | None`.
 
-    `"".join(element.itertext())`, а не `.text` и не `.text_content()`:
-    первый отдаёт текст только ДО первого вложенного узла, второй
-    существует лишь у `lxml.html.HtmlElement` в рантайме, тогда как
-    `.find()` типизирован базовым `_Element` (lxml.etree). Заглушки
-    типизируют `itertext()` как `Iterator[str | bytes]` — на практике для
-    `lxml.html.fromstring(str)` всегда `str`, но статически это не
-    гарантировано."""
+    `element.itertext()`, а не `.text` и не `.text_content()`: первый отдаёт
+    текст только ДО первого вложенного узла, второй существует лишь у
+    `lxml.html.HtmlElement` в рантайме, тогда как `.find()` типизирован
+    базовым `_Element` (lxml.etree). Заглушки типизируют `itertext()` как
+    `Iterator[str | bytes]` — на практике для `lxml.html.fromstring(str)`
+    всегда `str`, но статически это не гарантировано.
+
+    ФОРМ ДВЕ, потому что ни одна из них по отдельности не годится, и
+    промахи у них в РАЗНЫХ популяциях — обе воспроизведены прогоном:
+
+    * склейка без разделителя рвёт токен. Текстовые узлы, разделённые
+      разметкой без собственных пробелов, слипаются в одно слово, и граница
+      `\\b` не срабатывает: `<h1>404<br>Not Found</h1>` даёт `404not
+      found`, `<span>Just a</span><span>moment...</span>` — `just
+      amoment...`. Оба уходили в терминальный `ACCEPTED`;
+    * склейка пробелом чинит ровно это и ломает соседнее: слипшееся имя
+      сайта перестаёт быть ОДНИМ токеном. `404 Not Found |
+      <span>Cyber</span>…<span>Portal</span>` сейчас даёт остаток
+      `cyberthreatintelligenceonlineportal` — без пробелов, а значит имя
+      сайта при любой длине (`_remainder_is_a_site_name`); пробельная
+      склейка превращает его в многословный остаток в 39 символов, длиннее
+      `_MARKER_REMAINDER_MAX_CHARS`, маркер не засчитывается, и заглушка
+      уходит в тот же терминальный `ACCEPTED`.
+
+    Поэтому считаются ОБЕ, и маркер признаётся, если нашёлся в ЛЮБОЙ
+    (`_marker_is_the_caption` — это `any` по подписям). Направление у такого
+    сложения одно и оно дешёвое: лишняя форма способна только ДОБАВИТЬ
+    отказ, но никогда не отменить уже найденный маркер.
+
+    Дублирующая форма отбрасывается: у подписи без разметки внутри — то
+    есть у подавляющего большинства — обе склейки совпадают."""
     element = tree.find(path)
     if element is None:
-        return ""
-    return "".join(
+        return ()
+    parts = [
         part if isinstance(part, str) else part.decode("utf-8", errors="replace")
         for part in element.itertext()
-    ).lower()
+    ]
+    return tuple(dict.fromkeys(joiner.join(parts).lower() for joiner in ("", " ")))
 
 
 def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
@@ -484,12 +510,15 @@ def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
 
     Подписи не склеиваются в одну строку: остаток меряется в пределах
     одной подписи, а склейка `<title>` и `<h1>` делала бы остаток каждой
-    из них равным длине другой."""
+    из них равным длине другой.
+
+    Каждая подпись может дать ДВЕ строки — две формы склейки кусков текста,
+    см. `_element_captions`."""
     tree = _parse_html(body, _body_encoding(headers, body))
     if tree is None:
         return ()
-    captions = (_element_text(tree, ".//title"), _element_text(tree, ".//h1"))
-    return tuple(caption for caption in captions if caption)
+    captions = _element_captions(tree, ".//title") + _element_captions(tree, ".//h1")
+    return tuple(caption for caption in captions if caption.strip())
 
 
 def _plain_text_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
@@ -510,6 +539,29 @@ def _plain_text_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, 
     if newline_index != -1:
         prefix = prefix[:newline_index]
     return (prefix.decode(_body_encoding(headers, body), errors="replace").lower(),)
+
+
+def _captions(kind: _ContentKind, body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
+    """Подписи ответа — ОДНА область поиска для ОБОИХ семейств маркеров, у
+    каждого типа содержимого своя: у разметки это `<title>` и `<h1>`
+    (`_html_captions`), у простого текста — открывающая строка
+    (`_plain_text_captions`), у остального подписи нет вовсе.
+
+    Считаются РАНЬШЕ обеих проверок и один раз. Пока аналог подписи для
+    `text/plain` вычислялся прямо в ветке «не найдено», он этой ветке и
+    доставался: защита от роботов получала пустой кортеж и держалась на
+    одном заголовке `cf-mitigated`. Асимметрия была семейственная, а не
+    типовая — та же область поиска для «не найдено» в `text/plain`
+    работала, — и цена у неё дорогая: интерстишиал, отданный с
+    `content-type: text/plain` и без заголовка Cloudflare, уходил прямо в
+    терминальный `ACCEPTED`. Семейства различаются словарём маркеров,
+    возвращаемым исходом и одним свойством самих формулировок (см.
+    `_MarkerFamily`), но не тем, ГДЕ ищется подпись."""
+    if kind in ("html", "feed"):
+        return _html_captions(body, headers)
+    if kind == "text":
+        return _plain_text_captions(body, headers)
+    return ()
 
 
 def _normalized(text: str) -> str:
@@ -697,9 +749,10 @@ def _looks_like_bot_protection(headers: Mapping[str, str], captions: Iterable[st
     безусловна — она к тому же бесплатная, это чтение словаря.
 
     Текстовые маркеры — запасной путь для интерстишиалов без характерного
-    заголовка; они ищутся в подписях страницы (`_html_captions`) по общему
-    правилу `_marker_constitutes_fragment`, то есть ровно так же и ровно
-    там же, где маркеры «не найдено». Длина ТЕЛА в решении не участвует:
+    заголовка; они ищутся в подписях ответа (`_captions` — и разметка, и
+    открывающая строка `text/plain`) по общему правилу
+    `_marker_constitutes_fragment`, то есть ровно так же и ровно там же,
+    где маркеры «не найдено». Длина ТЕЛА в решении не участвует:
     она не разделяет короткий интерстишиал и короткую статью ПРО
     интерстишиалы — разделяет форма подписи."""
     if _BOT_PROTECTION_HEADER in _lowered_headers(headers):
@@ -722,19 +775,22 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
     записывался бы как `UNKNOWN_FAILURE` — то есть в метрику
     `generic_outcome_share` попадало бы то, что мы прекрасно определили.
 
-    Разбор тела при этом делается один раз и только для типов, у которых
-    есть разметка (`"html"` и feed-типы)."""
+    Подписи ответа вычисляются один раз, ДО обеих проверок маркеров, и
+    подаются обоим семействам одни и те же (`_captions`). Разбор тела как
+    разметки при этом по-прежнему делается только для типов, у которых
+    разметка есть (`"html"` и feed-типы)."""
     if status_code in (404, 410):
         return Outcome.PAGE_NOT_FOUND
     if status_code == 429:
         return Outcome.RATE_LIMITED
     kind = _content_kind(headers)
-    # Feed-типы разбираются наравне с HTML. Оставленные без проверки
+    # Feed-типы разбираются наравне с HTML, а у `text/plain` подписью служит
+    # открывающая строка (см. `_captions`). Оставленные без проверки
     # подписи, они давали дорогую ошибку тривиально: заглушка, отданная с
     # `content-type: application/xml`, падала прямо в терминальный
     # `ACCEPTED` — адрес закрыт навсегда, на полке лежит интерстишиал.
     # Настоящей ленте это ничем не грозит: её `<title>` — название ленты.
-    captions = _html_captions(body, headers) if kind in ("html", "feed") else ()
+    captions = _captions(kind, body, headers)
     if _looks_like_bot_protection(headers, captions):
         return Outcome.BOT_PROTECTION
     if status_code in (401, 402, 403):
@@ -758,14 +814,8 @@ def classify_body(status_code: int, headers: Mapping[str, str], body: bytes) -> 
     if _marker_is_the_caption(captions, _NOT_FOUND_FAMILY):
         # Ровно случай предшественника (§3.7): код 200, а подпись
         # страницы — «страница не найдена». Условия по `kind` здесь нет:
-        # подписи непусты ровно у тех типов, у которых есть разметка.
-        return Outcome.PAGE_NOT_FOUND
-    if kind == "text" and _marker_is_the_caption(
-        _plain_text_captions(body, headers), _NOT_FOUND_FAMILY
-    ):
-        # Тот же случай, но для text/plain: у него нет `<title>`, поэтому
-        # подпись — открывающая строка (`_plain_text_captions`). Правило
-        # сравнения — общее.
+        # подписи непусты ровно у тех типов, у которых подпись вообще есть,
+        # и `text/plain` среди них (см. `_captions`).
         return Outcome.PAGE_NOT_FOUND
     if _is_empty_or_near_empty(body):
         # Признаков не нашлось, и смотреть больше не на что: пустая
