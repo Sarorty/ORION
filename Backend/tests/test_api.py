@@ -17,7 +17,7 @@ lifespan-события, а обе зависимости приложения, 
 """
 
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -30,6 +30,7 @@ from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal, PipelineStage
+from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.source import Source
 
 pytestmark = pytest.mark.asyncio
@@ -171,3 +172,111 @@ async def test_acceptance_metrics_endpoint_reports_zero_refetch_ratio_for_an_emp
     assert body["refetch_ratio"]["value"] == 0.0
     assert body["refetch_ratio"]["meets_threshold"] is True
     assert body["outcome_breakdown"] == {}
+
+
+# ---------------------------------------------------------------------------
+# Окно приёмочных метрик: только метка с часовым поясом, ответ — всегда в UTC.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("since", "until"),
+    [
+        ("2026-05-10T12:00:00", "2026-05-10T13:00:00+00:00"),
+        ("2026-05-10T12:00:00+00:00", "2026-05-10T13:00:00"),
+        ("2026-05-10T12:00:00", "2026-05-10T13:00:00"),
+    ],
+)
+async def test_acceptance_metrics_endpoint_rejects_a_naive_window(client, since, until):
+    """Метка без часового пояса отвергается кодом 422, а не принимается молча.
+
+    Наивная метка принималась с кодом 200, и asyncpg кодировал её в
+    `timestamptz` по ЛОКАЛЬНОЙ зоне процесса: окно всех трёх метрик съезжало
+    на смещение сервера, а поле `window` возвращало ту же наивную строку
+    эхом. Прямое нарушение Global Constraint плана этапа 0 — «в коде datetime
+    только с tzinfo=UTC».
+
+    Перекос при этом ВСЕГДА в сторону приёмки: обе пороговые метрики — «чем
+    меньше, тем лучше», и обе дают `0.0` на пустом окне, поэтому съехавшее
+    окно способно дать только ложное «этап сдан» и не способно дать ложную
+    тревогу. Плюс невоспроизводимость: один и тот же запрос по одним и тем же
+    данным давал разные числа с ноутбука разработчика, из контейнера и с
+    машины подрядчика.
+    """
+    response = await client.get("/metrics/acceptance", params={"since": since, "until": until})
+
+    assert response.status_code == 422
+    naive_params = {
+        name for name, value in (("since", since), ("until", until)) if "+" not in value
+    }
+    reported = {error["loc"][-1]: error["type"] for error in response.json()["detail"]}
+    assert set(reported) == naive_params
+    assert set(reported.values()) == {"timezone_aware"}
+
+
+async def test_acceptance_metrics_window_is_echoed_in_utc(client):
+    """`window` в ответе — та же точка времени, приведённая к UTC, а не эхо
+    того, что прислал вызывающий.
+
+    Окно `[15:00, 16:00)` в поясе +03:00 и окно `[12:00, 13:00)` в UTC — одна
+    и та же пара мгновений и один и тот же ответ; в поле `window` они обязаны
+    выглядеть одинаково, иначе два одинаковых по смыслу прогона приёмки
+    невозможно сравнить глазами, а сохранённый ответ невозможно прочитать без
+    знания того, из какого пояса его получали."""
+    response = await client.get(
+        "/metrics/acceptance",
+        params={"since": "2026-05-10T15:00:00+03:00", "until": "2026-05-10T16:00:00+03:00"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["window"] == {
+        "since": "2026-05-10T12:00:00+00:00",
+        "until": "2026-05-10T13:00:00+00:00",
+    }
+
+
+async def test_acceptance_metrics_narrow_window_selects_by_instant(
+    client, session: AsyncSession, source: Source
+):
+    """Узкое окно, заданное в НЕ-UTC поясе, отбирает строки по мгновению, а не
+    по показаниям настенных часов.
+
+    Существующие тесты этого не видят: они передают столетнее окно
+    (2000-01-01 … 2100-01-01) или пустую базу, поэтому сдвиг окна на любое
+    смещение в часах ничего в их результате не меняет. Здесь окно шириной
+    полчаса и две загрузки ОДНОГО адреса в двадцати минутах друг от друга,
+    так что результат численно различает три исхода: посчитаны обе — 2.0,
+    ни одной — 0.0, ровно одна (верная) — 1.0.
+
+    Тест сторожит не только исходный дефект, но и неверный способ его
+    починить: `since.replace(tzinfo=UTC)` вместо `since.astimezone(UTC)`
+    сохраняет цифры настенных часов и сдвигает окно на смещение вызывающего
+    — на столетнем окне это по-прежнему незаметно, здесь окно уезжает с
+    обеих загрузок и метрика падает до 0.0."""
+    inside = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    outside = inside + timedelta(minutes=40)
+    session.add_all(
+        [
+            Fetch(
+                source_id=source.id,
+                url_normalized="https://a.example/narrow",
+                final_url="https://a.example/narrow",
+                outcome=Outcome.ACCEPTED,
+                fetched_at=moment,
+            )
+            for moment in (inside, outside)
+        ]
+    )
+    await session.flush()
+
+    plus_three = timezone(timedelta(hours=3))
+    response = await client.get(
+        "/metrics/acceptance",
+        params={
+            "since": (inside - timedelta(minutes=10)).astimezone(plus_three).isoformat(),
+            "until": (inside + timedelta(minutes=20)).astimezone(plus_three).isoformat(),
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["refetch_ratio"]["value"] == 1.0
