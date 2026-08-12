@@ -413,8 +413,15 @@ class Pipeline:
             # RawItem пишется ВСЕГДА, вне зависимости от исхода ворот —
             # это сырая запись факта «мы это видели» (см. models/raw_item.py),
             # а не решение о том, стоит ли её обрабатывать дальше.
+            #
+            # `id` задаётся здесь, а не колоночным default'ом при вставке
+            # (аудит этапа 0, находка 6.2): он нужен ниже, в payload задачи
+            # FETCH_PAGE, ДО того как строка попадёт в базу, — иначе пришлось
+            # бы делать `flush()` на каждую запись ленты ради одного значения.
+            raw_item_id = uuid.uuid4()
             session.add(
                 RawItem(
+                    id=raw_item_id,
                     source_id=task.source_id,
                     kind=RawItemKind.FEED_ENTRY,
                     url_raw=entry.url_raw,
@@ -476,7 +483,19 @@ class Pipeline:
                     # достройка от адреса конфигурации теряла поддомен и
                     # превращала все ссылки в 404). Нормализация при этом НЕ
                     # применяется — она функция сравнения, см. ниже.
-                    payload={"url_raw": urljoin(result.final_url, entry.url_raw)},
+                    #
+                    # `raw_item_id` едет здесь же (аудит этапа 0, находка 6.2):
+                    # публикацию создаёт ДРУГАЯ задача в ДРУГОЙ транзакции, и
+                    # связать её с сырьём постфактум нечем — совпадение
+                    # `url_normalized` не тождество (одна ссылка приходит из
+                    # разных источников и обходов, строк сырья на один адрес
+                    # бывает несколько). Строка сырья и эта задача коммитятся
+                    # одной транзакцией, поэтому к моменту, когда задача будет
+                    # выдана, строка уже есть — FK выполним.
+                    payload={
+                        "url_raw": urljoin(result.final_url, entry.url_raw),
+                        "raw_item_id": str(raw_item_id),
+                    },
                 )
             )
 
@@ -569,6 +588,7 @@ class Pipeline:
             url_normalized=url,
             url_raw=url_raw,
             outcome=result.outcome,
+            raw_item_id=_task_raw_item_id(task),
             fetch_id=fetch_row.id,
             content_sha256=result.blob.sha256 if result.blob is not None else None,
         )
@@ -628,6 +648,31 @@ def _task_url_raw(task: ClaimedTask) -> str | None:
     payload = task.payload if isinstance(task.payload, dict) else {}
     raw = payload.get("entry_point_url") or payload.get("url_raw") or task.url_normalized
     return str(raw) if raw is not None else None
+
+
+def _task_raw_item_id(task: ClaimedTask) -> uuid.UUID | None:
+    """Строка сырья, из которой выросла эта задача, — если задача её несёт.
+
+    Читается защитно и МОЛЧА даёт `None` на всём, что не разбирается,
+    — по асимметрии цены (правило `fetching/classify.py`). Отсутствующая
+    связь стоит одной непроставленной ссылки: публикация всё равно создаётся,
+    материал не теряется. Исключение здесь стоило бы самой публикации:
+    payload у задачи один и тот же на каждой попытке, поэтому отказ был бы
+    детерминированным — задача доехала бы до `dead`, а адрес остался бы без
+    материала совсем.
+
+    Задачи, поставленные ДО появления этой связи, законно приходят без ключа:
+    очередь переживает перезапуск (в том числе развёртывание новой версии),
+    и на момент выкатки в ней лежат задачи старой формы.
+    """
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("raw_item_id")
+    if raw is None:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
 
 
 def _fetch_reason(result: FetchResult, *, subject: str) -> str:

@@ -19,6 +19,7 @@ from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication
+from orion_aggregator.models.raw_item import RawItem
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
@@ -57,6 +58,31 @@ async def test_one_source_goes_through_the_whole_pipeline(session, queue, pipeli
     statuses = list(tasks.scalars().all())
     assert len(statuses) == 4  # одна COLLECT_LIST плюс три FETCH_PAGE
     assert set(statuses) == {TaskStatus.DONE}
+
+
+async def test_a_publication_points_at_the_raw_item_it_came_from(session, pipeline, source):
+    """Аудит этапа 0, находка 6.2: `Publication.raw_item_id` в рабочем
+    конвейере всегда оставался NULL — FK, каскад `SET NULL` и параметр
+    `upsert` были заведены, а связь не подключена, хотя `RawItem` создаёт тот
+    же конвейер строками выше.
+
+    Без этой связи ответ на вопрос «из какой именно записи ленты выросла эта
+    публикация» приходится угадывать по совпадению адреса, а совпадение адреса
+    — не тождество: одна и та же ссылка приходит из разных источников и из
+    разных обходов, и `RawItem` на один `url_normalized` бывает несколько (см.
+    `test_two_feed_entries_with_one_normalized_address_queue_a_single_task`).
+    Именно `payload` сырья — вход для переизвлечения на этапах 1-2, поэтому
+    ссылка нужна точная."""
+    await pipeline.enqueue_source(source)
+    while await pipeline.run_once("w1"):
+        pass
+
+    publications = await _all_publications(session)
+    assert publications
+    raw_items = {item.id: item for item in (await session.execute(select(RawItem))).scalars().all()}
+    for publication in publications:
+        assert publication.raw_item_id is not None
+        assert raw_items[publication.raw_item_id].url_normalized == publication.url_normalized
 
 
 async def test_every_step_writes_a_typed_outcome_to_the_journal(session, pipeline, source):
