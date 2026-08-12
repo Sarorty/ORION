@@ -108,6 +108,50 @@ async def test_settled_counts_only_the_tasks_that_left_the_queue(
     assert [task.status for task in retried.scalars().all()] == [TaskStatus.READY]
 
 
+async def test_a_completion_refused_by_the_queue_does_not_count_as_settled(
+    session, pipeline, source, queue, monkeypatch
+):
+    """Вторая половина того же счётчика, и она пришла с Р2 (задача 2 этапа 1):
+    `complete()`, вернувший `False`, — НЕ завершение. Задача осталась в очереди
+    у другого владельца, и `settled` расти не имеет права: величина считает
+    задачи, ПОКИНУВШИЕ очередь, а засчитав отклонённое завершение, круг
+    отчитался бы об уходе задачи, которая никуда не ушла.
+
+    Найдено мутационным прогоном: без этого сторожа замена `if completed:` на
+    безусловный `settled += 1` оставляла весь пакет зелёным — требование
+    существовало только в комментарии.
+
+    Записи задачи при этом остаются закоммиченными и потерей не являются:
+    повторная обработка того же адреса идемпотентна
+    (`PublicationRepository.upsert`, адресация копий по SHA-256).
+    """
+    await pipeline.enqueue_source(source)
+
+    # Перехват задачи ровно между обработкой и её завершением. Подмена
+    # делегирует настоящему `complete()`, поэтому сверка владельца исполняется
+    # по-настоящему, а не имитируется ответом-заглушкой.
+    real_complete = queue.complete
+
+    async def hand_over_then_complete(task_id, worker_id):
+        await session.execute(sa.update(Task).where(Task.id == task_id).values(worker_id="w2"))
+        return await real_complete(task_id, worker_id)
+
+    monkeypatch.setattr(queue, "complete", hand_over_then_complete)
+
+    result = await pipeline.run_once("w1")
+
+    assert result.claimed == 1
+    assert result.settled == 0, "круг засчитал уход из очереди задачи, которая из неё не ушла"
+    collected = await session.execute(
+        select(Task)
+        .where(Task.kind == TaskKind.COLLECT_LIST)
+        .execution_options(populate_existing=True)
+    )
+    task = collected.scalar_one()
+    assert task.status == TaskStatus.RUNNING, "чужая задача закрыта нашим завершением"
+    assert task.worker_id == "w2"
+
+
 async def test_the_worker_loop_drains_the_queue_by_waiting_for_the_gate(
     session, queue, pipeline, source
 ):

@@ -225,7 +225,7 @@ async def test_a_failure_to_complete_the_task_rolls_back_the_rows_it_wrote(
     которую этап 0 обязан удержать.
     """
 
-    async def refuses_to_complete(task_id) -> None:
+    async def refuses_to_complete(task_id, worker_id) -> None:
         raise RuntimeError("симулированный отказ очереди при завершении задачи")
 
     monkeypatch.setattr(queue, "complete", refuses_to_complete)

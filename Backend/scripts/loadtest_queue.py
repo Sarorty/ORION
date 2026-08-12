@@ -840,7 +840,17 @@ async def _worker(
                 async def _do_complete(
                     q: PostgresTaskQueue = queue, task_id: uuid.UUID = claimed_task.id
                 ) -> None:
-                    await q.complete(task_id)
+                    # `complete()` сверяет владельца задачи (задача 2 этапа 1,
+                    # Р2) и возвращает `False`, если задача уже не наша.
+                    # Прогон меряет пропускную способность, а не поведение
+                    # очереди при перехвате: воркеры здесь захватывают задачи
+                    # под честную аренду и падений не симулируют, так что
+                    # `False` означал бы поломку самой очереди, а не сценарий.
+                    if not await q.complete(task_id, worker_id):
+                        raise AssertionError(
+                            f"complete() отказался закрыть задачу {task_id}: "
+                            f"воркер {worker_id} перестал быть её владельцем"
+                        )
                     await session.commit()
 
                 tc0 = time.perf_counter()

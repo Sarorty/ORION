@@ -40,7 +40,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
@@ -272,3 +272,49 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
     assert death.reason.strip()
     assert death.details["attempts"] == settings.task_max_attempts
     assert str(task.id) == death.details["task_id"]
+
+
+async def test_a_failure_recorded_after_the_task_changed_hands_says_so(
+    session, pipeline, http_routes, blob_store, queue, monkeypatch
+):
+    """`_record_task_failure` пишет в журнал СУДЬБУ задачи. Когда `fail()`
+    отвечает `recorded is False`, написать «возвращена в очередь» значит
+    соврать журналу, по которому считаются метрики, — та самая болезнь
+    предшественника, ради которой журнал и заведён."""
+    sources = await _batch_of_five(session, http_routes, blob_store, poisoned_index=0)
+    poisoned = sources[0]
+    await pipeline.enqueue_source(poisoned)
+
+    # Перехват задачи другим воркером — между `claim()` и записью отказа.
+    # Точка врезки именно здесь, а не в хранилище: `run_once` откатывает
+    # транзакцию упавшей задачи целиком (докстринг `pipeline.py`, п.2), и
+    # смена владельца, сделанная ДО отката, откатилась бы вместе с записями
+    # задачи, то есть сцена бы не состоялась. Подмена делегирует настоящему
+    # `fail()` — сверка владельца исполняется по-настоящему, а не имитируется.
+    real_fail = queue.fail
+
+    async def hand_over_then_fail(task_id, worker_id, outcome, retry_after, error=None):
+        await session.execute(update(Task).where(Task.id == task_id).values(worker_id="w2"))
+        return await real_fail(task_id, worker_id, outcome, retry_after, error)
+
+    monkeypatch.setattr(queue, "fail", hand_over_then_fail)
+
+    round_result = await pipeline.run_once("w1")
+
+    assert round_result.claimed == 1
+    assert round_result.settled == 0, "отказ, который очередь не приняла, засчитан за уход из неё"
+
+    task = await _collect_task(session, poisoned)
+    assert task.status == TaskStatus.RUNNING, "чужая задача сброшена нашим отказом"
+    assert task.worker_id == "w2"
+    assert task.last_outcome is None, "исход нашего падения записан в чужую задачу"
+
+    decisions = await _decisions_of(session, poisoned)
+    assert len(decisions) == 1
+    recorded = decisions[0]
+    assert recorded.details["task_status"] == TaskStatus.RUNNING.value, (
+        "в журнале стоит не тот статус, который вернул FailResult"
+    )
+    assert "возвращена в очередь" not in recorded.reason, (
+        "журнал сообщает о возврате задачи в очередь, которого не было"
+    )

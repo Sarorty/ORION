@@ -73,7 +73,14 @@ from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication, PublicationRepository
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
-from orion_aggregator.queue.protocol import ClaimedTask, TaskKind, TaskQueue, TaskSpec, TaskStatus
+from orion_aggregator.queue.protocol import (
+    ClaimedTask,
+    FailResult,
+    TaskKind,
+    TaskQueue,
+    TaskSpec,
+    TaskStatus,
+)
 from orion_aggregator.storage.protocol import BlobStore
 
 _CLAIM_KINDS: list[TaskKind] = [TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE]
@@ -257,14 +264,23 @@ class Pipeline:
                         await self._process_collect_list(session, journal, task)
                     else:
                         await self._process_fetch_page(session, journal, task)
-                    await self._queue.complete(task.id)
+                    completed = await self._queue.complete(task.id, worker_id)
                     # complete() — В ТОЙ ЖЕ транзакции, что и записи этой
                     # задачи (см. докстринг модуля, п.2): один
                     # `session.commit()` на весь блок.
                     await session.commit()
                     # Задача покинула очередь — считается ПОСЛЕ коммита, а не
-                    # до: незакоммиченное завершение задачи не факт.
-                    settled += 1
+                    # до: незакоммиченное завершение задачи не факт. `False`
+                    # от `complete()` (задача уже не наша — Р2) считается
+                    # несостоявшимся завершением: очередь эту задачу не
+                    # отпускала, и `settled` расти не имеет права. Записи
+                    # задачи при этом остаются закоммиченными и потерей не
+                    # являются — повторная обработка того же адреса
+                    # идемпотентна (`PublicationRepository.upsert`, адресация
+                    # копий по SHA-256). Запись такого случая в журнал
+                    # появляется в задаче 4 вместе со стадией QUEUE.
+                    if completed:
+                        settled += 1
                 except Exception as error:  # noqa: BLE001
                     # Перехват намеренно слепой, и `noqa` выше стоит именно
                     # поэтому: любое исключение обработки одной задачи — это
@@ -294,12 +310,19 @@ class Pipeline:
                     # вместе, одной транзакцией: отказ без причины в журнале
                     # — та же молчаливая потеря, только на один шаг позже.
                     await session.rollback()
-                    status = await self._record_task_failure(session, task, error)
+                    outcome_of_failure = await self._record_task_failure(
+                        session, task, worker_id, error
+                    )
                     await session.commit()
                     # Умершая задача очередь ПОКИНУЛА, вернувшаяся в повтор —
                     # нет. Судьба берётся у очереди (`fail()` применяет порог
-                    # попыток), а не пересчитывается здесь.
-                    if status is TaskStatus.DEAD:
+                    # попыток), а не пересчитывается здесь. Отказ, который
+                    # очередь НЕ ПРИНЯЛА (`recorded is False` — задача уже не
+                    # наша), очередь никуда не двигал вовсе, поэтому не
+                    # считается ничем: сама по себе `dead` в этом случае
+                    # означает лишь, что задача умерла раньше и не в этом
+                    # круге.
+                    if outcome_of_failure.recorded and outcome_of_failure.status is TaskStatus.DEAD:
                         settled += 1
                     continue
 
@@ -315,8 +338,8 @@ class Pipeline:
             )
 
     async def _record_task_failure(
-        self, session: AsyncSession, task: ClaimedTask, error: Exception
-    ) -> TaskStatus:
+        self, session: AsyncSession, task: ClaimedTask, worker_id: str, error: Exception
+    ) -> FailResult:
         """Отказ задачи, упавшей с исключением: возврат в очередь (или смерть
         по исчерпании попыток) плюс запись причины в журнал решений.
 
@@ -341,29 +364,32 @@ class Pipeline:
         # на вопрос «чем упала ВОТ ЭТА задача» тому, кто смотрит на очередь, а
         # не на журнал. Тип исключения стоит перед сообщением: сообщение
         # бывает пустым, тип — никогда.
-        status = await self._queue.fail(
+        result = await self._queue.fail(
             task.id,
+            worker_id,
             Outcome.UNKNOWN_FAILURE,
             None,
             error=f"{type(error).__name__}: {_short_error(error)}",
         )
         journal = DecisionJournal(session, self._config_snapshot_id)
-        if status is TaskStatus.DEAD:
-            fate = "попытки исчерпаны, задача переведена в dead и больше не будет выполнена"
-        elif status is TaskStatus.READY:
-            fate = "задача возвращена в очередь для повторной попытки"
-        else:
+        if not result.recorded:
             # `fail()` отказался трогать задачу: к моменту вызова она была уже
-            # не `running` — аренда истекла и её реанимировал `reap_expired`,
-            # её перехватил другой воркер или она уже завершена (см.
-            # queue/postgres.py, Р-владелец-задачи). Написать здесь
-            # «возвращена в очередь» значило бы соврать журналу, по которому
-            # считаются метрики, — ровно та болезнь предшественника, ради
-            # которой журнал и заведён.
+            # не `running` либо числилась за другим воркером — аренда истекла и
+            # её реанимировал `reap_expired`, её перехватил другой воркер или
+            # она уже завершена (см. queue/postgres.py, Р-владелец-задачи).
+            # Написать здесь «возвращена в очередь» значило бы соврать журналу,
+            # по которому считаются метрики, — ровно та болезнь
+            # предшественника, ради которой журнал и заведён.
             fate = (
                 "отказ в очередь не записан: задача уже не принадлежала этому "
-                f"воркеру (статус {status.value})"
+                f"воркеру (статус {result.status.value})"
             )
+        elif result.status is TaskStatus.DEAD:
+            fate = "попытки исчерпаны, задача переведена в dead и больше не будет выполнена"
+        else:
+            # `recorded` означает, что оператор отработал, а он пишет ровно два
+            # статуса — DEAD или READY; ветка выше забрала первый.
+            fate = "задача возвращена в очередь для повторной попытки"
         await journal.record(
             stage=_TASK_STAGES[task.kind],
             outcome=Outcome.UNKNOWN_FAILURE,
@@ -380,18 +406,22 @@ class Pipeline:
                 "task_id": str(task.id),
                 "task_kind": task.kind.value,
                 # Читается тестами и будущими метриками как признак смерти:
-                # текст причины для этого не годится, он для человека.
-                "task_status": status.value,
+                # текст причины для этого не годится, он для человека. Стоит
+                # ФАКТИЧЕСКИЙ статус из `FailResult`, в том числе когда отказ
+                # записан не был, — предположение о судьбе задачи в журнал
+                # попасть не имеет права.
+                "task_status": result.status.value,
                 "attempts": task.attempts,
                 "error_type": type(error).__name__,
             },
         )
-        # Судьба задачи возвращается вызывающему: `run_once` считает по ней
-        # `RoundResult.settled` (задача, ушедшая в повтор, очередь не
-        # покинула), и пересчитывать порог попыток на своей стороне он не
-        # имеет права — иначе `task_max_attempts` сравнивался бы в двух
+        # Судьба задачи возвращается вызывающему целиком, обеими половинами:
+        # `run_once` считает по ней `RoundResult.settled` (задача, ушедшая в
+        # повтор, очередь не покинула; отказ, который очередь не приняла, её
+        # не двигал вовсе), и пересчитывать порог попыток на своей стороне он
+        # не имеет права — иначе `task_max_attempts` сравнивался бы в двух
         # местах и мог бы разъехаться.
-        return status
+        return result
 
     async def _process_collect_list(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
@@ -723,7 +753,13 @@ def _task_url_raw(task: ClaimedTask) -> str | None:
     COLLECT_LIST, `url_raw` у FETCH_PAGE), а сам payload мог оказаться
     неожиданной формы — в том числе именно потому, что задача упала. Поэтому
     читается защитно: отсутствие адреса не должно превращать запись об отказе
-    во второе исключение поверх первого."""
+    во второе исключение поверх первого.
+
+    SQL-двойник этой функции — `queue.postgres._TASK_URL_RAW_SQL` (та же
+    дисциплина, что у `_ATTEMPTS_EXHAUSTED_SQL`): сторожу аренды тот же адрес
+    нужен пакетно, на строку он Python вызвать не может. Раздвоение ЯВНО
+    ВРЕМЕННОЕ и живёт ровно до задачи 3, которая заводит колонку
+    `task.url_raw` (Р4) и снимает обе копии — вместе с этой функцией."""
     payload = task.payload if isinstance(task.payload, dict) else {}
     raw = payload.get("entry_point_url") or payload.get("url_raw") or task.url_normalized
     return str(raw) if raw is not None else None

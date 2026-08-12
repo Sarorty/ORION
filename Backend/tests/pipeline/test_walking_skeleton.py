@@ -326,7 +326,8 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     # внутри обработки.
     assert crashed_task.status == TaskStatus.READY
     far_future = datetime.now(UTC) + timedelta(seconds=settings.task_lease_s + 3600)
-    assert await queue.reap_expired(far_future) == 0
+    reaped = await queue.reap_expired(far_future)
+    assert (reaped.requeued, reaped.dead) == (0, [])
 
     # Ждать реального времени незачем — тест про повторное скачивание, а не
     # про длительность паузы. Отматывается ровно тот срок, который круг САМ
