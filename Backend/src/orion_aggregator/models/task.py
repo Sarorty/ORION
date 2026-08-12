@@ -91,8 +91,14 @@ class Task(Base):
     status: Mapped[TaskStatus] = mapped_column(
         _enum_column(TaskStatus), nullable=False, default=TaskStatus.READY
     )
+    # ON DELETE RESTRICT, а не CASCADE (аудит этапа 0, находка 5.7; общее
+    # правило — в докстринге models/publication.py). Задача — не корпус, но и
+    # не пустое место: невыполненная задача, стёртая вместе с источником,
+    # уносит обнаруженный адрес, который больше нигде не записан, и делает
+    # это молча. Единственная цена решения — удаляющий источник обязан сперва
+    # разобраться с его очередью явным `DELETE FROM task`.
     source_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, sa.ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+        Uuid, sa.ForeignKey("sources.id", ondelete="RESTRICT"), nullable=False
     )
     url_normalized: Mapped[str | None] = mapped_column(nullable=True)
     host: Mapped[str | None] = mapped_column(nullable=True)

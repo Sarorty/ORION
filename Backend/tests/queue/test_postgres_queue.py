@@ -62,8 +62,12 @@ async def source_id(migrated_database: str) -> AsyncIterator[uuid.UUID]:
         yield sid
     finally:
         async with maker() as s:
-            # ON DELETE CASCADE на task.source_id заодно подчищает и задачи,
-            # которые тест успел поставить в очередь.
+            # Задачи удаляются ЯВНО и первыми: `task.source_id` объявлен
+            # ON DELETE RESTRICT (аудит этапа 0, находка 5.7 — удаление
+            # источника не имеет права молча уносить чужие строки), поэтому
+            # источник с непустой очередью не удалится. Это по-прежнему два
+            # оператора, а не обход строк по одной.
+            await s.execute(sa.delete(Task).where(Task.source_id == sid))
             await s.execute(sa.delete(Source).where(Source.id == sid))
             await s.commit()
         await engine.dispose()

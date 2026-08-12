@@ -77,8 +77,13 @@ class RawItem(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    # ON DELETE RESTRICT, а не CASCADE (аудит этапа 0, находка 5.7; общее
+    # правило — в докстринге models/publication.py): сырьё — тот же корпус,
+    # из него переизвлекают публикацию, когда правила разбора исправлены, и
+    # пережить источник оно не может (source_id NOT NULL). Значит, удаление
+    # источника с сохранённым сырьём обязано отказать, а не уносить сырьё.
     source_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, sa.ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+        Uuid, sa.ForeignKey("sources.id", ondelete="RESTRICT"), nullable=False
     )
     kind: Mapped[RawItemKind] = mapped_column(_enum_column(RawItemKind), nullable=False)
     url_raw: Mapped[str] = mapped_column(sa.Text, nullable=False)
