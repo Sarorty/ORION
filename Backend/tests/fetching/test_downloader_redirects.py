@@ -125,6 +125,39 @@ async def test_a_redirect_to_another_address_of_the_same_host_is_not_the_page_we
     )
 
 
+async def test_a_redirect_that_only_changes_a_query_parameter_is_another_address(
+    make_downloader,
+) -> None:
+    """СТОРОЖ НА СРАВНЕНИЕ ЗНАЧЕНИЙ, А НЕ ПУТЕЙ, которого не было: ревью
+    показало мутацией, что сравнение можно заменить на сравнение путей
+    (`.split("?")[0]`) и вся сюита останется зелёной — ни одна фикстура
+    редиректа не меняла ТОЛЬКО параметр запроса.
+
+    Различие не косметическое: `url_normalized` — ключ дедупликации И ключ
+    публикации, и параметры запроса в него входят (снимаются только метки
+    рассылки). Тело, полученное по `?id=2`, положенное на полку под `?id=1`, —
+    это ровно та ложная приёмка, которую чинит вся задача, только в мелком
+    масштабе.
+
+    На корпусе прогона таких расхождений ноль — значит сторож защищает от
+    будущей регрессии, а не от прошлой."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/p?id=1":
+            return httpx.Response(302, headers={"location": "https://a.example/p?id=2"})
+        return httpx.Response(
+            200, content=_ARTICLE_BODY, headers={"content-type": "text/html; charset=utf-8"}
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/p?id=1")
+
+    assert result.outcome is Outcome.ADDRESS_MOVED, (
+        "тело адреса ?id=2 принято под адресом ?id=1: сравниваются пути, а не адреса"
+    )
+    assert result.blob is None
+
+
 async def test_a_redirect_that_ends_on_a_missing_page_is_still_called_a_move(
     make_downloader,
 ) -> None:

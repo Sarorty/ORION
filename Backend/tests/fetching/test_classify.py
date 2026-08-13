@@ -172,10 +172,16 @@ def test_the_aws_waf_header_decides_by_its_value_not_by_its_presence() -> None:
     headers = {**_AWS_WAF_CHALLENGE_HEADERS, "x-amzn-waf-action": "allow"}
     body = _html_page(title="Обычная статья за AWS WAF", heading="Обычная статья", paragraphs=3)
     assert classify_body(200, headers, body) is Outcome.ACCEPTED
-    assert (
-        classify_body(405, {**_AWS_WAF_CHALLENGE_HEADERS, "x-amzn-waf-action": "CAPTCHA"}, b"")
-        is Outcome.BOT_PROTECTION
-    ), "значение сравнивается с учётом регистра — заголовки регистром не связаны"
+    # Регистр значения при этом НЕ РАЗЛИЧАЕТСЯ: сервер вправе написать его как
+    # угодно, и `captcha` от `CAPTCHA` отличается только тем, кто печатал
+    # заголовок. Первая редакция этого утверждения говорила обратное тому, что
+    # делает код («сравнивается с учётом регистра»), при зелёном тесте —
+    # найдено ревью прогоном.
+    for spelling in ("captcha", "CAPTCHA", " Captcha "):
+        assert (
+            classify_body(405, {**_AWS_WAF_CHALLENGE_HEADERS, "x-amzn-waf-action": spelling}, b"")
+            is Outcome.BOT_PROTECTION
+        ), f"написание {spelling!r} не опознано: значение сравнивается БЕЗ учёта регистра"
 
 
 def test_bot_protection_interstitial_is_detected_by_title_text_without_the_header() -> None:
@@ -900,6 +906,42 @@ def test_a_page_that_only_refreshes_itself_is_not_a_moved_address() -> None:
     редирект разметкой."""
     body = _html('<html><head><meta http-equiv="refresh" content="30"></head><body></body></html>')
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_a_markup_redirect_that_carries_a_script_is_still_a_moved_address() -> None:
+    """СТОРОЖ НА ВЫЧИТАНИЕ `script`/`style`, которого не было: ревью показало
+    мутацией, что вычитание можно снять целиком и вся сюита останется зелёной.
+
+    Класс, ради которого оно нужно, — заглушка-редирект СО СКРИПТОМ: тег
+    обновления плюс `location.href` в теге `<script>`. Без вычитания «видимым
+    текстом» становится текст скрипта, порог не срабатывает, и заглушка уходит
+    в терминальный `ACCEPTED` — то есть адрес закрывается навсегда телом,
+    которое ни одного слова материала не содержит."""
+    script = (
+        "window.setTimeout(function(){window.location.href='/new-place';},0);"
+        "var payload={campaign:'redirect',ts:1786638726,attempts:0,retry:true};" * 4
+    )
+    body = _html(
+        '<html><head><meta http-equiv="refresh" content="0;url=/new-place">'
+        f"<script>{script}</script></head><body></body></html>"
+    )
+    assert len(script) > 400, "скрипт короче порога — мутация вычитания не будет видна"
+    assert classify_body(200, _HTML, body) is Outcome.ADDRESS_MOVED
+
+
+def test_a_listing_whose_body_is_a_markup_redirect_is_not_a_moved_address() -> None:
+    """ВТОРАЯ ДВЕРЬ К ТЕРМИНАЛЬНОМУ ИСХОДУ, найденная ревью. `ADDRESS_MOVED`
+    закрывает ЗАДАЧУ, поэтому точка входа, чьё тело оказалось редиректом
+    разметкой, закрывала бы обход `complete()`-ом с первой попытки: источник
+    обошёлся бы ровно один раз в жизни и молча.
+
+    Это тот же дефект, что уже случался с картой сайта в `.xml.gz`: вердикт о
+    теле листинга выносит СБОРЩИК разбором, а не мы по разметке. Листингу такое
+    тело даёт `ACCEPTED`, и дальше сборщик скажет названный нетерминальный
+    отказ."""
+    body = _load_fixture("arctic_wolf_meta_refresh.html")
+    assert classify_body(200, _HTML, body, BodyExpectation.ARTICLE) is Outcome.ADDRESS_MOVED
+    assert classify_body(200, _HTML, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
 
 
 def test_a_stub_that_apologises_before_redirecting_is_still_a_moved_address() -> None:
