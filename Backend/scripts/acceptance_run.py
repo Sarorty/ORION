@@ -40,6 +40,16 @@
 Поэтому при срабатывании любого потолка скрипт печатает «результат не
 приёмочный» и выходит кодом 2, а числа не предъявляет вовсе.
 
+СВЕЖЕСТЬ БАЗЫ ПРОВЕРЯЕТСЯ, А НЕ ПРЕДПОЛАГАЕТСЯ. §5 методики называет второй
+проход по той же базе самым дорогим нарушением порядка: ворота стадии GATE
+отсеивают уже разобранные адреса своим решением, в знаменатель Р9 не входящим,
+и знаменатель второго прогона составили бы одни прошлые неудачи — «почти ноль
+по исправному коду». Том `pgdata_acceptance` именованный и переживает прогон
+намеренно, то есть база по умолчанию НЕ свежая на втором запуске. Поэтому
+перед постановкой задач прогон спрашивает базу о решениях и публикациях и при
+непустом ответе отказывается работать (`--allow-dirty-database` продолжает, но
+не молча).
+
 ПОТОЛКИ — ТРИ, И КАЖДЫЙ ЗАКАНЧИВАЕТ ПРОГОН, А НЕ ЗАМЕДЛЯЕТ ЕГО. Время
 (`--max-duration`), число кругов (`--max-rounds`) и рост памяти
 (`--rss-growth-mb` / `--max-rss-mb`). Потолок времени продублирован сигналом
@@ -86,10 +96,12 @@ from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.metrics import (
     DownloadSuccessRate,
     SourceDownloadRate,
+    SourceGenericShare,
     UnknownSubsetError,
     download_success_rate,
     download_success_rate_by_source,
     generic_outcome_counts,
+    generic_outcome_share_by_source,
     refetch_ratio,
 )
 from orion_aggregator.models.reachable_subset import ReachableSubset, ReachableSubsetMember
@@ -105,9 +117,13 @@ logger = logging.getLogger("acceptance_run")
 EXIT_OK = 0
 """Прогон сошёлся сам, порог по доле успешных скачиваний взят."""
 EXIT_SETUP_FAILED = 1
-"""Прогон не начинался: сверка носителей, метка снимка, пустое подмножество."""
+"""Прогон НЕ НАЧИНАЛСЯ и база осталась свежей: сверка носителей не сошлась,
+подмножество пусто, база несвежая (§5 методики). Ключевое здесь — вторая
+половина: код 1 говорит вызывающему, что базу можно переиспользовать."""
 EXIT_NOT_ACCEPTANCE = 2
-"""Сработал потолок. Числа не предъявляются: они были бы занижены."""
+"""Обход СОСТОЯЛСЯ, но числа предъявлять нельзя: сработал потолок либо метка
+подмножества исчезла между сверкой и снятием метрики. Числа были бы занижены,
+а база больше не свежая — повтор только на новой."""
 EXIT_THRESHOLD_MISSED = 3
 """Прогон сошёлся, отчёт полон, порог НЕ взят. Это факт, а не сбой, — но и не
 успех, и молчаливым нулём выхода он притворяться не должен."""
@@ -161,18 +177,36 @@ def read_rss_bytes() -> int | None:
     return pages * os.sysconf("SC_PAGE_SIZE")
 
 
-def container_memory_limit_bytes() -> int | None:
+CGROUP_LIMIT_PATHS = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+"""Где лежит действующий лимит памяти: cgroup v2, затем v1. Порядок значим —
+в системе с обоими интерфейсами действует v2."""
+
+
+def container_memory_limit_bytes(paths: Sequence[Path] | None = None) -> int | None:
     """Лимит памяти, ФАКТИЧЕСКИ наложенный на контейнер (cgroup v2, затем v1).
 
     Прогон обязан печатать лимит, под которым шёл, а не тот, что написан в
     `docker-compose.yml`: написанный и действующий лимит различаются только
     проверкой, и отчёт о прогоне — последнее место, где эту разницу ещё можно
     заметить.
+
+    `paths` — не настройка, а ШОВ ДЛЯ ПРОВЕРКИ. Разбор здесь нетривиален
+    (`max` словом, огромное число вместо слова у v1, отсутствие файлов вне
+    Linux), а вся функция существует ради ОДНОЙ строки отчёта; проверить её
+    можно только подсунув ей файлы, и без этого параметра «НЕ НАЛОЖЕН» под
+    действующим лимитом ничем не отличалось бы от правды. Прод-путь параметр
+    не передаёт и работает по умолчанию.
+
+    Умолчание разрешается ВНУТРИ, а не в сигнатуре: значение умолчания
+    вычисляется один раз при определении функции, и `CGROUP_LIMIT_PATHS`,
+    подставленный туда, был бы копией, которую уже ничем не подменить — то
+    есть сами пути (единственное, что отличает эту функцию от разбора строки)
+    остались бы вне проверки.
     """
-    for path in (
-        Path("/sys/fs/cgroup/memory.max"),
-        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-    ):
+    for path in CGROUP_LIMIT_PATHS if paths is None else paths:
         try:
             raw = path.read_text(encoding="ascii").strip()
         except OSError:
@@ -292,6 +326,12 @@ class RunOutcome:
     by_source: list[SourceDownloadRate] = field(default_factory=list)
     generic_share: float | None = None
     generic_counts: tuple[int, int] = (0, 0)
+    generic_by_source: list[SourceGenericShare] = field(default_factory=list)
+    """Обобщённые исходы В РАЗБИВКЕ ПО ИСТОЧНИКАМ. Шаг 6 методики отвечает
+    именно ею на вопрос «чья это поломка»: размазано ровным слоем — наш
+    загрузчик, сосредоточено в двух-трёх источниках — эти сайты. Строка с
+    `source_id=None` (решения без источника) законна и не выбрасывается: сумма
+    разбивки обязана сходиться с общей цифрой."""
     refetch: float | None = None
     memory_limit_bytes: int | None = None
     rss_samples: list[tuple[float, int]] = field(default_factory=list)
@@ -392,6 +432,32 @@ async def fetch_stage_outcomes(
         {"since": since, "until": until, "stage": PipelineStage.FETCH.value},
     )
     return {str(row["outcome"]): int(row["n"]) for row in rows.mappings()}
+
+
+async def previous_run_traces(session: AsyncSession) -> dict[str, int]:
+    """Следы прошлых прогонов в базе: решения журнала и публикации.
+
+    Спрашивается ИМЕННО ЭТО, а не «есть ли задачи» или «есть ли источники»:
+    реестр и снимок подмножества в базе к началу прогона обязаны быть (их
+    кладут шаги 1 и 2 методики), а вот решение и публикация появляются только
+    от прогона — своего или чужого. Публикация спрашивается наравне с решением
+    потому, что именно она отсеивает адрес на воротах стадии GATE второго
+    прохода (§5 методики): база, из которой журнал вычистили, а полку оставили,
+    испортит число ровно так же.
+    """
+    row = (
+        (
+            await session.execute(
+                sa.text(
+                    "SELECT (SELECT count(*) FROM decision) AS decisions, "
+                    "(SELECT count(*) FROM publication) AS publications"
+                )
+            )
+        )
+        .mappings()
+        .one()
+    )
+    return {"решений": int(row["decisions"]), "публикаций": int(row["publications"])}
 
 
 async def drain_queue(
@@ -560,9 +626,13 @@ def format_report(outcome: RunOutcome) -> str:
     add(f"ЧИСЛО 1. ДОЛЯ УСПЕШНЫХ СКАЧИВАНИЙ (порог ≥ {threshold_text})")
     add("-" * 78)
     add(f"    download_success_rate = {_percent(rate.value)}")
-    add(
-        f"    порог взят:             {rate.value is not None and rate.value >= DOWNLOAD_SUCCESS_THRESHOLD}"
-    )
+    # «да»/«нет», а не `True`/`False`. Отчёт целиком переносится в документ
+    # приёмки и читается заказчиком: питоновский литерал в русской строке
+    # читается как след отладки, а строкой ниже стоят «страниц взято» и
+    # «размер подмножества» — то есть вердикт обязан быть того же языка, что
+    # и всё вокруг него.
+    taken = rate.value is not None and rate.value >= DOWNLOAD_SUCCESS_THRESHOLD
+    add(f"    порог взят:             {'да' if taken else 'нет'}")
     add(f"    страниц взято:          {rate.pages_taken}")
     add(f"    страниц с исходом:      {rate.pages_settled}")
     add(f"    размер подмножества:    {rate.subset_size} достижимых источников")
@@ -634,6 +704,21 @@ def format_report(outcome: RunOutcome) -> str:
         + ("нет данных" if outcome.generic_share is None else f"{outcome.generic_share:.4f}")
         + f"   ({generic} из {total}, порог ≤ 0,01)"
     )
+    # РАЗБИВКА СТОИТ ВПЛОТНУЮ К ОБЩЕЙ ЦИФРЕ, а не в отдельном разделе: одна
+    # без другой не читается. Общая доля отвечает «сколько исходов мы не
+    # смогли назвать», разбивка — «чья это поломка»: размазанное ровным слоем
+    # значение указывает на наш загрузчик, сосредоточенное в двух-трёх
+    # источниках — на эти сайты (шаг 6 методики). Сумма разбивки обязана
+    # сходиться с числами строкой выше, поэтому строка «без источника»
+    # печатается наравне с остальными, а не отбрасывается как безымянная.
+    add("    generic_outcome_share по источникам (сумма сходится с цифрой выше):")
+    if not outcome.generic_by_source:
+        add("        решений групп «взять/извлечь не удалось» в окне нет")
+    for share in outcome.generic_by_source:
+        culprit = share.source_name if share.source_name is not None else "БЕЗ ИСТОЧНИКА"
+        if len(culprit) > 30:
+            culprit = culprit[:27] + "..."
+        add(f"        {culprit:<30} {share.generic:>5} из {share.total:>5}   {share.share:.4f}")
     add(
         "    refetch_ratio         = "
         + ("нет данных" if outcome.refetch is None else f"{outcome.refetch:.4f}")
@@ -679,6 +764,16 @@ def report_as_json(outcome: RunOutcome) -> dict[str, Any]:
         "decisions_by_stage": outcome.decisions_by_stage,
         "fetch_outcomes": outcome.fetch_outcomes,
         "generic_outcome_share": outcome.generic_share,
+        "generic_outcome_share_by_source": [
+            {
+                "source_id": None if row.source_id is None else str(row.source_id),
+                "source_name": row.source_name,
+                "generic": row.generic,
+                "total": row.total,
+                "share": row.share,
+            }
+            for row in outcome.generic_by_source
+        ],
         "refetch_ratio": outcome.refetch,
     }
     if rate is not None:
@@ -741,9 +836,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         prog="python scripts/acceptance_run.py",
         description=(
             "Приёмочный прогон этапа 1: один обход достижимого подмножества и метрика Р9. "
-            "Идёт по базе, указанной ORION_DATABASE_URL, и требует СВЕЖЕЙ базы: "
-            "на второй проход по той же базе ворота отсеют уже разобранные адреса, "
-            "и знаменатель составят одни прошлые неудачи."
+            "Идёт по базе, указанной ORION_DATABASE_URL, и требует СВЕЖЕЙ базы — "
+            "спрашивает её об этом сам и при следах прошлого прогона отказывается "
+            "работать: на второй проход по той же базе ворота отсеют уже разобранные "
+            "адреса, и знаменатель составят одни прошлые неудачи."
         ),
     )
     parser.add_argument("--subset", required=True, help="метка снимка достижимого подмножества")
@@ -775,6 +871,14 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--rss-growth-samples", type=int, default=5)
     parser.add_argument("--max-rss-mb", type=int, default=None, help="жёсткий потолок RSS")
+    parser.add_argument(
+        "--allow-dirty-database",
+        action="store_true",
+        help=(
+            "продолжить на базе со следами прошлого прогона; число такого прогона занижено "
+            "по §5 методики и приёмочным не является"
+        ),
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="куда положить отчёт в JSON")
     return parser.parse_args(argv)
 
@@ -796,6 +900,12 @@ async def measure(
     )
     counts = await generic_outcome_counts(session, since=since, until=until)
     outcome.generic_share, outcome.generic_counts = counts.share, (counts.generic, counts.total)
+    # Разбивка снимается ТЕМ ЖЕ окном, что и общая цифра, и без `limit`:
+    # отрезанный хвост не сошёлся бы с числами строкой выше, а сходимость —
+    # единственное, чем разбивка доказывает, что она про то же самое.
+    outcome.generic_by_source = await generic_outcome_share_by_source(
+        session, since=since, until=until
+    )
     outcome.refetch = await refetch_ratio(session, since=since, until=until)
 
 
@@ -828,6 +938,41 @@ async def main(argv: Sequence[str] | None = None) -> int:
             print(f"В снимке «{args.subset}» нет достижимых источников.", file=sys.stderr)
             return EXIT_SETUP_FAILED
         print(f"Достижимых источников в снимке: {len(sources)}")
+
+        # СВЕЖЕСТЬ БАЗЫ — ВОПРОС, А НЕ ПОЖЕЛАНИЕ В ДОКУМЕНТЕ. §5 методики
+        # называет второй проход по той же базе самым дорогим нарушением
+        # порядка: ворота стадии GATE отсеют уже разобранные адреса своим
+        # решением, которое в знаменатель Р9 не входит, до загрузчика доедут
+        # одни прошлые неудачи, и метрика покажет почти ноль ПО ИСПРАВНОМУ
+        # КОДУ. При этом том `pgdata_acceptance` именованный и переживает
+        # прогон намеренно — то есть база по умолчанию НЕ свежая на втором
+        # запуске, и вопрос ей задать некому, кроме этих строк.
+        #
+        # Спрашивается ДО постановки задач и до записи слепка конфигурации:
+        # отказ обязан оставить базу ровно такой, какой её застали, — иначе
+        # код 1 («прогон не начался, база осталась свежей») врал бы уже сам.
+        async with session_factory() as session:
+            traces = await previous_run_traces(session)
+        if any(traces.values()):
+            found = ", ".join(f"{what} {count}" for what, count in traces.items())
+            if not args.allow_dirty_database:
+                print(
+                    f"База НЕ СВЕЖАЯ: в ней уже есть следы прогона ({found}).\n"
+                    "§5 методики: на втором проходе по той же базе ворота стадии GATE "
+                    "отсеют уже разобранные адреса своим решением, в знаменатель Р9 не "
+                    "входящим, и знаменатель составят одни прошлые неудачи — метрика "
+                    "покажет почти ноль по исправному коду.\n"
+                    "Повтор прогона делается на НОВОЙ базе (реестр и снимок импортируются "
+                    "заново). Осознанное продолжение — флагом --allow-dirty-database.",
+                    file=sys.stderr,
+                )
+                return EXIT_SETUP_FAILED
+            print(
+                f"ПРЕДУПРЕЖДЕНИЕ: база не свежая ({found}), прогон продолжен по флагу "
+                "--allow-dirty-database. Его число занижено по §5 методики и приёмочным "
+                "НЕ является.",
+                file=sys.stderr,
+            )
 
         worker_id = make_worker_id(settings.worker_id_prefix)
 
@@ -937,8 +1082,25 @@ async def main(argv: Sequence[str] | None = None) -> int:
                             until=last + dt.timedelta(minutes=1),
                         )
                     except UnknownSubsetError as error:
-                        print(f"Метка подмножества неизвестна базе: {error}", file=sys.stderr)
-                        return EXIT_SETUP_FAILED
+                        # КОД 2, А НЕ 1, И РАЗНИЦА НЕ В ОТТЕНКЕ. Сюда попадают
+                        # только тогда, когда метка исчезла из базы МЕЖДУ
+                        # сверкой носителей и снятием метрики, то есть после
+                        # состоявшегося обхода: задачи поставлены, решения в
+                        # журнале, база больше не свежая. Код 1 означает
+                        # «прогон не начался, базу можно переиспользовать» —
+                        # прочитав его здесь, оператор запустил бы повтор на
+                        # грязной базе и получил бы «почти ноль по исправному
+                        # коду» (§5 методики), то есть самую дорогую ошибку
+                        # порядка из всех описанных.
+                        print(
+                            f"\nМетка подмножества исчезла из базы между сверкой и снятием "
+                            f"метрики: {error}\n"
+                            "ОБХОД ПРИ ЭТОМ СОСТОЯЛСЯ: задачи поставлены, решения в журнале, "
+                            "база больше НЕ СВЕЖАЯ. Считать по этому прогону нечего, "
+                            "РЕЗУЛЬТАТ НЕ ПРИЁМОЧНЫЙ; повтор — только на новой базе (§5).",
+                            file=sys.stderr,
+                        )
+                        return EXIT_NOT_ACCEPTANCE
 
         print()
         print(format_report(outcome))

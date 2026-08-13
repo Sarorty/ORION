@@ -19,41 +19,86 @@
 * отчёт при оборванном прогоне — что он не предъявляет чисел вовсе, и что два
   его представления (текст и JSON) берут числа из одного места.
 
-Ни один тест здесь в сеть не ходит и базу не трогает: предмет — арифметика и
-ветвления, а не SQL.
+ЧАСТЬ СЦЕН БЬЁТ ПО `main(argv)`, А НЕ ПО ЕГО ЧАСТЯМ, И ЭТО НЕ ИЗБЫТОЧНОСТЬ.
+Оба дефекта, случившиеся в этой задаче на самом деле, — обезвреженная бомба
+(строка `setitimer` не попала в коммит) и потерянный `crawl_id` — жили ИМЕННО
+в `main`, при исправных `install_time_bomb` и `Pipeline.enqueue_source`.
+Сторож функции такой дефект не видит: функция исправна, её просто не позвали
+или позвали не так. Поэтому проверяется факт и форма ВЫЗОВА, а прогон идёт по
+настоящей базе — своей, эфемерной (`run_database`), потому что `main` коммитит
+по-настоящему и savepoint-изоляция обычной тестовой сессии его не удержит.
+
+В СЕТЬ НЕ ХОДИТ НИ ОДИН ТЕСТ. Прод-путь `main` собирает клиент сам через
+`make_http_client(settings)`; сцены подменяют по имени модуля ЭТУ ФАБРИКУ, а не
+правят прод-путь ради теста, и отдают ей `httpx.MockTransport` поверх
+маршрутов, написанных прямо здесь (тем же приёмом, что `tests/pipeline/
+conftest.py`). Каждый запрос записывается, и сцена сквозного прогона отдельно
+утверждает, что ни один из них не ушёл за пределы вымышленных хостов.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import datetime as dt
+import json
 import os
 import re
 import subprocess
 import sys
 import textwrap
 import time
+import uuid
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC
 from pathlib import Path
 
+import acceptance_data
 import acceptance_run
+import httpx
 import pytest
+import pytest_asyncio
+import sqlalchemy as sa
 from acceptance_run import (
     DOWNLOAD_SUCCESS_THRESHOLD,
     EXIT_NOT_ACCEPTANCE,
+    EXIT_OK,
+    EXIT_SETUP_FAILED,
+    TIME_BOMB_GRACE_S,
     DrainResult,
     MemoryWatchdog,
     RunOutcome,
+    container_memory_limit_bytes,
     drain_queue,
     format_report,
+    measure,
     parse_duration,
     report_as_json,
 )
+from alembic import command
+from alembic.config import Config
+from db_provisioning import (
+    build_database_url,
+    create_database,
+    drop_database,
+    generate_database_name,
+    maintenance_url,
+)
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from orion_aggregator.api import app as api_app
 from orion_aggregator.config import Settings, get_settings
-from orion_aggregator.metrics import DownloadSuccessRate, SubsetCoverage
+from orion_aggregator.db.session import make_engine
+from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching.client import make_http_client
+from orion_aggregator.metrics import (
+    DownloadSuccessRate,
+    SourceDownloadRate,
+    SourceGenericShare,
+    SubsetCoverage,
+    UnknownSubsetError,
+)
 from orion_aggregator.pipeline import RoundResult
 
 MIB = 1048576
@@ -67,7 +112,7 @@ SOON = NOW + dt.timedelta(seconds=2)
 # --------------------------------------------------------------------------
 
 
-def test_the_acceptance_threshold_equals_the_one_the_http_surface_publishes():
+def test_the_acceptance_threshold_equals_the_one_the_http_surface_publishes() -> None:
     """Порог живёт в ДВУХ местах: приватной константой модуля HTTP-выдачи и
     копией в приёмочном прогоне (импортировать приватное имя чужого модуля
     прогон не вправе). Разъехавшись, две копии вынесут по одним и тем же данным
@@ -81,7 +126,7 @@ def test_the_acceptance_threshold_equals_the_one_the_http_surface_publishes():
 # --------------------------------------------------------------------------
 
 
-def test_four_hours_are_not_four_seconds():
+def test_four_hours_are_not_four_seconds() -> None:
     """ГЛАВНАЯ сцена разбора. Потолок задаётся в брифе как `4h`; прочитанный
     как «4», он даёт прогон с потолком в четыре секунды — а такой прогон не
     падает и не жалуется, он просто заканчивается быстро и выглядит обычным.
@@ -101,7 +146,7 @@ def test_four_hours_are_not_four_seconds():
         ("1.5h", 5400.0),
     ],
 )
-def test_a_duration_is_read_with_its_suffix(text: str, seconds: float):
+def test_a_duration_is_read_with_its_suffix(text: str, seconds: float) -> None:
     """Голое число — секунды (так его понимает и `sleep`), суффикс умножает.
     Дробное значение законно: `1.5h` короче, чем `90m`, и обе записи обязаны
     давать одно и то же число."""
@@ -109,7 +154,7 @@ def test_a_duration_is_read_with_its_suffix(text: str, seconds: float):
 
 
 @pytest.mark.parametrize("text", ["пять", "", "-1", "0", "4x"])
-def test_a_duration_that_does_not_parse_is_refused_not_guessed(text: str):
+def test_a_duration_that_does_not_parse_is_refused_not_guessed(text: str) -> None:
     """Мусор обязан ронять разбор аргументов, а не превращаться в какое-нибудь
     значение по умолчанию. Ноль и отрицательное — тоже мусор: потолок «ноль
     секунд» и потолок «минус секунда» не бывают, а прогон с таким потолком
@@ -154,7 +199,7 @@ def _feed(watchdog: MemoryWatchdog, values: list[int]) -> str | None:
     return reason
 
 
-def test_a_flat_series_is_not_a_leak():
+def test_a_flat_series_is_not_a_leak() -> None:
     """Плато — нормальная жизнь процесса: разобрали ленту, память вернулась в
     пул аллокатора и стоит. Сторож, объявляющий течью это, останавливает
     четырёхчасовой прогон на первом же часе и требует расследования там, где
@@ -162,7 +207,7 @@ def test_a_flat_series_is_not_a_leak():
     assert _feed(_watchdog(), [400 * MIB] * 8) is None
 
 
-def test_an_oscillating_series_is_not_a_leak():
+def test_an_oscillating_series_is_not_a_leak() -> None:
     """Ряд «вверх-вниз» — это работа с пиками, а не рост без плато. Условие
     сторожа — СТРОГО возрастающие подряд; любое снижение внутри окна разрывает
     цепочку, и это существенно: без строгости течью объявляется всякий
@@ -171,7 +216,7 @@ def test_an_oscillating_series_is_not_a_leak():
     assert _feed(_watchdog(), values) is None
 
 
-def test_a_single_jump_smaller_than_the_limit_is_work_not_a_leak():
+def test_a_single_jump_smaller_than_the_limit_is_work_not_a_leak() -> None:
     """Ряд строго возрастает, но суммарно вырос МЕНЬШЕ порога. Разбор большой
     ленты выглядит именно так, и объявлять течью каждый такой подъём — значит
     сделать сторожа неотличимым от помехи: его отключат целиком, и настоящая
@@ -180,7 +225,7 @@ def test_a_single_jump_smaller_than_the_limit_is_work_not_a_leak():
     assert _feed(_watchdog(growth_limit_bytes=256 * MIB, growth_samples=5), values) is None
 
 
-def test_a_window_of_strictly_growing_samples_over_the_limit_is_a_leak():
+def test_a_window_of_strictly_growing_samples_over_the_limit_is_a_leak() -> None:
     """Вторая половина: сторож обязан СРАБАТЫВАТЬ. Пять строго возрастающих
     замеров подряд с приростом ровно в порог — это и есть медленная течь,
     которая до потолка контейнера дойдёт через час.
@@ -197,7 +242,7 @@ def test_a_window_of_strictly_growing_samples_over_the_limit_is_a_leak():
     assert "256" in reason, f"причина не называет прирост: {reason!r}"
 
 
-def test_the_hard_ceiling_trips_regardless_of_the_shape_of_the_series():
+def test_the_hard_ceiling_trips_regardless_of_the_shape_of_the_series() -> None:
     """Потолок и правило роста ловят РАЗНОЕ. Быстрый выброс приходит одним
     замером и никакого «окна возрастающих» не образует — правило роста его не
     видит вовсе. Поэтому потолок судит одно значение и форму ряда не
@@ -212,7 +257,7 @@ def test_the_hard_ceiling_trips_regardless_of_the_shape_of_the_series():
     assert _feed(falling, [4096 * MIB - step * 16 * MIB for step in range(4)]) is not None
 
 
-def test_an_incomplete_window_is_not_judged_at_all():
+def test_an_incomplete_window_is_not_judged_at_all() -> None:
     """Пока замеров меньше `growth_samples`, судить не по чему. Без этого
     правила первый же всплеск на старте прогона (прогрев соединений, чтение
     снимка) даёт «рост подряд» на двух замерах и убивает прогон в первую
@@ -221,12 +266,171 @@ def test_an_incomplete_window_is_not_judged_at_all():
     assert _feed(_watchdog(growth_limit_bytes=256 * MIB, growth_samples=5), values) is None
 
 
-def test_no_ceiling_means_no_ceiling_not_a_ceiling_of_zero():
+def test_no_ceiling_means_no_ceiling_not_a_ceiling_of_zero() -> None:
     """`--max-rss-mb` не задан — значит потолка нет. Прочитанный как ноль, он
     делал бы неприёмочным ЛЮБОЙ прогон: RSS процесса всегда больше нуля, и
     первый же замер обрывал бы обход."""
     watchdog = _watchdog(max_rss_bytes=None)
     assert _feed(watchdog, [16384 * MIB] * 3) is None
+
+
+# --------------------------------------------------------------------------
+# 3a. Сам цикл замеров: правило применяется ровно в одном месте, и это оно
+# --------------------------------------------------------------------------
+
+
+class _ScriptedRss:
+    """Замеры RSS по написанному ряду; `None` после его исчерпания.
+
+    `None` — не заглушка ради удобства, а штатный выход из цикла: `watch()`
+    возвращается, когда мерить нечем (`/proc/self/statm` вне Linux). Сцена
+    пользуется тем же выходом, чтобы не гонять цикл вечно и не останавливать
+    его тем самым `stop`, который она же и проверяет.
+    """
+
+    def __init__(self, values: list[int]) -> None:
+        self.values = values
+        self.taken = 0
+
+    def __call__(self) -> int | None:
+        if self.taken >= len(self.values):
+            return None
+        value = self.values[self.taken]
+        self.taken += 1
+        return value
+
+
+def _watching(
+    monkeypatch: pytest.MonkeyPatch,
+    values: list[int],
+    *,
+    growth_limit_bytes: int = 256 * MIB,
+    growth_samples: int = 5,
+) -> MemoryWatchdog:
+    """Сторож с подменённым замерщиком и коротким периодом — тот, у которого
+    сцена зовёт НАСТОЯЩИЙ `watch()`.
+
+    Ряд отматывается назад после сборки сторожа намеренно: конструктор берёт
+    один замер, чтобы узнать, умеет ли система мерить RSS вообще
+    (`available`), и без отмотки сцена задавала бы циклу не тот ряд, который
+    написала.
+    """
+    monkeypatch.setattr(acceptance_run, "read_rss_bytes", _ScriptedRss(values))
+    watchdog = MemoryWatchdog(
+        interval_s=0.001,
+        max_rss_bytes=None,
+        growth_limit_bytes=growth_limit_bytes,
+        growth_samples=growth_samples,
+        stop=asyncio.Event(),
+    )
+    acceptance_run.read_rss_bytes.taken = 0  # type: ignore[attr-defined]
+    return watchdog
+
+
+async def test_the_watch_loop_accumulates_the_samples_it_takes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ПЕРВАЯ половина тела цикла: замер обязан попадать в накопитель.
+
+    Правило роста судит ОКНО последних замеров, то есть читает ровно этот
+    накопитель. Выключенный накопитель не ломает ничего видимого: сторож
+    продолжает крутиться, печатать строки в лог и никогда ничего не находить —
+    течь просто перестаёт останавливать прогон. Сцены, заполняющие `samples`
+    руками, этого не видят по построению: они проверяют правило в обход
+    единственного места, где оно применяется.
+    """
+    values = [400 * MIB, 401 * MIB, 402 * MIB]
+    watchdog = _watching(monkeypatch, values)
+
+    await watchdog.watch()
+
+    assert [rss for _, rss in watchdog.samples] == values
+    assert all(elapsed >= 0.0 for elapsed, _ in watchdog.samples)
+    assert watchdog.tripped_reason is None
+    assert not watchdog._stop.is_set(), "плоский ряд остановил прогон"
+
+
+async def test_the_watch_loop_stops_the_run_on_a_growing_series(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ВТОРАЯ половина тела цикла: приговор обязан выноситься и доходить до
+    `stop`.
+
+    Замена приговора на `None` — самая тихая из возможных поломок сторожа:
+    замеры накапливаются, лог полон строк «RSS … МиБ», прогон идёт до конца, и
+    единственное, чего больше не происходит, — остановки по течи. Проверяется
+    оба следа сразу: названная причина (её человек прочитает в логе) и
+    выставленный `stop` (по нему обход возвращает потолок «память»).
+    """
+    values = [100 * MIB + step * 64 * MIB for step in range(5)]
+    watchdog = _watching(monkeypatch, values, growth_limit_bytes=256 * MIB, growth_samples=5)
+
+    await watchdog.watch()
+
+    assert watchdog.tripped_reason is not None
+    assert "рост RSS без плато" in watchdog.tripped_reason
+    assert watchdog._stop.is_set(), "течь названа, но обход о ней не узнал"
+    assert len(watchdog.samples) == 5
+
+
+# --------------------------------------------------------------------------
+# 3b. Лимит памяти контейнера: единственная строка отчёта, ради которой
+# функция написана, — и четыре способа напечатать в ней неправду
+# --------------------------------------------------------------------------
+
+
+def _cgroup_file(tmp_path: Path, name: str, content: str) -> Path:
+    path = tmp_path / name
+    path.write_text(content, encoding="ascii")
+    return path
+
+
+def test_the_container_limit_is_read_from_the_first_file_that_carries_one(
+    tmp_path: Path,
+) -> None:
+    """Обычный случай: v2 нет, лимит лежит в v1 — читается он, а не «лимита
+    нет». Отсутствие файла — это «спроси следующий», а не ответ."""
+    absent = tmp_path / "memory.max"
+    v1 = _cgroup_file(tmp_path, "memory.limit_in_bytes", "2147483648\n")
+
+    assert container_memory_limit_bytes([absent, v1]) == 2147483648
+
+
+def test_the_word_max_means_the_container_has_no_limit(tmp_path: Path) -> None:
+    """cgroup v2 без лимита пишет слово `max`. Прочитанное как число, оно
+    уронило бы разбор; прочитанное как «лимит есть», превратило бы отчёт в
+    ложь противоположного знака."""
+    v2 = _cgroup_file(tmp_path, "memory.max", "max\n")
+
+    assert container_memory_limit_bytes([v2]) is None
+
+
+def test_a_cgroup_v1_sentinel_is_not_a_limit_of_eight_exabytes(tmp_path: Path) -> None:
+    """cgroup v1 без лимита отдаёт заведомо огромное число, а не слово. Взятое
+    за чистую монету, оно напечатало бы «Лимит памяти контейнера: 8388608.00
+    ГиБ» — строку, которая выглядит осмысленной и означает ровно обратное."""
+    v1 = _cgroup_file(tmp_path, "memory.limit_in_bytes", "9223372036854771712\n")
+
+    assert container_memory_limit_bytes([v1]) is None
+
+
+def test_no_cgroup_files_at_all_means_no_limit(tmp_path: Path) -> None:
+    """Вне Linux (разработка идёт на macOS) файлов нет вовсе. Это законный
+    `None`, и он же — единственный случай, в котором строка «НЕ НАЛОЖЕН»
+    правдива."""
+    assert container_memory_limit_bytes([tmp_path / "нет-такого", tmp_path / "и-такого"]) is None
+
+
+def test_the_limit_is_read_by_the_default_paths_when_none_are_given(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Умолчание — не украшение сигнатуры: прод-путь зовёт функцию БЕЗ
+    аргумента, и сцены выше проверяли бы разбор, оставив пути непроверенными.
+    Здесь подменяются сами умолчания — то, чем функция пользуется в бою."""
+    limit = _cgroup_file(tmp_path, "memory.max", "1073741824\n")
+    monkeypatch.setattr(acceptance_run, "CGROUP_LIMIT_PATHS", (limit,))
+
+    assert acceptance_run.container_memory_limit_bytes() == 1073741824
 
 
 # --------------------------------------------------------------------------
@@ -301,7 +505,7 @@ async def _drain(
 
 async def test_three_consecutive_quiet_rounds_end_the_run_by_convergence(
     brisk_settings: Settings,
-):
+) -> None:
     """Сошедшийся прогон — единственный, чьи числа предъявляются. «Тихий» —
     это `claimed == 0` И `next_ready_at is None`; три подряд означают три
     независимых подтверждения, разнесённых сном воркера, а не одно."""
@@ -317,7 +521,7 @@ async def test_three_consecutive_quiet_rounds_end_the_run_by_convergence(
 
 async def test_an_empty_round_that_names_a_wake_up_time_is_not_a_quiet_round(
     brisk_settings: Settings,
-):
+) -> None:
     """ГЛАВНАЯ сцена критерия остановки, и ломался на ней этап 0. `claimed == 0`
     означает и «очередь пуста», и «все готовые задачи отсеяны воротами хоста»;
     различает эти два состояния только `next_ready_at`. Цикл `while claimed`
@@ -343,7 +547,7 @@ async def test_an_empty_round_that_names_a_wake_up_time_is_not_a_quiet_round(
 
 async def test_the_quiet_round_counter_resets_on_any_round_that_did_work(
     brisk_settings: Settings,
-):
+) -> None:
     """Требуется три тихих круга ПОДРЯД, а не три штуки за прогон. Круг,
     взявший задачу, доказывает, что очередь была не пуста, — и обнуляет все
     накопленные подтверждения: между двумя тихими кругами задача может
@@ -364,7 +568,7 @@ async def test_the_quiet_round_counter_resets_on_any_round_that_did_work(
     assert (result.rounds, result.claimed, result.settled) == (5, 1, 1)
 
 
-async def test_the_round_ceiling_ends_the_run_without_convergence(brisk_settings: Settings):
+async def test_the_round_ceiling_ends_the_run_without_convergence(brisk_settings: Settings) -> None:
     """Потолок кругов заканчивает прогон, а не замедляет его, и сошедшимся его
     не делает: `converged` и `ceiling` — два разных факта, и оборванный прогон
     обязан называть себя оборванным."""
@@ -380,7 +584,7 @@ async def test_the_round_ceiling_ends_the_run_without_convergence(brisk_settings
 
 async def test_a_deadline_already_in_the_past_stops_the_run_before_the_first_round(
     brisk_settings: Settings,
-):
+) -> None:
     """Потолок времени проверяется ДО круга, а не после. Круг приёмочного
     прогона — это обращения к чужим сайтам; начатый за просроченным сроком, он
     и время потратит, и решения в журнал допишет, а прогон всё равно окажется
@@ -397,7 +601,7 @@ async def test_a_deadline_already_in_the_past_stops_the_run_before_the_first_rou
 
 async def test_a_watchdog_that_already_tripped_stops_the_run_by_memory(
     brisk_settings: Settings,
-):
+) -> None:
     """Сторож памяти останавливает обход тем же способом, что и остальные
     потолки, — через `stop`, и обход обязан назвать этот потолок по имени.
     Безымянный обрыв в отчёте («прогон закончился») не отличим от сошедшегося
@@ -429,7 +633,7 @@ _TIME_BOMB_CHILD = textwrap.dedent(
 )
 
 
-def test_a_hung_run_is_killed_by_the_time_bomb_instead_of_hanging_forever():
+def test_a_hung_run_is_killed_by_the_time_bomb_instead_of_hanging_forever() -> None:
     """Правило ветки — «вечный цикл падает, а не вешает прогон», и проверить
     его чтением нельзя: обработчик `SIGALRM` выходит из процесса через
     `os._exit`, то есть внутри pytest он унёс бы с собой всю сюиту. Поэтому
@@ -525,7 +729,7 @@ def _measured_outcome() -> RunOutcome:
     )
 
 
-def test_a_run_stopped_by_a_ceiling_publishes_no_numbers_at_all():
+def test_a_run_stopped_by_a_ceiling_publishes_no_numbers_at_all() -> None:
     """Оборванный прогон не предъявляет чисел ВОВСЕ, а не «предъявляет с
     оговоркой». При счёте по адресам обрыв означает не «меньше строк», а
     систематическое занижение: каждый недоделанный адрес засчитывается
@@ -551,7 +755,7 @@ def test_a_run_stopped_by_a_ceiling_publishes_no_numbers_at_all():
         )
 
 
-def test_an_empty_journal_is_said_out_loud_instead_of_printed_as_zeros():
+def test_an_empty_journal_is_said_out_loud_instead_of_printed_as_zeros() -> None:
     """Пустое окно — это «считать нечего», а не «доля равна нулю». Нули на
     пустых данных читаются как измеренный провал там, где измерения не
     было."""
@@ -562,7 +766,7 @@ def test_an_empty_journal_is_said_out_loud_instead_of_printed_as_zeros():
     assert "ЗНАМЕНАТЕЛЬ СОСТАВЛЕН" not in text
 
 
-def test_a_measured_run_publishes_all_three_numbers_together():
+def test_a_measured_run_publishes_all_three_numbers_together() -> None:
     """Три числа публикуются вместе и порознь не читаются: доля без покрытия
     УЛУЧШАЕТСЯ от падения хоста (упавший источник уходит из знаменателя), а
     покрытие без доли ничего не говорит о качестве скачивания."""
@@ -577,7 +781,7 @@ def test_a_measured_run_publishes_all_three_numbers_together():
     assert "РЕЗУЛЬТАТ НЕ ПРИЁМОЧНЫЙ" not in text
 
 
-def test_attempts_per_page_is_printed_without_a_verdict():
+def test_attempts_per_page_is_printed_without_a_verdict() -> None:
     """У второй величины порога нет, и назначить его на этапе 1 не на чем.
     Вердикт, приписанный к числу без порога, — это порог, назначенный наугад:
     он немедленно начнёт жить своей жизнью и попадёт в критерий приёмки."""
@@ -595,7 +799,7 @@ def test_attempts_per_page_is_printed_without_a_verdict():
     assert rest, "в отчёте нет третьего числа"
 
 
-def test_the_json_report_and_the_text_report_carry_the_same_numbers():
+def test_the_json_report_and_the_text_report_carry_the_same_numbers() -> None:
     """Два представления одного отчёта, разошедшиеся числами, — худший из
     возможных исходов: оба выглядят правдоподобно, и выбирать между ними
     придётся тому, кто их читает, а не тому, кто их считал. JSON существует
@@ -621,3 +825,761 @@ def test_the_json_report_and_the_text_report_carry_the_same_numbers():
     assert payload["download_success_rate"]["coverage"]["sources_settled"] == (
         COVERAGE.sources_settled
     )
+
+
+def test_a_run_stopped_by_a_ceiling_publishes_no_numbers_in_json_either() -> None:
+    """ДВОЙНИК текстовой сцены, и он нужен отдельно. Правило «оборванный прогон
+    чисел не предъявляет» действует в JSON СВОИМ ветвлением, а не порядком
+    вызовов у `main`: сегодня `main` считает метрику только при несработавшем
+    потолке, то есть `rate` при обрыве и так пуст, — но это свойство ОДНОГО
+    вызывающего. Второй (сравнение двух прогонов, шаг 6 методики) получил бы
+    JSON с числами по оборванному прогону, и они выглядели бы обычными, потому
+    что в JSON слова «потолок» никто глазами не читает."""
+    stopped = _outcome(
+        drain=DrainResult(
+            rounds=42, claimed=90, settled=88, quiet_rounds=0, converged=False, ceiling="время"
+        ),
+        since=STARTED,
+        until=FINISHED,
+        rate=RATE,
+        by_source=[
+            SourceDownloadRate(
+                source_id=uuid.UUID(int=7),
+                source_name="Источник оборванного прогона",
+                pages_taken=10,
+                pages_settled=4,
+                value=0.4,
+                attempts=12,
+                share_of_denominator=1.0,
+            )
+        ],
+    )
+
+    payload = report_as_json(stopped)
+
+    assert payload["ceiling"] == "время"
+    assert "download_success_rate" not in payload, (
+        "оборванный прогон предъявил долю в JSON: занижённое число, "
+        "положенное рядом с ключом ceiling, всё равно останется числом"
+    )
+    assert "by_source" not in payload, (
+        "разбивка по источникам оборванного прогона занижена ровно так же, "
+        "как и общая доля, — и печатать её порознь тем более нельзя"
+    )
+
+
+def test_the_threshold_in_the_header_is_the_constant_not_a_literal() -> None:
+    """Порог печатается в заголовке первого числа и ОТДЕЛЬНО считается для
+    вердикта строкой ниже. Литерал в заголовке разъезжается с константой молча:
+    отчёт напечатал бы «порог ≥ 0,80» и следом «порог взят: нет» при доле 0,85,
+    и читалось бы это как ошибка счёта, а не как ошибка печати.
+
+    Сцена читает напечатанное число ОБРАТНО в float, а не сравнивает строку со
+    строкой: сравнение с `f"{DOWNLOAD_SUCCESS_THRESHOLD:.2f}"` было бы второй
+    копией того же выражения и разъехалось бы вместе с ним."""
+    text = format_report(_measured_outcome())
+
+    printed = re.search(r"ДОЛЯ УСПЕШНЫХ СКАЧИВАНИЙ \(порог ≥ (?P<threshold>[0-9,]+)\)", text)
+    assert printed is not None, "в заголовке первого числа нет порога"
+    assert float(printed["threshold"].replace(",", ".")) == DOWNLOAD_SUCCESS_THRESHOLD, (
+        f"в заголовке напечатан порог {printed['threshold']!r}, а вердикт выносится "
+        f"по {DOWNLOAD_SUCCESS_THRESHOLD}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "verdict"),
+    [(0.95, "да"), (0.85, "нет")],
+)
+def test_the_verdict_on_the_threshold_is_said_in_russian_not_in_python(
+    value: float, verdict: str
+) -> None:
+    """`True`/`False` — питоновский литерал в русском отчёте. Отчёт читает
+    заказчик, и он целиком переносится в документ приёмки: строка «порог взят:
+    True» посреди «страниц взято» и «размер подмножества» читается как след
+    отладки, а не как вердикт. Обе стороны проверяются одной сценой — вердикт,
+    у которого одно значение по-русски, а второе `False`, ничем не лучше."""
+    outcome = _measured_outcome()
+    outcome.rate = dataclasses.replace(RATE, value=value)
+
+    text = format_report(outcome)
+
+    assert f"порог взят:             {verdict}" in text
+    verdict_line = next(line for line in text.splitlines() if "порог взят" in line)
+    assert "True" not in verdict_line and "False" not in verdict_line, (
+        f"вердикт напечатан питоновским литералом: {verdict_line!r}"
+    )
+
+
+GENERIC_BY_SOURCE = [
+    SourceGenericShare(
+        source_id=uuid.UUID(int=1), source_name="Шумный источник", generic=5, total=8, share=5 / 8
+    ),
+    SourceGenericShare(
+        source_id=uuid.UUID(int=2), source_name="Тихий источник", generic=1, total=9, share=1 / 9
+    ),
+    SourceGenericShare(source_id=None, source_name=None, generic=1, total=3, share=1 / 3),
+]
+"""Разбивка обобщённых исходов: два названных источника и строка решений БЕЗ
+источника. Сумма — 7 из 20, ровно то, что стоит в `generic_counts` ниже."""
+
+_BREAKDOWN_ROW = re.compile(
+    r"^ {8}(?P<name>.+?)\s+(?P<generic>\d+) из\s+(?P<total>\d+)\s+(?P<share>[0-9.]+)$",
+    re.MULTILINE,
+)
+
+
+def _outcome_with_generic_breakdown() -> RunOutcome:
+    outcome = _measured_outcome()
+    outcome.generic_share = 7 / 20
+    outcome.generic_counts = (7, 20)
+    outcome.generic_by_source = GENERIC_BY_SOURCE
+    return outcome
+
+
+def test_the_generic_outcome_breakdown_is_printed_and_sums_to_the_total() -> None:
+    """Бриф требовал разбивку обобщённых исходов по источникам дважды, и вопрос,
+    на который она отвечает, — «ЧЬЯ ЭТО ПОЛОМКА» (шаг 6 методики): размазанная
+    ровным слоем доля указывает на наш загрузчик, сосредоточенная в двух-трёх
+    источниках — на эти сайты. Общая цифра этого не различает вовсе.
+
+    Сходимость проверяется по НАПЕЧАТАННОМУ, а не по полям объекта: разбивка,
+    не сходящаяся с цифрой над ней, — это два опубликованных числа, которые
+    противоречат друг другу, и выбирать между ними будет читатель отчёта.
+    Строка решений без источника входит в сумму наравне с остальными: именно
+    её отбрасывание и было бы самым естественным способом сумму развалить."""
+    text = format_report(_outcome_with_generic_breakdown())
+
+    rows = _BREAKDOWN_ROW.findall(text)
+    assert len(rows) == len(GENERIC_BY_SOURCE), f"разбивка напечатана не целиком: {rows}"
+    assert sum(int(row[1]) for row in rows) == 7
+    assert sum(int(row[2]) for row in rows) == 20
+    assert "generic_outcome_share = 0.3500   (7 из 20" in text
+    assert "БЕЗ ИСТОЧНИКА" in text, (
+        "строка решений без источника не напечатана: сумма разбивки перестала "
+        "сходиться с общей цифрой, а отчёт этого не показывает"
+    )
+    assert "Шумный источник" in text and "Тихий источник" in text
+
+
+def test_the_generic_outcome_breakdown_travels_in_the_json_report_too() -> None:
+    """Сравнение двух прогонов (шаг 6 методики) делается по JSON, и вопрос
+    «чья это поломка» задают именно ему: глазами по восьмидесяти строкам
+    текста два прогона не сравнивают. Строка без источника несёт `null`, а не
+    выдуманный идентификатор."""
+    payload = report_as_json(_outcome_with_generic_breakdown())
+
+    rows = payload["generic_outcome_share_by_source"]
+    assert [row["generic"] for row in rows] == [5, 1, 1]
+    assert [row["total"] for row in rows] == [8, 9, 3]
+    assert sum(row["generic"] for row in rows) == 7
+    assert sum(row["total"] for row in rows) == 20
+    assert rows[-1]["source_id"] is None and rows[-1]["source_name"] is None
+    assert rows[0]["source_id"] == str(uuid.UUID(int=1))
+
+
+# --------------------------------------------------------------------------
+# 8. `main(argv)` целиком: своя эфемерная база, замощённая сеть
+# --------------------------------------------------------------------------
+#
+# ПОЧЕМУ БАЗА СВОЯ, А НЕ ОБЩАЯ ФИКСТУРА `session`. Та сессия savepoint-
+# изолирована и в конце теста откатывается — то есть держит внутри себя всё,
+# что тест написал. `main` открывает СВОЙ движок по `settings.database_url` и
+# коммитит по-настоящему; его строки не откатились бы вместе с сессией и
+# достались бы соседним тестам сюиты. Поэтому у сцен этого раздела своя
+# эфемерная база, поднимаемая тем же провижинингом, что и общая
+# (`tests/db_provisioning.py`), и чистая перед каждой сценой.
+
+LABEL = "приёмка-сцены"
+REACHABLE_HOSTS = ("alpha.example", "beta.example")
+REJECTED_HOST = "gamma.example"
+
+SCENE_DOCUMENT = textwrap.dedent(
+    """\
+    # Достижимое подмножество: выписка сцены
+
+    Из 3 записей реестра пригодны к машинному сбору **3 машинных источника**.
+
+    **Достижимое подмножество — 2 источника:** 2 ленты и 0 программных
+    интерфейсов, на **2** различных хостах.
+
+    ## Кто не вошёл и почему
+
+    | Источник | Причина |
+    |---|---|
+    | https://gamma.example/ | точка входа ответила 403 — защита от роботов |
+    """
+)
+"""Выписка для человека той же формы, что настоящая, но о трёх источниках.
+
+Числа здесь не декоративны: сверка носителей (`verify_carriers`) сравнивает с
+ними состав снимка ПОИМЁННО и по типам, и сцена испорченного документа портит
+ровно одно из них."""
+
+
+def _feed_of(host: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        f"<title>Лента {host}</title>"
+        f"<id>https://{host}/feed/</id>"
+        "<updated>2026-08-12T00:00:00Z</updated>"
+        "<entry>"
+        "<title>Единственная статья</title>"
+        f'<link href="https://{host}/article" rel="alternate"/>'
+        f"<id>https://{host}/article</id>"
+        "<published>2026-08-12T00:00:00Z</published>"
+        "</entry>"
+        "</feed>"
+    ).encode()
+
+
+def _article_of(host: str) -> bytes:
+    return (
+        "<!doctype html><html lang='ru'><head><title>Статья</title></head>"
+        f"<body><article><h1>Статья {host}</h1>"
+        "<p>Текст статьи, которого хватает на извлечение и на публикацию.</p>"
+        "</article></body></html>"
+    ).encode()
+
+
+class _Network:
+    """Замощённая сеть: маршруты по ТОЧНОМУ адресу и запись каждого запроса.
+
+    Незамощённый адрес отдаёт 404, а не исключение, и это решение: сцене нужно
+    отличать «сходил не туда» от «не сходил вовсе», а список `requests` хранит
+    оба случая одинаково — по нему сцена и утверждает, что прогон не выходил за
+    пределы вымышленных хостов.
+    """
+
+    def __init__(self) -> None:
+        self.routes: dict[str, tuple[str, bytes]] = {}
+        for host in REACHABLE_HOSTS:
+            self.routes[f"https://{host}/robots.txt"] = ("text/plain", b"User-agent: *\nAllow: /\n")
+            self.routes[f"https://{host}/feed/"] = (
+                "application/atom+xml; charset=utf-8",
+                _feed_of(host),
+            )
+            self.routes[f"https://{host}/article"] = ("text/html; charset=utf-8", _article_of(host))
+        self.requests: list[str] = []
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        self.requests.append(url)
+        route = self.routes.get(url)
+        if route is None:
+            return httpx.Response(
+                404,
+                content="адрес не замощён сценой".encode(),
+                headers={"content-type": "text/plain"},
+            )
+        content_type, body = route
+        return httpx.Response(200, content=body, headers={"content-type": content_type})
+
+    def client(self, settings: Settings) -> httpx.AsyncClient:
+        """Замена `acceptance_run.make_http_client`. Клиент собирается ТОЙ ЖЕ
+        прод-фабрикой, только поверх смоделированного транспорта: иначе сцена
+        проверяла бы прогон с клиентом, у которого другие таймауты и другое
+        отношение к редиректам, чем у боевого."""
+        return make_http_client(settings, transport=httpx.MockTransport(self._handle))
+
+
+@pytest.fixture(scope="module")
+def run_database() -> Iterator[str]:
+    """Эфемерная база под сцены `main`, мигрированная на head и удаляемая
+    после раздела. Отдельная от общей `migrated_database` по причине,
+    записанной над этим разделом."""
+    base_url = str(get_settings().test_database_url)
+    admin_url = maintenance_url(base_url)
+    name = generate_database_name()
+
+    asyncio.run(create_database(admin_url, name))
+    url = build_database_url(base_url, name)
+    config = Config("alembic.ini")
+    config.set_main_option("sqlalchemy.url", url)
+    try:
+        command.upgrade(config, "head")
+        yield url
+    finally:
+        asyncio.run(drop_database(admin_url, name))
+
+
+async def _wipe(engine: AsyncEngine) -> None:
+    """Чистая база перед сценой — не гигиена, а предмет: половина сцен этого
+    раздела как раз про то, ЧТО прогон делает с непустой базой."""
+    async with engine.begin() as connection:
+        names = (
+            (
+                await connection.execute(
+                    sa.text(
+                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                        "AND tablename <> 'alembic_version'"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if names:
+            listed = ", ".join(f'"{name}"' for name in names)
+            await connection.execute(sa.text(f"TRUNCATE {listed} RESTART IDENTITY CASCADE"))
+
+
+@pytest_asyncio.fixture
+async def run_engine(run_database: str) -> AsyncIterator[AsyncEngine]:
+    engine = make_engine(run_database)
+    await _wipe(engine)
+    yield engine
+    await engine.dispose()
+
+
+@dataclasses.dataclass(frozen=True)
+class _Scene:
+    """Всё, что нужно сцене, чтобы позвать `main`: настройки с адресом своей
+    базы, выписка на диске и сама база для вопросов после прогона."""
+
+    settings: Settings
+    document: Path
+    engine: AsyncEngine
+    network: _Network
+
+
+@pytest_asyncio.fixture
+async def scene(run_engine: AsyncEngine, run_database: str, tmp_path: Path) -> _Scene:
+    """Реестр из трёх источников, снимок «приёмка-сцены» и согласованная с ним
+    выписка. Два источника достижимы, один отвергнут — таблица невошедших не
+    имеет права быть пустой, и это требование разбора выписки, а не сцены."""
+    maker = async_sessionmaker(bind=run_engine, expire_on_commit=False)
+    async with maker() as session:
+        reachable = [
+            await acceptance_data.make_source(session, f"https://{host}/")
+            for host in REACHABLE_HOSTS
+        ]
+        rejected = await acceptance_data.make_source(session, f"https://{REJECTED_HOST}/")
+        await acceptance_data.create_subset(
+            session, LABEL, reachable=reachable, unreachable=[rejected]
+        )
+        await session.commit()
+
+    document = tmp_path / "выписка.md"
+    document.write_text(SCENE_DOCUMENT, encoding="utf-8")
+    settings = get_settings().model_copy(
+        update={
+            "database_url": run_database,
+            "blob_root": tmp_path / "blobs",
+            # Подменяются ровно три величины времени: сон воркера (боевые пять
+            # секунд на тихий круг превратили бы сцену в пятнадцатисекундный
+            # тест) и интервал ворот хоста (боевые 2000 мс — это две секунды на
+            # каждую страницу сцены). Предмет раздела — порядок шагов `main`, и
+            # от длины пауз он не зависит.
+            "worker_idle_sleep_s": 0.001,
+            "worker_min_sleep_s": 0.001,
+            "default_host_interval_ms": 1,
+        }
+    )
+    return _Scene(settings=settings, document=document, engine=run_engine, network=_Network())
+
+
+@dataclasses.dataclass(frozen=True)
+class _Run:
+    code: int
+    bomb_seconds: list[float]
+    out: str
+    err: str
+
+    @property
+    def printed(self) -> str:
+        """Всё напечатанное разом: отчёт идёт в stdout, отказы — в stderr, а
+        читателю прогона это один поток на экране."""
+        return self.out + self.err
+
+
+async def _run_main(
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *extra: str,
+) -> _Run:
+    """Зовёт настоящий `main(argv)` с подменёнными по имени модуля бомбой,
+    настройками и фабрикой HTTP-клиента.
+
+    Бомба подменяется ВСЕГДА, а не только там, где её проверяют: она ставит
+    `SIGALRM`, а тем же сигналом pytest сторожит потолок времени на тест
+    (`timeout_method = signal` в `pyproject.toml`). Настоящая бомба внутри
+    сюиты сняла бы этот сторож и однажды убила бы весь прогон.
+
+    `main` в любом случае снимает таймер своим `finally`, то есть потолок
+    pytest на остаток теста снят. Поэтому каждая сцена ограничивает прогон
+    сама — `--max-rounds` и `--max-duration`: не сошедшийся обход обязан
+    упасть утверждением, а не повиснуть.
+    """
+    bomb_seconds: list[float] = []
+    monkeypatch.setattr(acceptance_run, "install_time_bomb", bomb_seconds.append)
+    monkeypatch.setattr(acceptance_run, "get_settings", lambda: scene.settings)
+    monkeypatch.setattr(acceptance_run, "make_http_client", scene.network.client)
+
+    argv = ["--subset", LABEL, "--document", str(scene.document), *extra]
+    code = await acceptance_run.main(argv)
+
+    captured = capsys.readouterr()
+    return _Run(code=code, bomb_seconds=bomb_seconds, out=captured.out, err=captured.err)
+
+
+async def _enqueued(engine: AsyncEngine) -> list[dict[str, object]]:
+    """Поставленные задачи — вопросом К БАЗЕ, а не к строке отчёта. «Поставлено
+    задач обхода: 2» печатает сам прогон, и сцена, читающая эту строку,
+    проверяла бы печать, а не постановку."""
+    async with engine.connect() as connection:
+        rows = (
+            await connection.execute(
+                sa.text("SELECT kind, source_id, payload FROM task ORDER BY id")
+            )
+        ).mappings()
+        return [dict(row) for row in rows]
+
+
+async def test_main_arms_the_time_bomb_with_the_ceiling_plus_the_grace_period(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ГЛАВНАЯ сцена вызова, и она о случившемся дефекте, а не о гипотезе:
+    строка `signal.setitimer` однажды не попала в коммит, и жёсткий потолок
+    четырёхчасового прогона был обезврежен целиком. Сторож самой
+    `install_time_bomb` тогда остался зелёным — функция была исправна, её
+    просто перестали звать.
+
+    Проверяется НЕ ТОЛЬКО факт вызова. Бомба, взведённая на секунду, тоже
+    «вызвана»: она убила бы прогон немедленно, и это тот же класс поломки с
+    противоположным знаком. Поэтому аргумент сверяется с арифметикой, которую
+    он обязан нести, — потолок из командной строки плюс запас на постановку
+    задач, — а не с числом, переписанным из кода.
+    """
+    run = await _run_main(scene, monkeypatch, capsys, "--max-duration", "90m", "--max-rounds", "0")
+
+    assert run.bomb_seconds == [5400.0 + TIME_BOMB_GRACE_S], (
+        f"жёсткий потолок времени не взведён либо взведён не тем числом: {run.bomb_seconds}"
+    )
+    assert parse_duration("90m") == 5400.0
+
+
+async def test_every_enqueued_crawl_task_carries_its_own_crawl_id(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ВТОРОЙ случившийся дефект: `enqueue_source(source)` без `crawl_id`.
+    Задача, не принадлежащая обходу, не рождает строки наблюдения
+    (`source_observation`), а третье число приёмки — покрытие подмножества —
+    раскладывает молчавшие источники по четырём причинам именно по
+    наблюдениям. Без них все они попадают в ветку «не обойдены вовсе», и отчёт
+    утверждает про обойденный трижды источник, что до него не дошли. Отчёт при
+    этом выглядит заполненным — потому дефект и дожил до прогона.
+
+    Идентификаторы обязаны РАЗЛИЧАТЬСЯ: один общий на все источники — тоже
+    мутация, и притом правдоподобная. Он собрал бы наблюдения всех
+    шестидесяти источников в один обход, и разбивка покрытия снова считала бы
+    не то, что называет.
+
+    Задачи спрашиваются у базы, а не у строки «Поставлено задач обхода: 2».
+    """
+    await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+
+    tasks = await _enqueued(scene.engine)
+    assert len(tasks) == len(REACHABLE_HOSTS), (
+        f"поставлено {len(tasks)} задач обхода вместо {len(REACHABLE_HOSTS)}"
+    )
+    crawl_ids = []
+    for task in tasks:
+        payload = task["payload"]
+        assert isinstance(payload, dict)
+        crawl_id = payload.get("crawl_id")
+        assert crawl_id, f"задача поставлена без crawl_id: {payload}"
+        crawl_ids.append(crawl_id)
+    assert len(set(crawl_ids)) == len(crawl_ids), (
+        f"на все источники поставлен ОДИН обход: {crawl_ids} — наблюдения "
+        "шестидесяти источников слились бы в один crawl_id"
+    )
+
+
+async def test_a_ceiling_that_tripped_makes_main_return_code_two(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Потолок обязан доходить до КОДА ВОЗВРАТА, а не только до отчёта.
+    Оборванный прогон, вышедший нулём, читается вызывающим (CI, человек,
+    следующий шаг методики) как сошедшийся: числа в отчёте занижены
+    систематически — каждый недоделанный адрес засчитан неудачей, — и слово
+    «потолок» в тексте этого не отменяет.
+
+    Потолок берётся детерминированный: `--max-rounds 0` срабатывает ДО первого
+    круга, то есть сцена не зависит ни от скорости машины, ни от того, успел ли
+    обход что-нибудь сделать.
+    """
+    run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+
+    assert run.code == EXIT_NOT_ACCEPTANCE, (
+        f"оборванный прогон вышел кодом {run.code}; напечатано: {run.printed}"
+    )
+    assert "РЕЗУЛЬТАТ НЕ ПРИЁМОЧНЫЙ" in run.printed
+    assert "круги" in run.printed
+
+
+async def test_a_document_that_disagrees_with_the_snapshot_stops_before_a_single_task(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Порядок шагов жёсткий: сверка носителей ДО постановки задач. Сверка,
+    сделанная после обхода, ничем не отличается от подогнанной, а несошедшаяся
+    сверка после обхода означала бы вдобавок испорченную базу — повторить
+    прогон было бы уже негде (§5 методики).
+
+    Поэтому проверяется не только код возврата, но и ПУСТАЯ ОЧЕРЕДЬ: отказ,
+    успевший поставить хоть одну задачу, оставляет за собой обращения к чужим
+    сайтам и строки журнала.
+    """
+    old, new = "подмножество — 2 источника:", "подмножество — 3 источника:"
+    assert old in SCENE_DOCUMENT, "сцена промахнулась мимо текста выписки и портит пустоту"
+    scene.document.write_text(SCENE_DOCUMENT.replace(old, new), encoding="utf-8")
+
+    run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+
+    assert run.code == EXIT_SETUP_FAILED, f"напечатано: {run.printed}"
+    assert "достижимых источников" in run.printed, (
+        "отказ не назвал расхождения — сверка отказала не по тому, что сцена испортила"
+    )
+    assert await _enqueued(scene.engine) == [], (
+        "несошедшаяся сверка носителей успела поставить задачи: прогон начался "
+        "там, где он не имел права начаться"
+    )
+
+
+# --------------------------------------------------------------------------
+# 8a. Свежесть базы (§5 методики) — вопрос, а не пожелание в документе
+# --------------------------------------------------------------------------
+
+
+async def _write_a_decision_of_a_previous_run(engine: AsyncEngine) -> None:
+    """Одна строка решения — ровно то, чем отличается база после прогона от
+    базы после миграций."""
+    maker = async_sessionmaker(bind=engine, expire_on_commit=False)
+    async with maker() as session:
+        await acceptance_data.attempts(
+            session, None, "https://alpha.example/статья-прошлого-прогона", [Outcome.ACCEPTED]
+        )
+        await session.commit()
+
+
+async def test_a_fresh_database_lets_the_run_start(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Обратная половина проверки свежести, и без неё остальные две ничего не
+    стоят: сторож, отказывающий всегда, тоже «отказывает на грязной базе».
+    Признак начала прогона — поставленные задачи, а не текст на экране."""
+    run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+
+    assert len(await _enqueued(scene.engine)) == len(REACHABLE_HOSTS)
+    assert "НЕ СВЕЖАЯ" not in run.printed
+    assert "ПРЕДУПРЕЖДЕНИЕ" not in run.printed
+
+
+async def test_a_database_with_a_decision_from_a_previous_run_refuses_to_start(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """§5 методики называет второй проход по той же базе самым дорогим
+    нарушением порядка: ворота стадии GATE отсеют уже разобранные адреса своим
+    решением, в знаменатель Р9 не входящим, знаменатель составят одни прошлые
+    неудачи, и метрика покажет почти ноль ПО ИСПРАВНОМУ КОДУ. Разбирать такое
+    число будут как поломку загрузчика.
+
+    Том `pgdata_acceptance` именованный и переживает прогон намеренно — то
+    есть на втором запуске база НЕ свежая по умолчанию, и спросить её об этом
+    некому, кроме самого прогона.
+
+    Отказ обязан быть ДО постановки задач: код 1 означает «прогон не начался,
+    базу можно переиспользовать», и отказ, успевший что-то записать, врал бы
+    этим кодом.
+    """
+    await _write_a_decision_of_a_previous_run(scene.engine)
+
+    run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+
+    assert run.code == EXIT_SETUP_FAILED, f"напечатано: {run.printed}"
+    assert await _enqueued(scene.engine) == [], "прогон на грязной базе успел поставить задачи"
+    assert "§5" in run.printed, "отказ не назвал раздел методики, по которому он отказывает"
+    assert "знаменатель" in run.printed, (
+        "отказ не сказал, ЧЕМ именно грязная база испортит число, — а без этого "
+        "он читается как придирка, и его снимут флагом не глядя"
+    )
+    assert "--allow-dirty-database" in run.printed
+
+
+async def test_the_dirty_database_flag_permits_the_run_but_says_so_out_loud(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Флаг для осознанного случая обязан ПРЕДУПРЕЖДАТЬ, а не молча разрешать.
+    Молчаливое разрешение — это тот же прогон по грязной базе, только теперь
+    ещё и с ощущением, что его кто-то проверил: число уедет в документ приёмки
+    без единой пометки о том, что оно занижено."""
+    await _write_a_decision_of_a_previous_run(scene.engine)
+
+    run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0", "--allow-dirty-database")
+
+    assert len(await _enqueued(scene.engine)) == len(REACHABLE_HOSTS), (
+        "флаг не пустил прогон дальше проверки свежести"
+    )
+    assert "ПРЕДУПРЕЖДЕНИЕ" in run.printed
+    assert "НЕ является" in run.printed
+
+
+# --------------------------------------------------------------------------
+# 8b. Сквозной прогон: обход по замощённой сети и коды возврата ПОСЛЕ него
+# --------------------------------------------------------------------------
+
+
+async def test_a_label_that_vanished_after_the_crawl_is_not_a_run_that_never_started(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Разница между кодами 1 и 2 — не оттенок: код 1 означает, что базу можно
+    переиспользовать, код 2 — что нельзя. Метка подмножества, исчезнувшая
+    МЕЖДУ сверкой носителей и снятием метрики, попадается уже ПОСЛЕ обхода:
+    задачи поставлены, решения в журнале, база больше не свежая. Оператор,
+    прочитавший там «прогон не начался», запустит повтор на грязной базе и
+    получит «почти ноль по исправному коду» (§5) — то есть неверный код
+    возврата здесь ведёт прямиком в самую дорогую ошибку методики.
+
+    Ветка недостижима штатно (сверка выше уже подтвердила снимок по этой же
+    метке), поэтому она и вносится подменой: `download_success_rate`
+    вызывается `measure` по имени модуля.
+
+    Сцена заодно — единственная, где обход идёт НАСТОЯЩИМИ кругами по
+    замощённой сети: до подменённой метрики прогон обязан дойти сам, сойтись и
+    не выйти при этом за пределы вымышленных хостов.
+    """
+
+    async def vanished(*args: object, **kwargs: object) -> None:
+        raise UnknownSubsetError(f"снимок {LABEL!r} базе неизвестен")
+
+    monkeypatch.setattr(acceptance_run, "download_success_rate", vanished)
+
+    run = await _run_main(
+        scene,
+        monkeypatch,
+        capsys,
+        "--quiet-rounds",
+        "1",
+        "--max-rounds",
+        "32",
+        "--max-duration",
+        "20s",
+    )
+
+    assert run.code == EXIT_NOT_ACCEPTANCE, (
+        f"прогон, дошедший до метрики, вышел кодом {run.code}: код 1 сказал бы "
+        f"оператору, что базу можно переиспользовать. Напечатано: {run.printed}"
+    )
+    assert run.code != EXIT_SETUP_FAILED
+    assert "НЕ СВЕЖАЯ" in run.printed, (
+        "отказ не сказал главного — что база после обхода уже не свежая и "
+        "повтор возможен только на новой"
+    )
+    assert scene.network.requests, "обход не сделал ни одного запроса — сцена проверяет не то"
+    outsiders = [
+        url
+        for url in scene.network.requests
+        if not any(url.startswith(f"https://{host}/") for host in REACHABLE_HOSTS)
+    ]
+    assert outsiders == [], f"прогон постучался мимо вымышленных хостов: {outsiders}"
+    assert f"https://{REACHABLE_HOSTS[0]}/robots.txt" in scene.network.requests
+
+
+# --------------------------------------------------------------------------
+# 9. `measure` снимает разбивку обобщённых исходов, а не только общую цифру
+# --------------------------------------------------------------------------
+
+
+async def test_measure_takes_the_generic_breakdown_and_it_sums_to_the_total(
+    session: AsyncSession,
+) -> None:
+    """Функция задачи 11 существовала и не вызывалась, а бриф требовал эту
+    разбивку дважды. Сцена печати (выше) сторожит форму отчёта; эта — что в
+    отчёт вообще есть чему попасть.
+
+    Сходимость проверяется на данных, где она может развалиться: решения БЕЗ
+    источника лежат рядом с решениями двух названных, и именно их отбрасывание
+    было бы самым естественным способом получить разбивку, не сходящуюся с
+    общей цифрой.
+    """
+    noisy = await acceptance_data.make_source(session, "https://noisy.example/")
+    quiet = await acceptance_data.make_source(session, "https://quiet.example/")
+    await acceptance_data.create_subset(session, "этап-1", reachable=[noisy, quiet])
+    await acceptance_data.failed_group_decisions(session, noisy, generic=3, specific=1)
+    await acceptance_data.failed_group_decisions(session, quiet, generic=1, specific=2)
+    await acceptance_data.failed_group_decisions(session, None, generic=1, specific=1)
+
+    outcome = RunOutcome(
+        label="этап-1",
+        started_at=STARTED,
+        finished_at=FINISHED,
+        since=None,
+        until=None,
+        drain=CONVERGED,
+    )
+    await measure(
+        session, outcome, since=acceptance_data.WIDE_SINCE, until=acceptance_data.WIDE_UNTIL
+    )
+
+    assert outcome.generic_counts == (5, 9)
+    assert outcome.generic_by_source, "разбивка обобщённых исходов не снята вовсе"
+    assert sum(row.generic for row in outcome.generic_by_source) == 5
+    assert sum(row.total for row in outcome.generic_by_source) == 9
+    assert [row.source_id for row in outcome.generic_by_source].count(None) == 1, (
+        "строка решений без источника выброшена: сумма разбивки перестала сходиться с общей цифрой"
+    )
+
+
+async def test_a_converged_run_prints_a_full_report_and_keeps_watching_memory(
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Сквозная сцена: `main` от начала до конца по замощённой сети.
+
+    Здесь проверяется то, чего не видит ни один сторож отдельной функции, —
+    ПРОВОДКА. Сторож памяти в `main` заводится отдельной задачей цикла
+    событий; не создай её `main` вовсе, `MemoryWatchdog` остался бы исправным,
+    его собственные сцены — зелёными, а прогон шёл бы четыре часа без единого
+    замера RSS, то есть без защиты, ради которой сторож и написан. Признак
+    того, что задача жила, — набравшиеся замеры: они попадают и в отчёт, и в
+    JSON, и взяться им больше неоткуда.
+
+    Заодно эта сцена — единственное место, где утверждается, что прогон вообще
+    доходит до конца сам: сходится, печатает все три числа и выходит нулём.
+    """
+    monkeypatch.setattr(acceptance_run, "read_rss_bytes", lambda: 300 * MIB)
+    report = tmp_path / "приёмка.json"
+
+    run = await _run_main(
+        scene,
+        monkeypatch,
+        capsys,
+        "--quiet-rounds",
+        "1",
+        "--max-rounds",
+        "32",
+        "--max-duration",
+        "20s",
+        "--rss-interval-s",
+        "0.001",
+        "--json-out",
+        str(report),
+    )
+
+    assert "ПРИЁМОЧНЫЙ ПРОГОН ЭТАПА 1" in run.out
+    assert "РЕЗУЛЬТАТ НЕ ПРИЁМОЧНЫЙ" not in run.printed, f"прогон не сошёлся сам: {run.printed}"
+    assert "Пик RSS за прогон" in run.out, (
+        "замеров RSS нет ни одного: сторож памяти в прогоне не заводился, и "
+        "четырёхчасовой обход шёл бы без единственной защиты от течи"
+    )
+
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["converged"] is True and payload["ceiling"] is None
+    assert payload["rss_samples"], "JSON-отчёт пуст замерами RSS"
+    assert payload["download_success_rate"]["pages_taken"] >= len(REACHABLE_HOSTS)
+    assert run.code == EXIT_OK, f"сошедшийся прогон вышел кодом {run.code}: {run.printed}"
+    assert "порог взят:             да" in run.out

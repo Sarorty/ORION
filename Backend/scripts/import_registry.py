@@ -41,6 +41,54 @@
 вставки, поэтому в базу при отказе не попадает ничего, включая хорошие
 записи, шедшие до битой.
 
+ПРАВИЛА РАЗБОРА ИНТЕРФЕЙСА: ОДИН НАБОР НА ВСЕХ, ВЫДАВАЕМЫЙ ПО ФОРМЕ АДРЕСА.
+Сырых полей предшественника (`date_source`, `date_format`, …) сборщику
+`ApiCollector` мало: он читает раздел `api` с путями к адресу, заголовку и
+дате, и без этого раздела КАЖДЫЙ источник типа «программный интерфейс» отдаёт
+`SOURCE_RULES_FAILED` и ноль страниц. В реестре предшественника тринадцать
+точек входа типа `api`, и все тринадцать — штатный WordPress REST
+(`/wp-json/wp/v2/posts`); та же точка объявлена ещё у одной записи, которую мы
+собираем лентой. Поэтому набор ровно один (`WORDPRESS_REST_PARSE_RULES`) и
+выдаётся он ПО ФОРМЕ АДРЕСА (`is_wordpress_rest_endpoint`), а не по имени
+источника: специфика источника у нас — данные, а четырнадцать копий одного
+набора или ветка `if name == ...` вернули бы её в код (докстринг
+`collectors/api.py`). Распознавание намеренно узкое — путь оканчивается на
+`/wp-json/wp/v2/posts`, а не «в адресе есть слово api»: интерфейс незнакомой
+формы правил НЕ получает и падает видимо на сборе, потому что угаданный набор
+дал бы разбор, похожий на работающий, — записи с чужими путями просто не
+находились бы, а источник выглядел бы молчащим.
+
+`items` в наборе НЕТ намеренно: WordPress отдаёт массив записей в КОРНЕ ответа
+(разведка подтверждает форму у восьми из девяти интерфейсов достижимого
+подмножества: `top_level == "array"`, по десять записей), а
+`ApiCollector._records` трактует отсутствие `items` ровно как «массив лежит в
+корне». Пустой `items` был бы не уточнением, а объявлением пути, которого нет.
+
+ПОЧЕМУ ДАТА БЕРЁТСЯ ИЗ `date_gmt`, А НЕ ИЗ `date`. Оба поля описывают один и
+тот же момент публикации и оба приходят строкой БЕЗ СМЕЩЕНИЯ; различает их
+только то, в каком поясе эта строка записана: `date` — во времени сайта,
+`date_gmt` — по Гринвичу (документация WordPress REST API, Post Schema; контракт
+взят оттуда, а не из полей предшественника). Наивную метку наш разбор молча не
+приводит: `_parse_declared` даёт результат, только если пояс ОБЪЯВЛЕН в
+правилах, иначе возвращает `None`. Значит, пояс объявлять придётся в любом
+случае, и весь вопрос — какой.
+
+Для `date` честного ответа нет ни одного: пояс сайта в ответе не сообщается,
+у каждого из четырнадцати он свой, меняется вместе с настройкой сайта и
+переходом на летнее время. Любая фиксированная зона рядом с `date` — догадка,
+записанная как факт, и цена ей до половины суток сдвига у каждой статьи,
+причём сдвига НЕЗАМЕТНОГО: сдвинутая дата выглядит ровно как дата. Для
+`date_gmt` ответ известен из контракта поля, один и тот же у всех источников и
+не зависит от настроек сайта: UTC. Поэтому в наборе стоит `date_gmt` с
+`published_at_timezone: "UTC"` — это не подстановка пояса вместо
+отсутствующего, а чтение объявленного.
+
+Реестр предшественника говорит здесь обратное: у тринадцати из четырнадцати
+записей стоит `date_source: "date"` (у четырнадцатой, «Orca Security», поля
+нет вовсе). Это ровно тот случай, ради которого записано «предшественник —
+описание поломки, а не образец»: унаследовать `date` значило бы унаследовать
+молчаливый сдвиг, который глобальные ограничения этапа прямо запрещают.
+
 `--expect-machine` (по умолчанию 72) — сторож на сами входные данные. Скрипт
 печатает свой счёт машинных записей и падает при расхождении ДО всякой
 записи в базу: разойтись он может только от правки `sources.json`, а тогда
@@ -79,6 +127,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -113,7 +162,53 @@ PARSE_RULE_FIELDS: tuple[str, ...] = (
 """Поля файла, уезжающие в `Source.parse_rules` как есть. Все шесть — про то,
 КАК разбирать страницу источника, то есть ровно та специфика, которая у
 предшественника жила в коде (вплоть до обфусцированного CSS-класса для даты,
-см. докстринг `models/source.py`), и ради которой `parse_rules` — данные."""
+см. докстринг `models/source.py`), и ради которой `parse_rules` — данные.
+
+Они остаются в строке И У ИНТЕРФЕЙСОВ, рядом с разделом `api`, хотя `date_source`
+там прямо противоречит нашему выбору поля даты. Довод за то, чтобы оставить:
+эти же поля лежат у пятидесяти восьми лент и там тоже не читаются никем
+(feedparser разбирает даты сам), а убрать их только у интерфейсов значило бы
+завести две политики для одной колонки — и потом объяснять, почему одна и та же
+строка файла в реестре то есть, то нет. КТО ИЗ ДВУХ ВЫИГРЫВАЕТ, сомнению не
+подлежит и потому сказано вслух: РАЗДЕЛ `api`. Не потому что он «новее», а
+потому что он единственный, кого читает код: `ApiCollector` берёт пути из
+`parse_rules["api"]` и про ключ `date_source` не знает вовсе. Сырые поля здесь —
+запись того, что было объявлено в файле предшественника, а не действующее
+правило."""
+
+WORDPRESS_REST_POSTS_PATH = "/wp-json/wp/v2/posts"
+"""Путь штатной коллекции записей WordPress REST. Признак узкий и названный
+именно поэтому: адрес, оканчивающийся на него, — заявка на известный контракт
+ответа, а «в адресе встречается api» не означает ничего."""
+
+WORDPRESS_REST_PARSE_RULES: Mapping[str, Mapping[str, str]] = {
+    "api": {
+        # Контракт полей — из документации WordPress REST API (Post Schema), а не
+        # из полей предшественника: `link` — адрес записи, `title.rendered` —
+        # заголовок в готовом к показу виде, `date_gmt` — момент публикации по
+        # Гринвичу (`date` — тот же момент во времени сайта, и почему взято не
+        # оно, разобрано в докстринге модуля).
+        "url": "link",
+        "title": "title.rendered",
+        "published_at": "date_gmt",
+        "published_at_format": "iso8601",
+        # Пояс объявлен, потому что WordPress отдаёт `date_gmt` строкой без
+        # смещения. Это не догадка о поясе, а имя того пояса, который поле уже
+        # объявило собой; без объявления `_parse_declared` вернул бы `None`, и
+        # интерфейсы отдавали бы страницы вовсе без даты публикации.
+        "published_at_timezone": "UTC",
+    }
+}
+"""Разделяемый набор правил разбора для WordPress REST. ОДИН литерал на все
+источники такой формы — не пятнадцать копий и не ветка по имени источника.
+
+Ключа `items` здесь нет намеренно: массив записей лежит в корне ответа, и
+`ApiCollector._records` понимает его отсутствие именно так."""
+
+API_RULES_SECTION = "api"
+"""Имя раздела правил, который читает `ApiCollector` (его `_RULES_KEY`). Совпадает
+с именем поля точки входа `api` в файле предшественника — совпадение случайное,
+и величины это разные: одна про файл, другая про `Source.parse_rules`."""
 
 LISTING_SKIP_REASON = "страницы-разделы, этап 5"
 """Почему листинги (`type == "html"`) не импортируются: обхода страниц-разделов
@@ -251,6 +346,15 @@ class ImportPlan:
     parse_rule_fields: Mapping[str, int]
     notes: tuple[NoteEntry, ...]
     entry_point_overrides_declared_type: tuple[str, ...]
+    wordpress_rest_granted: tuple[str, ...]
+    """Кому выдан разделяемый набор правил WordPress REST."""
+    wordpress_rest_granted_unread: tuple[str, ...]
+    """Подмножество предыдущего: записи, которые мы собираем НЕ интерфейсом, —
+    раздел `api` у них верен, но лежит непрочитанным. Считается отдельно, чтобы
+    число «выдан 14» нельзя было прочитать как «интерфейсов у нас 14»."""
+    api_without_parse_rules: tuple[str, ...]
+    """Источники ТИПА API, которым набор не подошёл. Каждый из них не даст ни
+    одной страницы, поэтому список — предупреждение, а не строка статистики."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +374,9 @@ class ImportReport:
     parse_rule_fields: Mapping[str, int]
     notes: tuple[NoteEntry, ...]
     entry_point_overrides_declared_type: tuple[str, ...]
+    wordpress_rest_granted: tuple[str, ...]
+    wordpress_rest_granted_unread: tuple[str, ...]
+    api_without_parse_rules: tuple[str, ...]
     dry_run: bool
     now: datetime
 
@@ -336,6 +443,48 @@ def parse_rules_of(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def is_wordpress_rest_endpoint(url: str) -> bool:
+    """Похож ли адрес на штатную коллекцию записей WordPress REST.
+
+    Смотрит ТОЛЬКО на путь: строка запроса (`?per_page=100`) формы ответа не
+    меняет, а хост не значит ничего — WordPress живёт на любом. Хвост, а не
+    равенство: движок законно ставится в подкаталог, и тогда путь выглядит как
+    `/blog/wp-json/wp/v2/posts`.
+
+    Проверка узкая намеренно. Ошибиться можно в две стороны, и стоят они
+    разного: не узнать WordPress — это видимый `SOURCE_RULES_FAILED` на первом
+    же сборе, то есть починка по протоколу; узнать его там, где его нет, —
+    правила, которые не находят ни одной записи, то есть источник, выглядящий
+    молчащим. Второе дороже, поэтому признак назван, а не угадан.
+    """
+    return urlsplit(url).path.rstrip("/").endswith(WORDPRESS_REST_POSTS_PATH)
+
+
+def api_parse_rules_of(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Раздел `api` для записи — либо пустой словарь, если адрес не опознан.
+
+    Ключом служит поле `api` записи, а не её точка входа, и расходятся эти две
+    величины ровно в одном случае: запись объявила И ленту, И интерфейс (тогда
+    собираем мы ленту, см. `ENTRY_POINT_FIELDS`). У всех источников типа API
+    поле `api` и ЕСТЬ точка входа, поэтому требование «интерфейс незнакомой
+    формы правил не получает» выполняется буквально. Ленте же раздел `api` не
+    мешает и не помогает: `FeedCollector` его не читает, а объявление
+    «интерфейс этого сайта — WordPress REST» остаётся верным фактом о
+    источнике, и вычёркивать его, чтобы строка выглядела опрятнее, значило бы
+    выбросить проверенное знание. Сколько таких записей — говорит протокол.
+
+    Каждой записи достаётся СВОЙ словарь, а не общий литерал: строки уезжают в
+    `jsonb` разных источников, и общий вложенный объект связал бы их будущие
+    правки в одну.
+    """
+    entry_point = record.get(API_RULES_SECTION)
+    if not entry_point or not isinstance(entry_point, str):
+        return {}
+    if not is_wordpress_rest_endpoint(entry_point):
+        return {}
+    return {section: dict(paths) for section, paths in WORDPRESS_REST_PARSE_RULES.items()}
+
+
 def dropped_fields_of(record: Mapping[str, Any]) -> dict[str, Any]:
     """Поля записи, которые мы сознательно не переносим, со значениями.
 
@@ -387,7 +536,12 @@ def _plan_one(record: Mapping[str, Any]) -> PlannedSource | RegistryDefect:
         entry_point_field=entry_point_field,
         type=source_type_of(entry_point_field),
         language=language_of(record),
-        parse_rules=parse_rules_of(record),
+        # Сырые поля предшественника и раздел `api` лежат рядом. Спор между
+        # `date_source: "date"` и `api.published_at: "date_gmt"` разрешён в
+        # пользу раздела `api`, и разрешён не здесь, а тем, что раздел `api` —
+        # единственное, что читает код (`ApiCollector`); ключ `date_source` не
+        # читает никто. Разбор — в докстрингах модуля и `PARSE_RULE_FIELDS`.
+        parse_rules=parse_rules_of(record) | api_parse_rules_of(record),
     )
 
 
@@ -403,6 +557,9 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
     defects: list[RegistryDefect] = []
     notes: list[NoteEntry] = []
     overridden: list[str] = []
+    wordpress_rest: list[str] = []
+    wordpress_rest_unread: list[str] = []
+    api_without_rules: list[str] = []
     dropped: dict[str, int] = {field_name: 0 for field_name in DROPPED_FIELD_REASONS}
     parse_rule_hits: dict[str, int] = {field_name: 0 for field_name in PARSE_RULE_FIELDS}
     seen_normalized: dict[str, str] = {}
@@ -438,8 +595,18 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
             )
             continue
         seen_normalized[planned.home_url_normalized] = name
-        for field_name in planned.parse_rules:
-            parse_rule_hits[field_name] += 1
+        # Счёт идёт по объявленным полям файла, а не по ключам готовых правил:
+        # в правилах теперь лежит и раздел `api`, которого в файле нет вовсе, и
+        # «сколько записей объявили ключ» обязано остаться утверждением о ВХОДЕ.
+        for field_name in PARSE_RULE_FIELDS:
+            if field_name in planned.parse_rules:
+                parse_rule_hits[field_name] += 1
+        if API_RULES_SECTION in planned.parse_rules:
+            wordpress_rest.append(name)
+            if planned.type is not SourceType.API:
+                wordpress_rest_unread.append(name)
+        elif planned.type is SourceType.API:
+            api_without_rules.append(name)
         declared = _TYPE_BY_DECLARED.get(str(record.get("type", "")))
         if declared is not None and declared is not planned.type:
             overridden.append(f"{name}: заявлен {declared.value}, взят {planned.type.value}")
@@ -455,6 +622,9 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
         parse_rule_fields=parse_rule_hits,
         notes=tuple(notes),
         entry_point_overrides_declared_type=tuple(overridden),
+        wordpress_rest_granted=tuple(wordpress_rest),
+        wordpress_rest_granted_unread=tuple(wordpress_rest_unread),
+        api_without_parse_rules=tuple(api_without_rules),
     )
 
 
@@ -570,6 +740,9 @@ async def import_registry(
         parse_rule_fields=plan.parse_rule_fields,
         notes=plan.notes,
         entry_point_overrides_declared_type=plan.entry_point_overrides_declared_type,
+        wordpress_rest_granted=plan.wordpress_rest_granted,
+        wordpress_rest_granted_unread=plan.wordpress_rest_granted_unread,
+        api_without_parse_rules=plan.api_without_parse_rules,
         dry_run=dry_run,
         now=now,
     )
@@ -621,6 +794,32 @@ def format_report(report: ImportReport) -> str:
         lines.append(f"  {field_name:<20} {count:>4}{tail}")
 
     lines.append("")
+    lines.append(
+        f"Разделяемый набор правил WordPress REST (адрес оканчивается на "
+        f"{WORDPRESS_REST_POSTS_PATH}):"
+    )
+    lines.append(f"  выдан записям:                   {len(report.wordpress_rest_granted):>4}")
+    lines.append(
+        f"  из них собираются не интерфейсом:{len(report.wordpress_rest_granted_unread):>5}"
+        "   раздел api у них верен, но его никто не читает"
+    )
+    for name in report.wordpress_rest_granted_unread:
+        lines.append(f"    {name}")
+    if report.api_without_parse_rules:
+        # Предупреждение, а не строка статистики: каждый такой источник отдаст
+        # SOURCE_RULES_FAILED на первом же сборе и ноль страниц за прогон.
+        lines.append(
+            f"  ПРЕДУПРЕЖДЕНИЕ: интерфейсов БЕЗ правил разбора: "
+            f"{len(report.api_without_parse_rules)} — их точка входа не опознана, "
+            "каждый из них даст source_rules_failed и ни одной страницы, пока "
+            "куратор не заполнит parse_rules:"
+        )
+        for name in report.api_without_parse_rules:
+            lines.append(f"    {name}")
+    else:
+        lines.append("  интерфейсов без правил разбора:     0")
+
+    lines.append("")
     lines.append("Отброшенные поля (в скобках — сколько записей входа их объявили):")
     for field_name, reason in DROPPED_FIELD_REASONS.items():
         lines.append(f"  {field_name} ({report.dropped_fields.get(field_name, 0)}): {reason}")
@@ -651,6 +850,15 @@ def report_as_json(report: ImportReport) -> dict[str, Any]:
         "by_entry_point": dict(report.by_entry_point),
         "entry_point_overrides_declared_type": list(report.entry_point_overrides_declared_type),
         "parse_rule_fields": dict(report.parse_rule_fields),
+        "wordpress_rest_rules": {
+            "endpoint_path": WORDPRESS_REST_POSTS_PATH,
+            "rules": {
+                section: dict(paths) for section, paths in WORDPRESS_REST_PARSE_RULES.items()
+            },
+            "granted": list(report.wordpress_rest_granted),
+            "granted_unread": list(report.wordpress_rest_granted_unread),
+            "api_without_parse_rules": list(report.api_without_parse_rules),
+        },
         "dropped_fields": [
             {
                 "field": field_name,

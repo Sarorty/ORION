@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,12 +29,14 @@ import sqlalchemy as sa
 from import_registry import (
     DEFAULT_EXPECT_MACHINE,
     DROPPED_FIELD_REASONS,
+    WORDPRESS_REST_PARSE_RULES,
     MachineCountMismatch,
     RegistryDefects,
     dropped_fields_of,
     entry_point_of,
     import_registry,
     is_machine_source,
+    is_wordpress_rest_endpoint,
     load_records,
     parse_rules_of,
     plan_import,
@@ -41,6 +44,10 @@ from import_registry import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from orion_aggregator.collectors.protocol import CollectionFailed, Collector
+from orion_aggregator.collectors.registry import collector_for
+from orion_aggregator.config import get_settings
+from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceState, SourceType
 from orion_aggregator.models.source import Source
 
@@ -66,6 +73,79 @@ def _feed_record(**overrides: Any) -> dict[str, Any]:
     }
     record.update(overrides)
     return record
+
+
+def _api_record(**overrides: Any) -> dict[str, Any]:
+    """Запись с программным интерфейсом штатной формы WordPress.
+
+    `date_source: "date"` стоит здесь не для красоты: ровно так объявлены
+    тринадцать из четырнадцати таких записей в файле предшественника, и тесты
+    ниже проверяют в том числе то, что это объявление НЕ выигрывает у раздела
+    `api` (выигрывает раздел `api` — его читает сборщик).
+    """
+    record: dict[str, Any] = {
+        "name": "интерфейс",
+        "url": "https://wp.example/blog",
+        "api": "https://wp.example/wp-json/wp/v2/posts",
+        "type": "api",
+        "date_source": "date",
+        "date_format": "iso",
+        "lang": "en",
+    }
+    record.update(overrides)
+    return record
+
+
+_WP_BASE = "https://wp.example/wp-json/wp/v2/posts"
+"""Финальный адрес загрузки: относительные ссылки достраиваются от него."""
+
+
+def _wordpress_body(*, date_gmt: str) -> bytes:
+    """Ответ WordPress REST в той форме, которую записала разведка: массив из
+    ДЕСЯТИ объектов В КОРНЕ ответа (`top_level == "array"`, `count == 10` у
+    восьми из девяти интерфейсов достижимого подмножества).
+
+    Поля `date` и `date_gmt` описывают ОДИН момент и намеренно расходятся по
+    значению: если правила когда-нибудь начнут читать `date`, тесты часового
+    пояса обязаны увидеть не «другое поле», а другой момент времени — то есть
+    сам сдвиг, ради предотвращения которого выбрано `date_gmt`.
+    """
+    return json.dumps(
+        [
+            {
+                "id": index,
+                "date": "2026-08-12T14:00:00",
+                "date_gmt": date_gmt,
+                "link": f"https://wp.example/posts/{index}",
+                "title": {"rendered": f"Запись {index}"},
+                "content": {"rendered": "<p>тело</p>"},
+                "status": "publish",
+                "type": "post",
+            }
+            for index in range(10)
+        ]
+    ).encode()
+
+
+def _imported_parse_rules(record: Any) -> dict[str, Any]:
+    """Правила разбора РОВНО в том виде, в каком их построил импорт.
+
+    Через `plan_import`, а не переписанные в тест руками: набор, продублированный
+    в сторожа, сторожил бы свою же копию, и правка литерала в скрипте прошла бы
+    мимо всех проверок ниже.
+    """
+    plan = plan_import([record])
+    assert plan.defects == (), f"запись оказалась дефектной: {plan.defects}"
+    (planned,) = plan.machine
+    return dict(planned.parse_rules)
+
+
+def _api_collector() -> Collector:
+    """Сборщик берётся из таблицы выбора, а не строится классом: правила проверяются
+    на том же пути, каким пойдёт конвейер."""
+    collector = collector_for(SourceType.API, get_settings())
+    assert collector is not None, "в таблице выбора нет сборщика для типа api"
+    return collector
 
 
 async def _count_sources(session: AsyncSession) -> int:
@@ -522,3 +602,223 @@ def test_two_parse_rule_branches_are_dead_on_the_real_data() -> None:
     assert plan.parse_rule_fields["date_class"] == 0
     assert plan.parse_rule_fields["exclude_patterns"] == 0
     assert plan.parse_rule_fields["filter_url"] == 1
+
+
+# --- 8. Разделяемый набор правил WordPress REST ------------------------------
+#
+# Без раздела `api` в правилах КАЖДЫЙ источник типа «программный интерфейс»
+# отдаёт `SOURCE_RULES_FAILED` и ноль страниц. Здесь сторожится и то, что набор
+# выдан, и то, кому он НЕ выдан, и — главное — какое поле даты он называет.
+
+
+def test_a_naive_date_gmt_is_read_as_the_declared_utc() -> None:
+    """Первая половина свойства часового пояса.
+
+    WordPress отдаёт `date_gmt` СТРОКОЙ БЕЗ СМЕЩЕНИЯ, а наш разбор наивную метку
+    молча не приводит (`_parse_declared` без объявленной зоны возвращает `None`).
+    Значит, зона обязана быть объявлена в правилах, и объявлена она может быть
+    честно только рядом с гринвичским полем: `2026-08-12T09:00:00` в `date_gmt`
+    — это 09:00 UTC по контракту поля, а не догадка о поясе сайта.
+    """
+    rules = _imported_parse_rules(_api_record())
+
+    result = _api_collector().collect(
+        _wordpress_body(date_gmt="2026-08-12T09:00:00"), _WP_BASE, rules
+    )
+
+    assert len(result.entries) == 10, "массив из десяти записей разобран не целиком"
+    assert result.skipped == {}, f"записи пропущены: {result.skipped}"
+    assert {entry.published_at for entry in result.entries} == {
+        datetime(2026, 8, 12, 9, 0, tzinfo=UTC)
+    }
+    # Заодно — остальные пути набора: без них «дата разобралась» ничего не стоит.
+    assert result.entries[0].url_normalized == "https://wp.example/posts/0"
+    assert result.entries[0].title == "Запись 0"
+
+
+def test_a_date_that_already_carries_an_offset_is_not_shifted_a_second_time() -> None:
+    """Вторая половина того же свойства, и без неё сторож слеп: код, безусловно
+    подставляющий UTC любой метке, прошёл бы предыдущий тест и сдвинул бы здесь
+    время на три часа.
+
+    Метка со смещением приводится к UTC ПЕРЕСЧЁТОМ (09:00+03:00 — это 06:00 UTC),
+    а объявленная зона к ней не применяется вовсе: зона объявлена на случай
+    отсутствия смещения, а не поверх него.
+    """
+    rules = _imported_parse_rules(_api_record())
+
+    result = _api_collector().collect(
+        _wordpress_body(date_gmt="2026-08-12T09:00:00+03:00"), _WP_BASE, rules
+    )
+
+    assert {entry.published_at for entry in result.entries} == {
+        datetime(2026, 8, 12, 6, 0, tzinfo=UTC)
+    }
+    assert result.entries[0].payload["published_at_raw"] == "2026-08-12T09:00:00+03:00"
+
+
+def test_the_endpoint_shape_is_recognised_narrowly_and_by_name() -> None:
+    """Признак — путь, оканчивающийся на `/wp-json/wp/v2/posts`, и ничего шире.
+    Строка запроса формы ответа не меняет, подкаталог движка — законная
+    установка, а `/api/posts` про форму ответа не говорит ничего."""
+    assert is_wordpress_rest_endpoint("https://wp.example/wp-json/wp/v2/posts")
+    assert is_wordpress_rest_endpoint("https://wp.example/wp-json/wp/v2/posts/")
+    assert is_wordpress_rest_endpoint("https://wp.example/wp-json/wp/v2/posts?per_page=100")
+    assert is_wordpress_rest_endpoint("https://wp.example/blog/wp-json/wp/v2/posts")
+    assert not is_wordpress_rest_endpoint("https://wp.example/api/posts")
+    assert not is_wordpress_rest_endpoint("https://wp.example/wp-json/wp/v2/pages")
+    assert not is_wordpress_rest_endpoint("https://wp.example/posts?url=/wp-json/wp/v2/posts")
+    assert not is_wordpress_rest_endpoint("https://wp.example/blog/rss.xml")
+
+
+def test_the_shared_rules_reach_wordpress_endpoints_and_nothing_else() -> None:
+    """Набор выдаётся ПО ФОРМЕ АДРЕСА. Интерфейс незнакомой формы правил не
+    получает: угаданный набор дал бы разбор, похожий на работающий, — записи с
+    чужими путями просто не находились бы, а источник выглядел бы молчащим."""
+    plan = plan_import(
+        [
+            _api_record(),
+            _api_record(
+                name="чужой интерфейс",
+                url="https://other.example/blog",
+                api="https://other.example/api/posts",
+            ),
+            _feed_record(),
+        ]
+    )
+    rules_by_name = {item.name: item.parse_rules for item in plan.machine}
+
+    assert rules_by_name["интерфейс"]["api"] == WORDPRESS_REST_PARSE_RULES["api"]
+    assert "api" not in rules_by_name["чужой интерфейс"], (
+        "интерфейс незнакомой формы получил угаданный набор правил"
+    )
+    assert "api" not in rules_by_name["лента"]
+    assert plan.wordpress_rest_granted == ("интерфейс",)
+    assert plan.api_without_parse_rules == ("чужой интерфейс",), (
+        "интерфейс без правил не назван в протоколе, то есть ноль его страниц "
+        "выяснится только приёмочной метрикой"
+    )
+    # Сырые поля предшественника остались лежать рядом, и это не спор: раздел
+    # `api` читает сборщик, ключ `date_source` не читает никто.
+    assert rules_by_name["интерфейс"]["date_source"] == "date"
+    assert rules_by_name["интерфейс"]["api"]["published_at"] == "date_gmt"
+
+
+def test_a_record_collected_by_its_feed_still_records_its_wordpress_endpoint() -> None:
+    """Случай «Fox-IT Blog»: объявлены и лента, и интерфейс WordPress. Точка
+    входа — лента (тип FEED), поэтому раздел `api` у такой строки верен, но
+    непрочитан: `FeedCollector` его не смотрит. Протокол считает такие записи
+    отдельно, чтобы «выдан 14» нельзя было прочитать как «интерфейсов 14»."""
+    plan = plan_import(
+        [
+            _api_record(
+                name="и лента, и интерфейс",
+                rss="https://wp.example/blog/rss.xml",
+            )
+        ]
+    )
+    (only,) = plan.machine
+
+    assert only.type is SourceType.FEED
+    assert only.entry_point_field == "rss"
+    assert "api" in only.parse_rules
+    assert plan.wordpress_rest_granted == ("и лента, и интерфейс",)
+    assert plan.wordpress_rest_granted_unread == ("и лента, и интерфейс",)
+    assert plan.api_without_parse_rules == ()
+
+
+def test_a_source_whose_rules_have_no_api_section_fails_visibly() -> None:
+    """Смещение в сторону видимого отказа. Интерфейс, которому импорт правил не
+    дал, обязан упасть НАЗВАННЫМ исходом на стадии сбора, а не выглядеть
+    источником, который сегодня ничего не опубликовал: у предшественника все три
+    отсутствия выглядели одинаково при полноте сбора 21,4%."""
+    rules = _imported_parse_rules(
+        _api_record(
+            name="чужой интерфейс",
+            url="https://other.example/blog",
+            api="https://other.example/api/posts",
+        )
+    )
+    assert "api" not in rules
+
+    with pytest.raises(CollectionFailed) as caught:
+        _api_collector().collect(
+            _wordpress_body(date_gmt="2026-08-12T09:00:00"),
+            "https://other.example/api/posts",
+            rules,
+        )
+
+    assert caught.value.outcome is Outcome.SOURCE_RULES_FAILED
+
+
+def test_the_real_registry_file_grants_the_shared_rules_to_fourteen_records() -> None:
+    """Счёт на боевых данных. В файле пятнадцать записей с ключом `api`;
+    четырнадцать из них — штатный WordPress REST, и ровно они получают набор.
+    Пятнадцатая — «ReversingLabs» (`/api/posts`) — не получает ничего, и это
+    ничем не грозит: в реестр она входит ЛЕНТОЙ.
+
+    Про «ни одна лента набора не получила» — с оговоркой, и оговорка эта про
+    данные, а не про код: одна получила. У «Fox-IT Blog» объявлены и лента, и
+    интерфейс WordPress; собираем мы ленту, поэтому раздел `api` у неё верен и
+    непрочитан. Тест называет её поимённо, чтобы вторая такая запись не
+    появилась молча."""
+    if not _REGISTRY_PATH.exists():
+        pytest.skip(f"нет файла реестра предшественника ({_REGISTRY_PATH})")
+
+    plan = plan_import(load_records(_REGISTRY_PATH))
+    granted = set(plan.wordpress_rest_granted)
+    api_sources = {item.name for item in plan.machine if item.type is SourceType.API}
+    feeds = {item.name for item in plan.machine if item.type is SourceType.FEED}
+
+    assert len(plan.wordpress_rest_granted) == 14
+    assert len(api_sources) == 13
+    assert api_sources <= granted, (
+        f"интерфейсы остались без правил разбора: {sorted(api_sources - granted)} — "
+        "каждый из них не даст ни одной страницы"
+    )
+    assert plan.api_without_parse_rules == ()
+    assert granted - api_sources == {"Fox-IT Blog"}
+    assert plan.wordpress_rest_granted_unread == ("Fox-IT Blog",)
+    assert granted & feeds == {"Fox-IT Blog"}, (
+        "набор достался ленте, у которой интерфейса WordPress не объявлено вовсе"
+    )
+    assert "ReversingLabs" not in granted
+    for item in plan.machine:
+        if item.name in granted:
+            assert item.parse_rules["api"] == WORDPRESS_REST_PARSE_RULES["api"]
+        else:
+            assert "api" not in item.parse_rules
+
+
+async def test_the_real_registry_file_carries_the_shared_rules_into_the_column(
+    session: AsyncSession,
+) -> None:
+    """То же самое, но в базе: набор обязан доехать до колонки `parse_rules`
+    целиком и вместе с сырыми полями предшественника, а не остаться в плане."""
+    if not _REGISTRY_PATH.exists():
+        pytest.skip(f"нет файла реестра предшественника ({_REGISTRY_PATH})")
+
+    records = load_records(_REGISTRY_PATH)
+    report = await import_registry(
+        session, records, now=_NOW, expect_machine=DEFAULT_EXPECT_MACHINE
+    )
+
+    assert len(report.wordpress_rest_granted) == 14
+    assert report.api_without_parse_rules == ()
+    rows = {row.name: row for row in await _all_sources(session)}
+    with_section = [name for name, row in rows.items() if "api" in (row.parse_rules or {})]
+    assert sorted(with_section) == sorted(report.wordpress_rest_granted)
+    # Здесь набор выписан значениями намеренно — в отличие от тестов часового
+    # пояса, которые берут правила у импорта. Контракт полей взят из документации
+    # WordPress REST API, а не выведен нами, и правка литерала в скрипте обязана
+    # упереться в тест, а не проехать «сравнением набора с самим собой».
+    for name in report.wordpress_rest_granted:
+        assert rows[name].parse_rules["api"] == {
+            "url": "link",
+            "title": "title.rendered",
+            "published_at": "date_gmt",
+            "published_at_format": "iso8601",
+            "published_at_timezone": "UTC",
+        }
+    # Сырое поле предшественника лежит в той же строке и никем не читается.
+    assert rows["The DFIR Report"].parse_rules["date_source"] == "date"

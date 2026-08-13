@@ -99,6 +99,9 @@ class ModelSource:
     probe_error: dict[str, str] | None = None
     document_reason: str = ""
     pages: tuple[ModelPage, ...] = ()
+    custom_api_path: str | None = None
+    """Путь интерфейса, НЕ подходящего под набор правил WordPress. `None` —
+    штатный `/wp-json/wp/v2/posts`."""
 
     @property
     def host(self) -> str:
@@ -119,7 +122,7 @@ class ModelSource:
         if self.kind == "feed":
             return f"{self.origin}/feed.xml"
         if self.kind == "api":
-            return f"{self.origin}/wp-json/wp/v2/posts"
+            return f"{self.origin}{self.custom_api_path or '/wp-json/wp/v2/posts'}"
         return f"{self.origin}/blog"
 
 
@@ -251,21 +254,55 @@ def build_model_sources() -> list[ModelSource]:
     octet += 1
 
     # --- Достижимые программные интерфейсы ---
-    # Правил разбора с ключом `api` у них НЕТ — ровно как после импорта реестра
-    # предшественника, где у всех девяти интерфейсов подмножества есть только
-    # `date_source`/`date_format`. Ожидаемый исход — `source_rules_failed` на
-    # стадии сбора, ни одной задачи на загрузку.
-    for index in range(5):
+    # ЧЕТЫРЕ ШТАТНЫХ WORDPRESS REST. Импорт реестра выдаёт им разделяемый набор
+    # правил разбора по форме точки входа (`/wp-json/wp/v2/posts`), поэтому
+    # здесь они РАБОТАЮТ и дают страницы — как и все девять интерфейсов
+    # настоящего подмножества после того же импорта. Ответ отдаётся в форме,
+    # записанной разведкой: массив в корне, `link`, `title.rendered`, `date` и
+    # `date_gmt`.
+    for index in range(4):
         sources.append(
             ModelSource(
-                name=f"Модель · интерфейс {index + 1}",
+                name=f"Модель · интерфейс WordPress {index + 1}",
                 octet=octet,
                 kind="api",
                 reachable=True,
                 entries=3,
+                pages=tuple(
+                    # У ПЕРВОГО интерфейса одна страница отвечает 404 — иначе
+                    # доля успешных скачиваний в модели становится больше
+                    # порога, и модель перестаёт проходить ветку «порог не
+                    # взят, код выхода 3». Ветка эта интереснее нулевой: она
+                    # доказывает, что прогон печатает число, не притворяясь
+                    # успешным, и что несданный порог отличим от сбоя.
+                    ModelPage(
+                        f"/articles/{page}.html",
+                        status=404 if (index == 0 and page == 2) else 200,
+                        body=_not_found_page()
+                        if (index == 0 and page == 2)
+                        else _article(f"Запись интерфейса {page}", page),
+                    )
+                    for page in range(1, 4)
+                ),
             )
         )
         octet += 1
+    # ПЯТЫЙ — САМОДЕЛЬНЫЙ, и он здесь ради обратной половины правила: точка
+    # входа, не подходящая под набор, правил НЕ получает и падает ВИДИМО
+    # (`source_rules_failed`), а не получает угаданный набор. Без него модель
+    # доказывала бы только то, что правила выдаются, но не то, что они выдаются
+    # разборчиво — а всеядное распознавание прошло бы её насквозь.
+    sources.append(
+        ModelSource(
+            name="Модель · самодельный интерфейс",
+            octet=octet,
+            kind="api",
+            reachable=True,
+            entries=3,
+            custom_api_path="/api/posts",
+        )
+    )
+    octet += 1
 
     # --- Недостижимые: все пять классов отказа замера ---
     sources.append(
@@ -618,7 +655,10 @@ class ModelServer:
             return 200, source.robots_body.encode(), "text/plain; charset=utf-8"
         if path == "/feed.xml":
             return 200, self._feed(source), "application/atom+xml; charset=utf-8"
-        if path == "/wp-json/wp/v2/posts":
+        if source.kind == "api" and path == source.entry_point.removeprefix(source.origin):
+            # Самодельный интерфейс отвечает ТЕМ ЖЕ телом: он падает не на
+            # содержимом, а на отсутствии правил разбора, и модель обязана
+            # различать эти два отказа.
             return 200, self._api(source), "application/json; charset=utf-8"
         for page in source.pages:
             if page.path != path:
@@ -646,12 +686,20 @@ class ModelServer:
         ).encode()
 
     def _api(self, source: ModelSource) -> bytes:
-        """Ответ в форме WordPress REST — ровно той, что отдают все девять
-        интерфейсов настоящего подмножества."""
+        """Ответ в форме WordPress REST — ровно той, что отдают восемь из девяти
+        интерфейсов настоящего подмножества (разведка записала `top_level:
+        "array"`, `count: 10`).
+
+        ДВЕ МЕТКИ ВРЕМЕНИ, И ОБЕ НАИВНЫЕ, как у настоящего WordPress: `date` —
+        в часовом поясе сайта, `date_gmt` — по Гринвичу. Они СПЕЦИАЛЬНО
+        расходятся на три часа: правила разбора берут `date_gmt`, и если
+        когда-нибудь возьмут `date`, модель покажет сдвиг, а не совпадение.
+        """
         posts = [
             {
                 "id": index + 1,
-                "date": f"2026-08-1{index % 9}T09:00:00",
+                "date": f"2026-08-1{index % 9}T12:00:00",
+                "date_gmt": f"2026-08-1{index % 9}T09:00:00",
                 "link": f"{source.origin}/articles/{index + 1}.html",
                 "title": {"rendered": f"Запись {index + 1} · {source.name}"},
             }
