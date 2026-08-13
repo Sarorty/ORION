@@ -56,6 +56,7 @@ from orion_aggregator.collectors.protocol import (
     CollectionResult,
     SkipReason,
 )
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.url import resolve_link
 
@@ -81,6 +82,12 @@ def resolve_path(node: Any, path: str) -> Any:
     (`KeyError`, `IndexError`, `TypeError`, нечисловой индекс) даёт `None`, а не
     исключение: путь, не разрешившийся в ОДНОЙ записи, — это свойство записи, и
     ронять из-за неё разбор всего ответа значило бы терять остальные.
+
+    ИНДЕКС БЫВАЕТ ОТРИЦАТЕЛЬНЫМ (`links.-1.href` — последний элемент), и это
+    названная возможность языка, а не побочный эффект `int()`: у ответов с
+    хвостовой ссылкой «на себя» это единственный способ добраться до неё, не
+    зная длины списка. Куратор вправе им пользоваться; молча оставлять такую
+    возможность нельзя — язык правил читается по докстрингу.
 
     Отличать «ключа нет» от «значение равно `null`» здесь незачем и нечем:
     вызывающий в обоих случаях делает одно и то же — считает пропуск или
@@ -156,7 +163,15 @@ class _DateSpec:
 
 
 class ApiCollector:
-    """Ответ программного интерфейса в общем контракте сборщиков."""
+    """Ответ программного интерфейса в общем контракте сборщиков.
+
+    `settings` этому сборщику не нужны (потолки касаются карты сайта), и берёт
+    он их затем же, зачем лента: сборщики строятся одинаково, и таблица выбора
+    не должна знать, кому настройки нужны, — см. `FeedCollector`.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
 
     def collect(
         self, content: bytes, base_final_url: str, rules: Mapping[str, Any]

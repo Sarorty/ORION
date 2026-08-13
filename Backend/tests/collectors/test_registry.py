@@ -13,7 +13,10 @@ import pytest
 import orion_aggregator.collectors
 from orion_aggregator.collectors.protocol import CollectionResult
 from orion_aggregator.collectors.registry import COLLECTORS, collector_for
+from orion_aggregator.config import get_settings
 from orion_aggregator.domain.source_state import SourceType
+
+_SETTINGS = get_settings()
 
 
 def test_every_implemented_source_type_has_a_collector() -> None:
@@ -24,8 +27,19 @@ def test_a_source_type_without_a_collector_returns_none_and_does_not_raise() -> 
     """LISTING и TELEGRAM реализаций не имеют. KeyError уронил бы задачу в
     UNKNOWN_FAILURE — то есть потратил бы бюджет метрики обобщённых исходов на
     состояние, которое мы прекрасно называем."""
-    assert collector_for(SourceType.LISTING) is None
-    assert collector_for(SourceType.TELEGRAM) is None
+    assert collector_for(SourceType.LISTING, _SETTINGS) is None
+    assert collector_for(SourceType.TELEGRAM, _SETTINGS) is None
+
+
+def test_every_collector_is_built_the_same_way() -> None:
+    """Все три сборщика строятся ОДИНАКОВО — от настроек и больше ни от чего.
+
+    Не стиль: у сборщика карты сайта настройки несут потолок распаковки, и
+    таблица, знающая, кому из сборщиков они нужны, а кому нет, перестала бы
+    быть таблицей и стала бы условием по типу источника. Проверяется вызовом
+    конструктора у КАЖДОГО, а не подписью одного."""
+    for factory in COLLECTORS.values():
+        assert factory(_SETTINGS) is not None
 
 
 @pytest.mark.parametrize("source_type", sorted(COLLECTORS))
@@ -52,7 +66,7 @@ def test_all_collectors_satisfy_the_common_contract(
     тест выглядел бы проверкой контракта, а был бы проверкой отказа — причём
     красной. Поведение на негодных правилах — предмет отдельных тестов в
     `test_api.py`."""
-    result = COLLECTORS[source_type].collect(
+    result = COLLECTORS[source_type](_SETTINGS).collect(
         minimal_body_for(source_type), "https://a.example/", minimal_rules_for(source_type)
     )
     assert isinstance(result, CollectionResult)
@@ -67,7 +81,9 @@ def test_all_collectors_satisfy_the_common_contract(
 
 def test_the_feed_collector_is_the_old_one_behind_the_new_contract(feed_bytes: bytes) -> None:
     """`collect_feed` приводится к контракту; `rules` он игнорирует (Р11)."""
-    result = COLLECTORS[SourceType.FEED].collect(feed_bytes, "https://a.example/feed/", {})
+    result = COLLECTORS[SourceType.FEED](_SETTINGS).collect(
+        feed_bytes, "https://a.example/feed/", {}
+    )
     assert isinstance(result, CollectionResult)
     assert [e.url_normalized for e in result.entries] == [
         "https://a.example/blog/campaign-one",
@@ -77,10 +93,9 @@ def test_the_feed_collector_is_the_old_one_behind_the_new_contract(feed_bytes: b
 
 
 def test_the_feed_collector_ignores_the_rules(feed_bytes: bytes) -> None:
-    with_rules = COLLECTORS[SourceType.FEED].collect(
-        feed_bytes, "https://a.example/feed/", {"api": {"items": "x"}}
-    )
-    without = COLLECTORS[SourceType.FEED].collect(feed_bytes, "https://a.example/feed/", {})
+    feed = COLLECTORS[SourceType.FEED](_SETTINGS)
+    with_rules = feed.collect(feed_bytes, "https://a.example/feed/", {"api": {"items": "x"}})
+    without = feed.collect(feed_bytes, "https://a.example/feed/", {})
     assert with_rules == without
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from orion_aggregator.collectors.feed import FeedCollector, collect_feed
 from orion_aggregator.collectors.protocol import SkipReason
+from orion_aggregator.config import get_settings
 
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
 
@@ -333,7 +334,10 @@ def test_the_feed_collector_answers_the_common_contract_and_ignores_the_rules() 
     `rules` лента игнорирует, и это проверяется непустыми правилами: молча
     упавшая на них обёртка иначе была бы неотличима от работающей."""
     content = (_FIXTURES_DIR / "unit42_feed.xml").read_bytes()
-    collected = FeedCollector().collect(
+    # Настройки лента не использует, но конструктор у всех сборщиков один:
+    # таблица выбора не должна знать, кому из них они нужны (см.
+    # `collectors.registry`).
+    collected = FeedCollector(get_settings()).collect(
         content, "https://a.example/feed/", {"date_selector": ".published"}
     )
     assert collected == collect_feed(content, "https://a.example/feed/")

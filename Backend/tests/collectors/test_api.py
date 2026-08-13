@@ -10,9 +10,14 @@ import pytest
 
 from orion_aggregator.collectors.api import ApiCollector
 from orion_aggregator.collectors.protocol import CollectionFailed, SkipReason
+from orion_aggregator.config import get_settings
 from orion_aggregator.domain.outcomes import Outcome
 
 _BASE = "https://a.example/v1/articles"
+
+_SETTINGS = get_settings()
+"""Настройки программному интерфейсу не нужны, но конструктор у всех сборщиков
+один — см. `collectors.registry`."""
 _RULES = {
     "api": {
         "items": "data.articles",
@@ -24,7 +29,7 @@ _RULES = {
 
 
 def test_the_path_to_the_array_comes_from_the_rules(api_bytes: bytes) -> None:
-    result = ApiCollector().collect(api_bytes, _BASE, _RULES)
+    result = ApiCollector(_SETTINGS).collect(api_bytes, _BASE, _RULES)
     assert [e.title for e in result.entries] == ["Первая", "Вторая"]
 
 
@@ -32,14 +37,14 @@ def test_the_same_body_with_other_rules_yields_other_fields(api_bytes: bytes) ->
     """Проверяет ровно то, ради чего правила вынесены в данные: поведение меняется
     без выкладки кода."""
     rules = {"api": {"items": "data.articles", "url": "links.self", "title": "attributes.slug"}}
-    result = ApiCollector().collect(api_bytes, _BASE, rules)
+    result = ApiCollector(_SETTINGS).collect(api_bytes, _BASE, rules)
     assert [e.title for e in result.entries] == ["pervaya", "vtoraya"]
 
 
 def test_paths_may_step_through_list_indices() -> None:
     body = json.dumps({"items": [{"links": [{"href": "https://a.example/x"}]}]}).encode()
     rules = {"api": {"items": "items", "url": "links.0.href"}}
-    entry = ApiCollector().collect(body, _BASE, rules).entries[0]
+    entry = ApiCollector(_SETTINGS).collect(body, _BASE, rules).entries[0]
     assert entry.url_normalized == "https://a.example/x"
 
 
@@ -47,13 +52,13 @@ def test_the_first_path_that_resolves_wins() -> None:
     """Список путей покрывает вариативность одного API без строки кода на источник."""
     body = json.dumps({"items": [{"url": "https://a.example/x"}]}).encode()
     rules = {"api": {"items": "items", "url": ["links.self", "url"]}}
-    entry = ApiCollector().collect(body, _BASE, rules).entries[0]
+    entry = ApiCollector(_SETTINGS).collect(body, _BASE, rules).entries[0]
     assert entry.url_normalized == "https://a.example/x"
 
 
 def test_an_array_at_the_root_needs_no_items_path() -> None:
     body = json.dumps([{"url": "https://a.example/x"}]).encode()
-    assert len(ApiCollector().collect(body, _BASE, {"api": {"url": "url"}}).entries) == 1
+    assert len(ApiCollector(_SETTINGS).collect(body, _BASE, {"api": {"url": "url"}}).entries) == 1
 
 
 def test_missing_rules_are_a_named_refusal_not_an_empty_list(api_bytes: bytes) -> None:
@@ -64,7 +69,7 @@ def test_missing_rules_are_a_named_refusal_not_an_empty_list(api_bytes: bytes) -
     неверно, потому что `items` необязателен (его отсутствие значит «массив в
     корне»), и такое утверждение закрепляло бы несуществующее правило."""
     with pytest.raises(CollectionFailed) as excinfo:
-        ApiCollector().collect(api_bytes, _BASE, {})
+        ApiCollector(_SETTINGS).collect(api_bytes, _BASE, {})
     assert excinfo.value.outcome is Outcome.SOURCE_RULES_FAILED
     assert "api" in excinfo.value.reason
 
@@ -74,19 +79,21 @@ def test_rules_without_a_url_path_are_a_named_refusal(api_bytes: bytes) -> None:
     ни одной записи — это поломка правил, а не пустой день источника, и стоит
     она ровно того же исхода."""
     with pytest.raises(CollectionFailed) as excinfo:
-        ApiCollector().collect(api_bytes, _BASE, {"api": {"items": "data.articles"}})
+        ApiCollector(_SETTINGS).collect(api_bytes, _BASE, {"api": {"items": "data.articles"}})
     assert excinfo.value.outcome is Outcome.SOURCE_RULES_FAILED
     assert "url" in excinfo.value.reason
 
 
 def test_a_path_that_leads_nowhere_is_a_named_refusal(api_bytes: bytes) -> None:
     with pytest.raises(CollectionFailed):
-        ApiCollector().collect(api_bytes, _BASE, {"api": {"items": "data.nothing", "url": "url"}})
+        ApiCollector(_SETTINGS).collect(
+            api_bytes, _BASE, {"api": {"items": "data.nothing", "url": "url"}}
+        )
 
 
 def test_a_record_without_the_url_is_skipped_under_its_own_reason() -> None:
     body = json.dumps({"items": [{"title": "без ссылки"}, {"url": "https://a.example/x"}]}).encode()
-    result = ApiCollector().collect(body, _BASE, {"api": {"items": "items", "url": "url"}})
+    result = ApiCollector(_SETTINGS).collect(body, _BASE, {"api": {"items": "items", "url": "url"}})
     assert len(result.entries) == 1
     assert result.skipped == {SkipReason.NO_LINK: 1}
 
@@ -96,21 +103,21 @@ def test_a_record_whose_url_does_not_normalize_is_counted_apart_from_one_without
     адрес». Одним числом они неразличимы, а чинятся по-разному — первая правкой
     правил в реестре, вторая разговором с источником."""
     body = json.dumps({"items": [{"url": "mailto:a@b.c"}, {"title": "нет ссылки"}]}).encode()
-    result = ApiCollector().collect(body, _BASE, {"api": {"items": "items", "url": "url"}})
+    result = ApiCollector(_SETTINGS).collect(body, _BASE, {"api": {"items": "items", "url": "url"}})
     assert result.skipped == {SkipReason.LINK_NOT_NORMALIZED: 1, SkipReason.NO_LINK: 1}
 
 
 def test_an_empty_array_is_not_a_failure() -> None:
     """Пустой список и список, из которого ничего не извлеклось, — разные вещи."""
     body = json.dumps({"items": []}).encode()
-    result = ApiCollector().collect(body, _BASE, {"api": {"items": "items", "url": "url"}})
+    result = ApiCollector(_SETTINGS).collect(body, _BASE, {"api": {"items": "items", "url": "url"}})
     assert (result.entries, result.skipped) == ([], {})
 
 
 def test_a_missing_optional_field_is_none_not_a_failure() -> None:
     body = json.dumps({"items": [{"url": "https://a.example/x"}]}).encode()
     rules = {"api": {"items": "items", "url": "url", "title": "t"}}
-    entry = ApiCollector().collect(body, _BASE, rules).entries[0]
+    entry = ApiCollector(_SETTINGS).collect(body, _BASE, rules).entries[0]
     assert (entry.title, entry.published_at) == (None, None)
 
 
@@ -129,7 +136,7 @@ def test_a_record_without_a_date_is_counted_apart_from_one_we_could_not_read() -
         }
     ).encode()
     rules = {"api": {"items": "items", "url": "url", "published_at": "ts"}}
-    result = ApiCollector().collect(body, _BASE, rules)
+    result = ApiCollector(_SETTINGS).collect(body, _BASE, rules)
     assert len(result.entries) == 2  # запись по дате НЕ отбрасывается
     assert result.skipped == {SkipReason.NO_DATE: 1, SkipReason.DATE_NOT_PARSED: 1}
 
@@ -144,7 +151,7 @@ def test_the_date_format_is_declared_in_the_rules() -> None:
             "published_at_format": "epoch_s",
         }
     }
-    published_at = ApiCollector().collect(body, _BASE, rules).entries[0].published_at
+    published_at = ApiCollector(_SETTINGS).collect(body, _BASE, rules).entries[0].published_at
     assert published_at is not None and published_at.tzinfo is not None
 
 
@@ -152,7 +159,7 @@ def test_a_naive_timestamp_without_a_declared_zone_is_not_guessed() -> None:
     """Global Constraints: наивная метка не приводится молча."""
     body = json.dumps({"items": [{"url": "https://a.example/x", "ts": "2026-08-01T12:00:00"}]})
     rules = {"api": {"items": "items", "url": "url", "published_at": "ts"}}
-    entry = ApiCollector().collect(body.encode(), _BASE, rules).entries[0]
+    entry = ApiCollector(_SETTINGS).collect(body.encode(), _BASE, rules).entries[0]
     assert entry.published_at is None
     assert entry.payload["published_at_raw"] == "2026-08-01T12:00:00"
 
@@ -167,7 +174,7 @@ def test_a_declared_zone_makes_the_naive_timestamp_usable() -> None:
             "published_at_timezone": "UTC",
         }
     }
-    entry = ApiCollector().collect(body.encode(), _BASE, rules).entries[0]
+    entry = ApiCollector(_SETTINGS).collect(body.encode(), _BASE, rules).entries[0]
     assert entry.published_at == datetime(2026, 8, 1, 12, tzinfo=UTC)
 
 
@@ -185,11 +192,11 @@ def test_an_unknown_declared_zone_is_a_named_refusal_not_a_silent_none() -> None
         }
     }
     with pytest.raises(CollectionFailed) as excinfo:
-        ApiCollector().collect(body.encode(), _BASE, rules)
+        ApiCollector(_SETTINGS).collect(body.encode(), _BASE, rules)
     assert excinfo.value.outcome is Outcome.SOURCE_RULES_FAILED
 
 
 def test_a_body_that_is_not_json_is_a_named_refusal() -> None:
     with pytest.raises(CollectionFailed) as excinfo:
-        ApiCollector().collect(b"<html>oops</html>", _BASE, _RULES)
+        ApiCollector(_SETTINGS).collect(b"<html>oops</html>", _BASE, _RULES)
     assert excinfo.value.outcome is Outcome.SOURCE_RULES_FAILED

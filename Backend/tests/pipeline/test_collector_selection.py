@@ -15,12 +15,15 @@
 
 from __future__ import annotations
 
+import gzip
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
@@ -29,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.raw_item import RawItem
@@ -39,7 +43,7 @@ from orion_aggregator.queue.postgres import PostgresTaskQueue
 from orion_aggregator.queue.protocol import TaskKind
 from orion_aggregator.scheduler import CrawlScheduler
 
-from .conftest import _DbProbe, _Route, drain
+from .conftest import _DbProbe, _make_handler, _Route, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -61,6 +65,15 @@ API_URL = "https://a.example/v1/articles"
 API_ALL_SKIP_URL = "https://a.example/v1/without-links"
 LISTING_URL = "https://a.example/listing/"
 SKIPPY_FEED_URL = "https://a.example/skippy-feed/"
+MISSING_MAP = "https://a.example/sitemap-gone.xml"
+"""Вложенная карта, которой НЕТ: маршрута под неё не заведено, и обработчик
+отдаёт 404 сам. Задача по ней — окончательно провалившаяся подзадача обхода
+(`page_not_found` закрывает задачу с первой попытки), то есть ровно тот случай,
+который базовая линия обязана увидеть."""
+INDEX_BROKEN_FIRST = "https://a.example/sitemap-index-broken-first.xml"
+INDEX_BROKEN_LAST = "https://a.example/sitemap-index-broken-last.xml"
+FLAKY_SITEMAP_URL = "https://a.example/sitemap-flaky.xml"
+GZIPPED_SITEMAP_URL = "https://a.example/sitemap-gzipped.xml.gz"
 
 URL_CAP = 5
 """Потолок числа адресов за проход В ЭТИХ СЦЕНАХ, а не боевые 50 000.
@@ -74,6 +87,13 @@ URL_CAP = 5
 """
 
 HUGE_SITEMAP_URLS = URL_CAP + 10
+
+DECOMPRESSED_CAP = 64
+"""Потолок распакованного тела В ЭТИХ СЦЕНАХ. Уменьшен намеренно и до
+неправдоподобно малого числа: сцена проверяет не сам потолок (он проверен
+юнит-тестом сборщика), а то, что настройки, отданные КОНВЕЙЕРУ, доходят до
+сборщика. До починки не доходили — сборщик читал глобальные настройки
+процесса, и уменьшенный потолок не действовал вовсе."""
 
 _SKIPPY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -147,7 +167,9 @@ def settings(settings: Settings) -> Settings:
     """Настройки пакета с уменьшенным потолком числа адресов — см. `URL_CAP`.
     Всё остальное (в том числе боевой интервал ворот хоста и потолок глубины
     вложенных карт) остаётся ровно тем, что стоит у конвейера в проде."""
-    return settings.model_copy(update={"sitemap_max_urls": URL_CAP})
+    return settings.model_copy(
+        update={"sitemap_max_urls": URL_CAP, "max_decompressed_bytes": DECOMPRESSED_CAP}
+    )
 
 
 @pytest.fixture
@@ -182,7 +204,68 @@ def http_routes(http_routes: dict[str, _Route]) -> dict[str, _Route]:
         API_ALL_SKIP_URL: _Route(200, _JSON, body=_API_WITHOUT_LINKS),
         LISTING_URL: _Route(200, _HTML, body=b"<html><body>listing</body></html>"),
         SKIPPY_FEED_URL: _Route(200, _ATOM, body=_SKIPPY_FEED),
+        # Два индекса из одних и тех же двух карт, различающиеся ТОЛЬКО
+        # порядком элементов: приёмочная величина не имеет права от него
+        # зависеть, а до починки зависела (см. сцены базовой линии ниже).
+        INDEX_BROKEN_FIRST: _Route(200, _XML, body=_sitemap_index([MISSING_MAP, NESTED_ONE])),
+        INDEX_BROKEN_LAST: _Route(200, _XML, body=_sitemap_index([NESTED_ONE, MISSING_MAP])),
+        # Тело СЖАТО, а тип объявлен `application/xml`: это не выдумка сцены, а
+        # частая настройка сервера — и ровно тот случай, ради которого сжатие
+        # узнаётся по магии в начале тела, а не по заголовку. Объявленный
+        # `application/gzip` до сборщика не доходит вовсе: приёмка содержимого
+        # (`fetching.classify`) считает такой тип положительным «это не статья»
+        # и закрывает адрес терминальным `not_an_article` ещё до разбора — см.
+        # раздел «Круг починки 1» отчёта, находка вынесена отдельно.
+        GZIPPED_SITEMAP_URL: _Route(
+            200, _XML, body=gzip.compress(_urlset(["https://a.example/blog/gz"]))
+        ),
     }
+
+
+@dataclass
+class _FlakySitemap:
+    """Карта, отвечающая 503 первые `failures_left` раз и лишь потом отдающая
+    тело. Нужна СОСТОЯНИЕМ, которого у `_Route` нет по определению: сцена про
+    ПОВТОРЫ ОДНОЙ задачи, а повтор возникает только от разных ответов на
+    одинаковые запросы."""
+
+    failures_left: int = 2
+    body: bytes = b""
+
+    def respond(self) -> httpx.Response:
+        if self.failures_left > 0:
+            self.failures_left -= 1
+            return httpx.Response(
+                503, content=b"unavailable", headers={"content-type": "text/plain"}
+            )
+        return httpx.Response(200, content=self.body, headers={"content-type": _XML})
+
+
+@pytest.fixture
+def flaky_sitemap() -> _FlakySitemap:
+    return _FlakySitemap(body=_urlset(["https://a.example/blog/flaky-one"]))
+
+
+@pytest_asyncio.fixture
+async def http_client(
+    flaky_sitemap: _FlakySitemap,
+    http_routes: dict[str, _Route],
+    recorded_requests: list[httpx.Request],
+    settings: Settings,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Маршруты пакета плюс один адрес, ответ которого зависит от номера
+    запроса. Подменяется клиент, а не маршрут: `_Route` — фиксированная пара
+    «код + тело», и повтор задачи на ней не выразить."""
+    others = _make_handler(http_routes, [])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_requests.append(request)
+        if str(request.url) == FLAKY_SITEMAP_URL:
+            return flaky_sitemap.respond()
+        return others(request)
+
+    async with make_http_client(settings, transport=httpx.MockTransport(handler)) as client:
+        yield client
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +421,24 @@ async def api_source_whose_records_all_skip(
         source_type=SourceType.API,
         entry_point_url=API_ALL_SKIP_URL,
         parse_rules=_API_RULES,
+    )
+
+
+@pytest_asyncio.fixture
+async def flaky_sitemap_source(make_source: Callable[..., Awaitable[Source]]) -> Source:
+    return await make_source(
+        name="flaky-sitemap-source",
+        source_type=SourceType.SITEMAP,
+        entry_point_url=FLAKY_SITEMAP_URL,
+    )
+
+
+@pytest_asyncio.fixture
+async def gzipped_sitemap_source(make_source: Callable[..., Awaitable[Source]]) -> Source:
+    return await make_source(
+        name="gzipped-sitemap-source",
+        source_type=SourceType.SITEMAP,
+        entry_point_url=GZIPPED_SITEMAP_URL,
     )
 
 
@@ -597,3 +698,138 @@ async def test_the_observation_carries_the_parse_rules_version_too(
     await crawl_once(api_source)
 
     assert (await db_probe.single_observation(api_source.id)).parse_rules_version == 7
+
+
+# ---------------------------------------------------------------------------
+# Базовая линия обхода, СОСТОЯЩЕГО ИЗ НЕСКОЛЬКИХ ПОДЗАДАЧ.
+#
+# Сцены живут здесь, а не в `tests/health/`, по одной причине: обход из
+# нескольких задач порождает только карта сайта, и все её маршруты, источники и
+# правила заведены в этом модуле. Предмет у них при этом чужой — доля неудач
+# источника (`sources.failure_ratio`), приёмочная величина этапа 8.
+#
+# ЧТО СЛОМАЛОСЬ И КОГДА. Задача 7 свела строки наблюдения по `crawl_id`, чтобы
+# повторы одной задачи не считались за разные обходы, и за обход стала отвечать
+# ПОСЛЕДНЯЯ ЕГО СТРОКА. Пока обход был одной задачей, «последняя строка» и
+# «последняя попытка» совпадали. С вложенными картами строк у обхода стало два
+# рода — повторы ОДНОЙ задачи и РАЗНЫЕ подзадачи, — и «последняя строка»
+# превратилась в «та подзадача, что доделала последней»: провал вложенной карты
+# скрывался успехом соседней, а решал это порядок элементов в чужом XML.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    [INDEX_BROKEN_FIRST, INDEX_BROKEN_LAST],
+    ids=["битая карта первой в XML", "битая карта последней в XML"],
+)
+async def test_a_crawl_whose_nested_map_finally_failed_is_a_failed_crawl(
+    session: AsyncSession,
+    pipeline: Pipeline,
+    start_crawl: Callable[[Source], Awaitable[uuid.UUID]],
+    make_source: Callable[..., Awaitable[Source]],
+    db_probe: _DbProbe,
+    entry_point: str,
+) -> None:
+    """Обход, у которого одна из вложенных карт окончательно провалилась, —
+    НЕУДАЧНЫЙ обход, и это не зависит от того, какая подзадача доделала
+    последней.
+
+    Параметризация по ПОРЯДКУ ЭЛЕМЕНТОВ в чужом файле — и есть предмет сцены:
+    оба индекса перечисляют одни и те же две карты, различаясь только их
+    порядком, и обязаны дать ОДНО число. До починки они давали 0.0 и 1.0 —
+    то есть приёмочную величину решал порядок строк в чужом XML.
+    """
+    source = await make_source(
+        name=f"broken-index-{'first' if entry_point == INDEX_BROKEN_FIRST else 'last'}",
+        source_type=SourceType.SITEMAP,
+        entry_point_url=entry_point,
+    )
+    await start_crawl(source)
+    await drain(pipeline, session)
+
+    # Контроль невакуумности: обход действительно состоял из трёх подзадач —
+    # индекса и двух вложенных карт, — и одна из них провалилась.
+    observations = await db_probe.observations(source.id)
+    assert len(observations) == 3
+    assert sum(1 for o in observations if o.counts_as_failure) == 1
+
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(1.0)
+    assert source.failure_ratio_window_n == 1
+
+
+async def test_a_crawl_that_succeeded_on_a_retry_of_one_task_is_still_a_success(
+    session: AsyncSession,
+    pipeline: Pipeline,
+    start_crawl: Callable[[Source], Awaitable[uuid.UUID]],
+    flaky_sitemap_source: Source,
+    db_probe: _DbProbe,
+) -> None:
+    """Свойство задачи 7, которое починка не имеет права потерять: обход,
+    удавшийся с третьей попытки ОДНОЙ И ТОЙ ЖЕ задачи, — успех, а не 0.667.
+
+    Отличие от соседней сцены — в роде строк: там три строки от ТРЁХ РАЗНЫХ
+    подзадач (учитываются все), здесь три строки от ОДНОЙ задачи, дважды
+    ответившей 503 (побеждает последняя). Обе сцены нужны рядом: починка,
+    сводящая обход к «любая строка неудачна — значит обход неудачен», зеленит
+    первую и краснит эту.
+    """
+    await start_crawl(flaky_sitemap_source)
+    await drain(pipeline, session)
+
+    observations = await db_probe.observations(flaky_sitemap_source.id)
+    assert [o.counts_as_failure for o in observations] == [True, True, False]
+    assert len({o.task_id for o in observations}) == 1, "сцена перестала быть про ОДНУ задачу"
+
+    await session.refresh(flaky_sitemap_source)
+    assert flaky_sitemap_source.failure_ratio == pytest.approx(0.0)
+    assert flaky_sitemap_source.failure_ratio_window_n == 1
+
+
+async def test_repeated_crawls_that_lose_a_nested_map_are_all_counted_as_failures(
+    session: AsyncSession,
+    pipeline: Pipeline,
+    start_crawl: Callable[[Source], Awaitable[uuid.UUID]],
+    make_source: Callable[..., Awaitable[Source]],
+) -> None:
+    """Три плановых обхода подряд, и в каждом половина карт исчезла.
+
+    Сцена про НАКОПЛЕНИЕ: одиночный провал ещё можно списать на случайность, а
+    доля 0.0 при трёх обходах подряд, каждый из которых потерял половину
+    материала, — это не завышение и не занижение, это полное сокрытие
+    деградации ровно в той величине, по которой этап 8 будет судить о
+    источнике.
+    """
+    source = await make_source(
+        name="repeatedly-broken-index",
+        source_type=SourceType.SITEMAP,
+        entry_point_url=INDEX_BROKEN_FIRST,
+    )
+    for _ in range(3):
+        await start_crawl(source)
+        await drain(pipeline, session)
+
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(1.0)
+    assert source.failure_ratio_window_n == 3
+
+
+async def test_the_decompression_cap_of_the_pipeline_reaches_the_collector(
+    session: AsyncSession,
+    crawl_once: Callable[[Source], Awaitable[None]],
+    gzipped_sitemap_source: Source,
+) -> None:
+    """Потолок распаковки берётся у настроек КОНВЕЙЕРА, а не у глобальных.
+
+    Измерено ревью: до починки `max_decompressed_bytes = 10` у конвейера не
+    действовал вовсе — сборщик читал настройки процесса, карта разбиралась, и
+    задача ставилась. Сцена идёт прод-путём целиком и требует ИМЕННО
+    `response_too_large`: отказ по любой другой причине (тело не разобралось
+    как XML, корень не тот) означал бы, что сработал не потолок.
+    """
+    await crawl_once(gzipped_sitemap_source)
+
+    decisions = await _decisions_at_stage(session, PipelineStage.COLLECT)
+    assert decisions[-1].outcome == Outcome.RESPONSE_TOO_LARGE
+    assert await _tasks_of_kind(session, TaskKind.FETCH_PAGE) == []

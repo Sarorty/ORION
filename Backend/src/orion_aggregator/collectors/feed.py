@@ -18,6 +18,7 @@ from typing import Any
 import feedparser
 
 from orion_aggregator.collectors.protocol import CollectedEntry, CollectionResult, SkipReason
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.url import resolve_link
 
 _ENTRY_PAYLOAD_STRING_FIELDS: tuple[str, ...] = (
@@ -187,7 +188,16 @@ class FeedCollector:
     контракте ради тех сборщиков, у которых они будут, а обёртка существует,
     чтобы таблица выбора по типу источника не знала, что один из её сборщиков
     — функция, а остальные классы.
+
+    `settings` лента тоже не использует, и конструктор берёт их по той же
+    причине, по которой `collect` берёт `rules`: сборщики СТРОЯТСЯ ОДИНАКОВО,
+    и таблица выбора (`collectors.registry`) не должна знать, кому из них
+    настройки нужны. Знай она это — выбор перестал бы быть таблицей и стал бы
+    условием по типу источника, то есть ровно тем, от чего таблица заводилась.
     """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
 
     def collect(
         self, content: bytes, base_final_url: str, rules: Mapping[str, Any]
