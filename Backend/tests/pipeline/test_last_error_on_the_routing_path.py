@@ -23,12 +23,14 @@ text_passed_to_it` — он зовёт `q.fail(..., error=...)` НАПРЯМУЮ
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
+from orion_aggregator import pipeline as pipeline_module
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, closes_the_task
 from orion_aggregator.domain.source_state import SourceType
@@ -85,6 +87,26 @@ def _one_entry_feed_answering(
 ) -> None:
     http_routes[_ENTRY_POINT] = _Route(200, _ATOM, body=_feed_pointing_at(url))
     http_routes[url] = page
+
+
+@pytest.fixture
+def make_sitemap_source(session):
+    """Источник типа SITEMAP на своём хосте: ворота хоста в сценах этого файла
+    не должны пересекаться с `a.example` фикстуры `source`."""
+
+    async def make() -> Source:
+        created = Source(
+            name="Карта сайта, которая не карта",
+            home_url="https://d.example/",
+            type=SourceType.SITEMAP,
+            entry_point_url="https://d.example/sitemap.xml",
+            next_crawl_at=datetime.now(UTC),
+        )
+        session.add(created)
+        await session.flush()
+        return created
+
+    return make
 
 
 async def _task_of_kind(session, kind: TaskKind) -> Task:
@@ -204,24 +226,41 @@ async def test_a_redirect_that_left_the_site_names_where_it_landed(
     assert task.last_error.endswith(f"конечный адрес {landing}"), task.last_error
 
 
-async def test_a_redirect_that_only_added_a_trailing_slash_is_not_called_a_move(
-    session, pipeline, source, http_routes
+@pytest.mark.parametrize(
+    ("requested", "landed", "rule"),
+    [
+        ("https://a.example/report", "https://a.example/report/", "завершающий слэш"),
+        ("http://a.example/report", "https://a.example/report", "подъём схемы http -> https"),
+    ],
+)
+async def test_a_redirect_the_normalizer_calls_the_same_address_is_not_a_move(
+    session, pipeline, source, http_routes, requested, landed, rule
 ):
-    """Вторая половина предыдущего сторожа, и сцена снята с настоящих данных:
-    все семь мёртвых задач Check Point в приёмочном прогоне ходили на
-    `.../report` и получали ответ с `.../report/` — сервер добавлял завершающий
-    слэш редиректом. Сравнение строк приписало бы каждой из них переезд,
-    которого не было, и «конечный адрес» стоял бы почти в каждой причине,
-    перестав что-либо значить. Конечный адрес сравнивается по НОРМАЛИЗОВАННЫМ
-    формам — тем же способом, каким тот же вопрос решает `Downloader`.
+    """Вторая половина предыдущего сторожа: конечный адрес называется только
+    тогда, когда он ДРУГОЙ, и «другой» считается по нормализованным формам.
 
-    Ответ — тот самый интерстишиал AWS WAF из прогона: 202, `text/html`,
-    `content-length: 0`. Заодно видно вторую половину того, зачем в причине
-    размер тела: без него «HTTP 202» неотличимо от 202 с настоящим телом.
+    ДВА ПРАВИЛА, А НЕ ОДНО, и оба взяты пересчётом базы прогона, а не из
+    головы. Из 4495 задач 4334 имеют `requested` и `final_url`, совпадающие
+    побайтно; различаются строкой, но не нормализацией, ровно шесть — пять
+    точек входа лент с завершающим слэшем и одна страница с подъёмом схемы
+    `http` -> `https`. Обе формы и параметризованы здесь поимённо.
+
+    ЧЕСТНАЯ ГРАНИЦА, потому что раньше на её месте стояло неверное утверждение:
+    в самом прогоне нормализация не спасла ни одной строки — все шесть
+    пограничных задач завершились успешно и до `fail()` не дошли. Сторож держит
+    не уже понесённую потерю, а форму, которая в корпусе ЕСТЬ и которая
+    попадает в `fail()` штатно (точками входа лент в прогоне умерли secureworks
+    и sekoia). Вторая половина основания — в докстринге `_response_facts`: тот
+    же вопрос уже решает `Downloader` (ветка `moved`) и решает нормализацией.
+
+    Ответ конечного адреса — интерстишиал AWS WAF из прогона: 202,
+    `text/html`, `content-length: 0`. Заодно видны обе половины того, зачем
+    причине факты сверх кода: без размера тела «HTTP 202» неотличимо от 202 с
+    настоящим телом, а без имени заголовка защиты не видно, КТО не пустил, —
+    Cloudflare и AWS WAF дают один исход, а говорить с ними человеку
+    по-разному.
     """
-    requested = "https://a.example/report"
-    with_slash = requested + "/"
-    http_routes[with_slash] = _Route(
+    http_routes[landed] = _Route(
         202,
         "text/html; charset=UTF-8",
         body=b"",
@@ -232,14 +271,15 @@ async def test_a_redirect_that_only_added_a_trailing_slash_is_not_called_a_move(
         session,
         pipeline,
         http_routes,
-        _Route(301, _HTML, extra_headers={"location": with_slash}),
+        _Route(301, _HTML, extra_headers={"location": landed}),
         url=requested,
     )
 
     assert task.status == TaskStatus.DEAD
-    assert (
-        task.last_error == "HTTP 202, тело 0 байт, тип text/html; charset=UTF-8, шаг каскада plain"
-    ), f"переезд объявлен там, где сменился только завершающий слэш: {task.last_error!r}"
+    assert task.last_error == (
+        "HTTP 202, тело 0 байт, тип text/html; charset=UTF-8, "
+        "защита x-amzn-waf-action: challenge, шаг каскада plain"
+    ), f"переезд объявлен там, где сменился только {rule}: {task.last_error!r}"
 
 
 async def test_a_task_that_never_got_an_answer_says_so_instead_of_inventing_a_code(
@@ -336,6 +376,143 @@ async def test_a_listing_that_yielded_nothing_says_what_it_lost_and_why(
     assert task.last_error == (
         "листинг непуст, но не дал ни одной записи: записей ленты пропущено при разборе: 1; "
         "по причинам: ссылки нет вовсе: 1"
+    )
+
+
+async def test_a_listing_that_did_not_parse_carries_the_collectors_own_words(
+    session, pipeline, make_sitemap_source, http_routes
+):
+    """Ветка `CollectionFailed`: ответ пришёл и был ПРИНЯТ приёмкой, а сборщик
+    его не разобрал. Причина — слова сборщика, а не факты ответа: «HTTP 200,
+    тело столько-то» верно и у всех успешных обходов и не объясняет ничего.
+
+    Ветка достижима производственно из одиннадцати мест в сборщиках карты
+    сайта и программного интерфейса, и до этого круга починки не была накрыта
+    ничем: параметризованный сторож выше держит ВЫЗОВ `fail()` тотально (по
+    таблице маршрутизации), но подменяет загрузчик и потому ни одной ветки,
+    СОЧИНЯЮЩЕЙ ТЕКСТ, не проходит. Тотальность по таблице маршрутизации не
+    даёт тотальности по источникам причины — вторую держит
+    `test_every_source_of_a_reason_is_named_and_guarded`.
+
+    Сцена — карта сайта с чужим корнем документа: текст причины у неё
+    детерминированный, без подставленного сообщения чужой библиотеки.
+    """
+    sitemap_source = await make_sitemap_source()
+    http_routes["https://d.example/sitemap.xml"] = _Route(
+        200,
+        "application/xml",
+        # Тело заведомо длиннее порога «почти пустого» (64 байта): иначе приёмка
+        # отвергнет его раньше сборщика, и сцена проверит не ту ветку.
+        body=b"<html><body>" + b"not a sitemap " * 20 + b"</body></html>",
+    )
+    await pipeline.enqueue_source(sitemap_source)
+
+    await drain(pipeline, session)
+
+    task = await _task_of_kind(session, TaskKind.COLLECT_LIST)
+    assert task.status == TaskStatus.DEAD
+    assert task.last_outcome == Outcome.SOURCE_RULES_FAILED
+    assert task.last_error == (
+        "листинг не разобран: корень документа — 'html', а карта сайта обязана быть "
+        "sitemapindex или urlset: это не карта сайта"
+    )
+
+
+async def test_a_robots_ban_leaves_no_trace_in_the_queue_at_all(
+    session, pipeline, source, http_routes
+):
+    """ЕДИНСТВЕННЫЙ ИСТОЧНИК ПРИЧИНЫ, У КОТОРОГО ЧИТАТЕЛЯ НЕТ, — и это
+    утверждение проверяется, а не рассказывается.
+
+    Три докстринга (`_robots_allows`, врезка в `_process_fetch_page`, оговорка
+    в `_REASON_SOURCES`) говорят, что текст отказа ворот никуда не уезжает:
+    `robots_disallowed` закрывает задачу через `complete()`
+    (`TERMINAL_DESPITE_GROUP`), а `complete()` ни `last_outcome`, ни
+    `last_error` не пишет. Пока это утверждали только слова, оно было ровно
+    того же сорта, что и снятое отсюда неверное обоснование про завершающий
+    слэш. Теперь его держит прогон.
+
+    Заодно названо состояние, неприятное само по себе: источник, целиком
+    запрещённый своим `robots.txt`, в очереди неотличим от успешно обойдённого
+    — `done` и две пустые колонки. Основание при этом не потеряно, оно в
+    журнале решений стадии GATE; но человек, начинающий с очереди, его там не
+    найдёт. Менять это здесь нельзя: судьбу исхода решает таблица
+    маршрутизации, а не текст отказа.
+    """
+    http_routes["https://a.example/robots.txt"] = _Route(
+        200, "text/plain", body=b"User-agent: *\nDisallow: /\n"
+    )
+    await pipeline.enqueue_source(source)
+
+    drained = await drain(pipeline, session)
+    assert drained.settled == 1, "задача, запрещённая воротами, не покинула очередь"
+
+    task = await _task_of_kind(session, TaskKind.COLLECT_LIST)
+    assert task.status == TaskStatus.DONE, (
+        "запрет robots.txt перестал закрывать задачу — текст отказа ворот теперь читаем, "
+        "и у него должна появиться сцена"
+    )
+    assert task.last_outcome is None
+    assert task.last_error is None
+
+
+_REASON_SOURCES: dict[str, str] = {
+    # Выражение, стоящее вторым аргументом `_TaskOutcome`/`_EntryPointRun`, ->
+    # чем оно накрыто. Ключи — ТЕКСТ ВЫРАЖЕНИЯ, а не имя функции: одна функция
+    # (`_collect_from_entry_point`) сочиняет причину пятью разными способами, и
+    # список по функциям пропустил бы четыре из них.
+    "response_facts": "факты ответа: сторожи 401, увода на чужой сайт, нормализации и отсутствия ответа",
+    "collection_reason": "test_a_listing_that_did_not_parse_carries_the_collectors_own_words",
+    "reason": "сторожи сборщика и бесплодного листинга (обе функции складывают причину в `reason`)",
+    "barren.reason": "проброс из `_record_barren_listing`",
+    "missing_collector.reason": "проброс из `_record_missing_collector`",
+    "missing_source.reason": "проброс из `_record_missing_source`",
+    "run.reason": "проброс из `_collect_from_entry_point`",
+    # Единственный источник БЕЗ сцены, и это не забывчивость: `robots_disallowed`
+    # закрывает задачу через `complete()`, поэтому его причина в `last_error` не
+    # оказывается никогда и накрыть её сценой нельзя. Тот день, когда это
+    # изменится, ловит утверждение в конце теста.
+    "_robots_refusal_reason(verdict)": "сцены нет и быть не может — исход закрывает задачу",
+}
+
+
+async def test_every_source_of_a_reason_is_named_and_guarded():
+    """ГРАНИЦА ТОТАЛЬНОСТИ, названная честно и проверяемая машиной.
+
+    Параметризация по таблице маршрутизации доказывает, что причина доезжает
+    до `fail()` при ЛЮБОМ исходе, отправляющем задачу назад. Она НЕ доказывает,
+    что причину есть кому сочинить: загрузчик в ней подменён, и все двенадцать
+    прогонов идут по одной и той же ветке текста. Ровно так и уцелела ветка
+    `CollectionFailed` — сторожа у неё не было, а сюита из 1077 оставалась
+    зелёной при пустом тексте.
+
+    Поэтому источники причины перечислены поимённо, а полнота списка
+    проверяется разбором самого модуля: новое выражение на месте причины
+    роняет этот тест и требует назвать, чем оно накрыто. Ключ — текст
+    выражения; сравнение по МНОЖЕСТВУ, потому что одно и то же выражение
+    законно стоит в нескольких ветках (`response_facts` — в пяти).
+    """
+    module = ast.parse(Path(pipeline_module.__file__).read_text(encoding="utf-8"))
+    found: set[str] = set()
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id not in {"_TaskOutcome", "_EntryPointRun"}:
+            continue
+        # Причина — ВТОРОЕ поле обоих типов; позиционный разбор здесь уместен
+        # именно потому, что тест обязан упасть, если поля переставят местами.
+        assert len(node.args) >= 2, f"{node.func.id} собран без причины, строка {node.lineno}"
+        found.add(ast.unparse(node.args[1]))
+
+    assert found == set(_REASON_SOURCES), (
+        "список источников причины разошёлся с кодом. Появилось: "
+        f"{sorted(found - set(_REASON_SOURCES))}; пропало: "
+        f"{sorted(set(_REASON_SOURCES) - found)}"
+    )
+    assert closes_the_task(Outcome.ROBOTS_DISALLOWED), (
+        "запрет robots.txt перестал закрывать задачу — значит его причина теперь уезжает в "
+        "`task.last_error`, и у неё впервые появился читатель. Заведите сцену и снимите "
+        "оговорку в `_REASON_SOURCES`"
     )
 
 

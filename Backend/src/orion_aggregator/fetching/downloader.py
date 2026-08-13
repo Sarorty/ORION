@@ -122,7 +122,7 @@ class FetchResult:
     `None` — ответа не было вовсе (сетевая ошибка, таймаут): ноль означал бы
     пустое тело, то есть состоявшийся ответ, а его не было. Единственный
     потребитель сегодня — текст отказа в `task.last_error`
-    (`pipeline._fetch_failure_reason`)."""
+    (`pipeline._response_facts`)."""
 
 
 def _elapsed_ms(started: float) -> int:

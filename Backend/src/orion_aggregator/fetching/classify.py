@@ -944,21 +944,42 @@ def _marker_is_the_caption(captions: Iterable[str], family: _MarkerFamily) -> bo
     )
 
 
-def _header_names_bot_protection(headers: Mapping[str, str]) -> bool:
-    """Назвал ли защиту от роботов сам ОТВЕТ — своим заголовком
-    (`_BOT_PROTECTION_HEADERS`), независимо от кода, типа и длины тела.
+def bot_protection_header(headers: Mapping[str, str]) -> tuple[str, str] | None:
+    """Заголовок, КОТОРЫМ ОТВЕТ НАЗВАЛ СВОЮ ЗАЩИТУ ОТ РОБОТОВ, — имя и значение,
+    как их прислал сервер (`None` — такого заголовка нет).
+
+    Публичная, потому что потребителей два и второй за пределами приёмки:
+    вердикт `bot_protection` (ниже) и текст отказа в `task.last_error`
+    (`pipeline._response_facts`). Имя вендора — не украшение причины: и
+    Cloudflare, и AWS WAF дают ОДИН исход, а действия человека по ним разные,
+    и по одному лишь «bot_protection» в очереди не видно, с кем говорить.
+
+    Возвращается ПАРА, а не имя: у AWS WAF значение (`challenge` / `captcha`)
+    называет само сработавшее действие, то есть отвечает на следующий вопрос
+    после «кто заблокировал».
 
     Значение сравнивается в нижнем регистре и без краевых пробелов: имена
     заголовков в HTTP регистронезависимы, а их значения сервер вправе писать
-    как ему угодно (`Challenge`, `challenge `)."""
+    как ему угодно (`Challenge`, `challenge `). Отдаётся при этом то, что
+    прислал сервер, — приведение служит сравнению, а не отчёту."""
     lowered = _lowered_headers(headers)
     for name, allowed in _BOT_PROTECTION_HEADERS.items():
         value = lowered.get(name)
         if value is None:
             continue
         if allowed is None or value.strip().lower() in allowed:
-            return True
-    return False
+            return name, value
+    return None
+
+
+def _header_names_bot_protection(headers: Mapping[str, str]) -> bool:
+    """Назвал ли защиту от роботов сам ОТВЕТ — своим заголовком
+    (`_BOT_PROTECTION_HEADERS`), независимо от кода, типа и длины тела.
+
+    Обёртка над `bot_protection_header`, а не второй проход по таблице: два
+    места, отвечающие на один вопрос, разошлись бы молча — и разошлись бы между
+    исходом загрузки и его объяснением в очереди."""
+    return bot_protection_header(headers) is not None
 
 
 def _looks_like_bot_protection(headers: Mapping[str, str], captions: Iterable[str]) -> bool:
