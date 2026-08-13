@@ -4,7 +4,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from pipeline.conftest import drain
+from pydantic import ValidationError
 
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
 from orion_aggregator.health import HEALTH_EFFECT, RESPONDED, health_effect
 
@@ -484,3 +486,27 @@ async def test_health_is_written_even_for_a_task_that_carries_no_crawl(pipeline,
     await session.refresh(source)
     assert source.last_response_at is not None
     assert source.consecutive_failures == 0
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("crawl_penalty_growth", 1.0),  # штраф перестаёт расти
+        ("crawl_penalty_growth", 0.0),  # штраф превращается в мгновенный повтор
+        ("crawl_penalty_max_s", 0.0),  # потолок обнуляет штраф целиком
+        ("failure_ratio_window", 0),  # окно пусто, доля вечно нулевая
+    ],
+)
+def test_the_health_settings_refuse_the_values_that_switch_the_mechanism_off(setting, value):
+    """Отказ на старте вместо молча снятой защиты.
+
+    Каждое из этих значений выключает механизм ЦЕЛИКОМ и при этом выглядит
+    настройкой: единичный рост — «штраф не растёт», нулевой потолок — «штрафа
+    нет», нулевое окно — «доля неудач всегда 0.0 у всех источников разом».
+    Настройки читаются из окружения (`ORION_*`), то есть достижимы опечаткой, а
+    отсутствие штрафа за неудачу стоило предшественнику 57 штурмов молчащего
+    источника за проход — то есть цена ошибки несимметрична, и по правилу
+    приёмки решение смещается в сторону видимого отказа.
+    """
+    with pytest.raises(ValidationError):
+        Settings(**{setting: value})
