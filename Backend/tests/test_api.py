@@ -918,3 +918,38 @@ async def test_both_readings_of_a_snapshot_agree_on_the_order(client, session: A
     # затем по имени. Утверждение поимённое — совпадение двух чтений само по
     # себе прошло бы и при двух ОДИНАКОВО неверных порядках.
     assert [m["name"] for m in body["members"]] == ["Аврора", "Ярость", "Бездна"]
+
+
+async def test_the_overall_block_describes_the_window_even_when_the_list_is_cut_by_limit(
+    client, session: AsyncSession
+):
+    """`limit` режет СПИСОК, а не окно: блок `overall` обязан остаться общей
+    метрикой всего окна.
+
+    Сцена заведена по измерению, а не по опасению. Мутация «считать `overall`
+    сложением урезанной выдачи» ВЫЖИЛА на первом круге починки: ни один тест не
+    передавал `limit` этому эндпоинту, и свойство, обещанное докстрингом,
+    держалось одним лишь докстрингом. Цена молчания прямая — приёмочный отчёт,
+    в котором общая доля посчитана по верхушке списка, то есть по самым кривым
+    источникам, и потому завышена.
+
+    Числа различают обе реализации: у кривого 8 из 10, у здорового 0 из 40,
+    вместе 8 из 50 = 0.16. Сложение одной лишь первой строки дало бы 0.8.
+    """
+    broken = await make_source(session, "https://broken.example/", name="кривой")
+    healthy = await make_source(session, "https://healthy.example/", name="здоровый")
+    await failed_group_decisions(session, broken, generic=8, specific=2)
+    await failed_group_decisions(session, healthy, generic=0, specific=40)
+
+    body = (
+        await client.get(
+            "/metrics/generic-outcome-share/by-source", params={**_WIDE_WINDOW, "limit": 1}
+        )
+    ).json()
+
+    assert [r["source_name"] for r in body["sources"]] == ["кривой"]
+    assert (body["overall"]["generic"], body["overall"]["total"]) == (8, 50)
+    assert body["overall"]["share"] == 0.16
+    # И сумма урезанного списка с ним НЕ сходится — это не дефект, а смысл
+    # `limit`: обрезан список, окно не тронуто.
+    assert sum(r["total"] for r in body["sources"]) != body["overall"]["total"]
