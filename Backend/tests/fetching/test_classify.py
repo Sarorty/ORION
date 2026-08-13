@@ -122,6 +122,62 @@ def test_cf_mitigated_header_is_bot_protection_regardless_of_body_length() -> No
     assert classify_body(403, headers, body) is Outcome.BOT_PROTECTION
 
 
+_AWS_WAF_CHALLENGE_HEADERS = {
+    "via": "1.1 f71e1afcd5c7f0fbd1e8e23183dee70c.cloudfront.net (CloudFront)",
+    "server": "CloudFront",
+    "x-cache": "Error from cloudfront",
+    "content-type": "text/html; charset=UTF-8",
+    "cache-control": "no-store, max-age=0",
+    "content-length": "0",
+    "x-amzn-waf-action": "challenge",
+    "access-control-expose-headers": "x-amzn-waf-action",
+}
+"""Заголовки ДОСЛОВНО из строки `fetch` приёмочного прогона этапа 1
+(`research.checkpoint.com`, 63 таких ответа). Тело у них пустое: AWS WAF
+отдаёт интерстишиал только запросу с `Accept: text/html`, а мы его не шлём."""
+
+
+def test_the_aws_waf_challenge_is_bot_protection_and_not_our_own_breakage() -> None:
+    """ВСЕ 70 ОБОБЩЁННЫХ РЕШЕНИЙ ПРИЁМОЧНОГО ПРОГОНА — это вот этот ответ.
+
+    `research.checkpoint.com` стоит за AWS WAF, и на действие `Challenge` тот
+    отвечает кодом 202 с заголовком `x-amzn-waf-action: challenge` и ПУСТЫМ
+    телом. Защиту мы узнавали только по вендорскому заголовку Cloudflare либо
+    по маркерам в теле — здесь нет ни того, ни другого, и ответ проваливался в
+    ветку «тело почти пустое» -> `UNKNOWN_FAILURE`. То есть источник, прямо
+    говорящий «ты бот, реши задачу», записывался как «сломались мы и не знаем
+    почему», и провалил побочную метрику `generic_outcome_share` (0,0812 при
+    пороге 0,01).
+
+    Слепота при этом ОБЩАЯ, а не про Check Point: любой сайт за AWS WAF даёт
+    тот же ответ."""
+    assert classify_body(202, _AWS_WAF_CHALLENGE_HEADERS, b"") is Outcome.BOT_PROTECTION
+
+
+def test_the_aws_waf_header_decides_by_its_value_not_by_its_presence() -> None:
+    """ПОЧЕМУ НЕ ПРОВЕРКА НА ПРИСУТСТВИЕ, как у `cf-mitigated`. Документация
+    AWS (WAF Developer Guide, «CAPTCHA and Challenge action behavior») называет
+    ровно два значения этого заголовка — `challenge` и `captcha`, — и оба
+    ставятся только тогда, когда действие ПРЕРВАЛО запрос. При этом имя
+    `x-amzn-waf-action` не зарезервировано за самим WAF: пользовательский ответ
+    действия `Block` вправе назвать любой заголовок кроме `content-type`, а
+    вставка заголовков в ЗАПРОС для действий `Allow`/`Count` работает в том же
+    пространстве имён `x-amzn-waf-*` — то есть заголовок с чужим значением
+    может доехать и до нормального ответа со статьёй.
+
+    Цена ошибки несимметрична: сузить до двух известных значений не стоит нам
+    ни одного распознавания (третьего значения AWS не документирует), а
+    проверка на присутствие отказала бы КАЖДОЙ странице сайта, где такой
+    заголовок ставится не защитой."""
+    headers = {**_AWS_WAF_CHALLENGE_HEADERS, "x-amzn-waf-action": "allow"}
+    body = _html_page(title="Обычная статья за AWS WAF", heading="Обычная статья", paragraphs=3)
+    assert classify_body(200, headers, body) is Outcome.ACCEPTED
+    assert (
+        classify_body(405, {**_AWS_WAF_CHALLENGE_HEADERS, "x-amzn-waf-action": "CAPTCHA"}, b"")
+        is Outcome.BOT_PROTECTION
+    ), "значение сравнивается с учётом регистра — заголовки регистром не связаны"
+
+
 def test_bot_protection_interstitial_is_detected_by_title_text_without_the_header() -> None:
     body = _html("<html><head><title>Just a moment...</title></head><body></body></html>")
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
@@ -133,6 +189,36 @@ def test_real_bot_protection_fixture_is_still_detected_by_title_without_the_head
     по-прежнему распознаваться и после сужения области поиска маркеров."""
     body = _load_fixture("bot_protection.html")
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_the_real_cyble_interstitial_from_the_acceptance_run_is_bot_protection() -> None:
+    """ДЕСЯТЬ ЛОЖНЫХ ПРИЁМОК ПРИЁМОЧНОГО ПРОГОНА ЭТАПА 1, и все десять — весь
+    улов источника Cyble: `pages_taken` равен 10 из 10, и каждая из десяти
+    страниц — вот эта заглушка.
+
+    Фикстура — НАСТОЯЩЕЕ тело с полки прогона, байт в байт (12 136 байт):
+    крутилка, перезагрузка страницы через пять секунд и `<title>One moment,
+    please...</title>`. Словарь знал `just a moment`, но не эту формулировку, и
+    заглушка уходила в терминальный `ACCEPTED` — то есть адрес закрывался
+    навсегда.
+
+    Размер здесь и есть суть дела: 12 КиБ — это размер заметки, поэтому ни
+    порог пустого тела, ни любой другой порог по длине этот класс не ловят и
+    ловить не могут. Видимого текста в теле 80 символов."""
+    body = _load_fixture("cyble_one_moment_interstitial.html")
+    assert classify_body(200, _HTML, body) is Outcome.BOT_PROTECTION
+
+
+def test_an_article_about_one_moment_interstitials_is_still_accepted() -> None:
+    """Цена нового маркера, названная прямо: он ищется по общему правилу
+    «маркер СОСТАВЛЯЕТ подпись», а не подстрокой. Статья, чья тема — эти самые
+    заглушки, маркер цитирует ВНУТРИ фразы и принимается."""
+    body = _html_page(
+        title="Почему CDN отвечают One moment, please вместо статьи",
+        heading="Разбор интерстишиалов",
+        paragraphs=3,
+    )
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
 def test_checking_your_browser_marker_in_body_text_is_accepted_not_bot_protection() -> None:
