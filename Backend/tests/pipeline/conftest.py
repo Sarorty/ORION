@@ -24,6 +24,7 @@ from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
+from orion_aggregator.fetching.robots import RobotsGate
 from orion_aggregator.journal import ConfigSnapshotRegistry
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
@@ -305,9 +306,25 @@ def pipeline_session_factory(session: AsyncSession) -> Callable[[], SessionConte
 
 
 @pytest.fixture
+def robots_factory(
+    http_client: httpx.AsyncClient, settings: Settings
+) -> Callable[[AsyncSession], RobotsGate]:
+    """Ворота вежливости поверх ТОГО ЖЕ смоделированного транспорта, что и
+    загрузчик: `/robots.txt` пакета не замощён по умолчанию, поэтому отдаёт 404
+    — «файла нет, ограничений нет» (RFC 9309 §2.3.1.3). Сцены, которым нужен
+    другой ответ, замащивают его сами (см. `test_robots_gate.py`)."""
+
+    def factory(session: AsyncSession) -> RobotsGate:
+        return RobotsGate(session, http_client, settings)
+
+    return factory
+
+
+@pytest.fixture
 def pipeline(
     pipeline_session_factory: Callable[[], SessionContext],
     queue: PostgresTaskQueue,
+    robots_factory: Callable[[AsyncSession], RobotsGate],
     blob_store: _CrashingBlobStore,
     downloader: Downloader,
     config_snapshot_id: int,
@@ -325,6 +342,7 @@ def pipeline(
     return Pipeline(
         pipeline_session_factory,
         lambda _session: queue,
+        robots_factory,
         blob_store,
         downloader,
         config_snapshot_id,

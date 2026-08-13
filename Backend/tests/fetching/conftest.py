@@ -1,0 +1,320 @@
+"""Фикстуры ворот вежливости: `robots.txt`, отданный `httpx.MockTransport`.
+
+Ни один тест этого пакета не ходит в сеть — тела берутся из
+`tests/fixtures/http/` и из строк, собранных здесь же. Клиент собирается ТОЙ ЖЕ
+фабрикой, что и в проде (`fetching.client.make_http_client`): иначе тесты
+проверяли бы объект, который никогда не уйдёт в сеть, — ровно то, чем стали
+находки 6.3 и 6.4 аудита этапа 0.
+
+Ворота строятся ФАБРИКОЙ, а не набором почти одинаковых фикстур с копиями
+транспорта: каждая сцена отличается ровно одним — тем, что отдаёт
+`/robots.txt`, — и это отличие обязано быть видно в одной строке вызова.
+"""
+
+from __future__ import annotations
+
+import ssl
+import uuid
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from orion_aggregator.config import Settings, get_settings
+from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.fetching.client import make_http_client
+from orion_aggregator.fetching.robots import RobotsGate
+from orion_aggregator.models.source import Source
+
+_FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
+
+TEST_ROBOTS_CAP = 4096
+"""Потолок чтения `/robots.txt` в тестах. Настоящие 512 КиБ (RFC 9309 §2.5)
+заставили бы каждую сцену обрезки таскать по полмегабайта на диске и в памяти;
+проверяемое свойство от величины потолка не зависит, а вот время прогона
+зависит. Всё остальное берётся из настоящих настроек, а не подменяется:
+`default_host_interval_ms` тесты сравнивают с `get_settings()`, и разойтись эти
+два значения не имеют права."""
+
+DISALLOW_SECTION = b"User-agent: *\nDisallow: /private/\nAllow: /blog/\n"
+"""Простейший запрещающий файл: раздел закрыт, блог открыт."""
+
+WILDCARDS_SECTION = b"User-agent: *\nDisallow: /*.pdf$\nDisallow: /blog/*/private\n"
+
+DIRTY_SECTION = (
+    b"User-agent: *\n"
+    b"Disallow /private/without-a-colon\n"  # строка без двоеточия — не разбирается
+    b"[section]\n"  # и вовсе не директива
+    b"Disallow: /private/\n"
+    b"Allow: /blog/\n"
+    b"Crawl-delay: not-a-number\n"  # значение не число
+)
+
+SMALL_CRAWL_DELAY_SECTION = b"User-agent: *\nCrawl-delay: 1\nDisallow: /private/\n"
+"""`Crawl-delay: 1` — настоящее значение Bleeping Computer из разведки."""
+
+CRAWL_DELAY_SECTION = b"User-agent: *\nCrawl-delay: 5\nDisallow: /private/\n"
+
+_CUT_HEAD = b"User-agent: *\nDisallow: /\n"
+_CUT_KEPT_HALF = b"Allow: /pub"
+"""Ровно тот обрезок, который потолок оставил бы от `Allow: /public-data`.
+Он разрешает шире написанного: `/pub` под `Disallow: /` запрещён, а под этим
+обрезком — разрешён. Тем и проверяется, что обрезок отброшен."""
+
+
+def load_fixture(name: str) -> bytes:
+    return (_FIXTURES_DIR / name).read_bytes()
+
+
+def cut_line_body() -> bytes:
+    """Тело, у которого потолок чтения приходится ТОЧНО на середину последней
+    строки: первые `TEST_ROBOTS_CAP` байт заканчиваются на `Allow: /pub`."""
+    filler = TEST_ROBOTS_CAP - len(_CUT_HEAD) - len(_CUT_KEPT_HALF) - 1
+    return _CUT_HEAD + b"#" * filler + b"\n" + b"Allow: /public-data\n"
+
+
+def huge_body() -> bytes:
+    """`robots.txt` в мегабайт: правило стоит в начале, дальше — наполнитель."""
+    filler = b"# filler line to make this robots.txt genuinely huge\n"
+    return b"User-agent: *\nDisallow: /private/\n" + filler * (1_048_576 // len(filler) + 1)
+
+
+@pytest.fixture
+def robots_settings() -> Settings:
+    return get_settings().model_copy(update={"robots_max_bytes": TEST_ROBOTS_CAP})
+
+
+@pytest.fixture
+def robots_requests() -> list[httpx.Request]:
+    """Список РЕАЛЬНО ушедших запросов. Кэш проверяется по нему, а не по
+    времени ответа: «не ходили второй раз» — утверждение о запросах."""
+    return []
+
+
+def _failure(kind: str) -> Exception:
+    """Сетевой отказ того вида, каким его отдал бы настоящий httpx.
+
+    TLS-отказ приходит именно `ConnectError`-ом с `ssl.SSLCertVerificationError`
+    в причине — так он и записан в разведке (PT Swarm, `error_class`
+    `httpx.ConnectError`, `cause_class` `ssl.SSLCertVerificationError`).
+    Придумывать здесь отдельный класс исключения значило бы проверять ветку,
+    в которую живой httpx не приводит.
+    """
+    if kind == "connect_error":
+        return httpx.ConnectError("[Errno 61] Connection refused")
+    if kind == "timeout":
+        return httpx.ReadTimeout("timed out")
+    if kind == "tls_error":
+        error = httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        error.__cause__ = ssl.SSLCertVerificationError("unable to get local issuer certificate")
+        return error
+    raise AssertionError(f"неизвестный вид сетевого отказа: {kind}")
+
+
+GateFactory = Callable[..., RobotsGate]
+
+
+@pytest_asyncio.fixture
+async def gate_factory(
+    session: AsyncSession, robots_settings: Settings, robots_requests: list[httpx.Request]
+) -> AsyncIterator[GateFactory]:
+    """Ворота, у которых `/robots.txt` отвечает названным образом.
+
+    `routes` — точечные маршруты по полному адресу (нужны сцене редиректа, где
+    файл отдаёт ДРУГОЙ хост); всё остальное отвечает `robots_status`/
+    `robots_body`, чтобы сцена описывалась одной строкой.
+    """
+    clients: list[httpx.AsyncClient] = []
+
+    def factory(
+        *,
+        robots_body: bytes = DISALLOW_SECTION,
+        robots_status: int = 200,
+        robots_failure: str | None = None,
+        routes: dict[str, tuple[int, bytes, dict[str, str]]] | None = None,
+    ) -> RobotsGate:
+        def handler(request: httpx.Request) -> httpx.Response:
+            robots_requests.append(request)
+            if robots_failure is not None:
+                raise _failure(robots_failure)
+            route = (routes or {}).get(str(request.url))
+            if route is not None:
+                status, body, headers = route
+                return httpx.Response(status, content=body, headers=headers)
+            return httpx.Response(
+                robots_status, content=robots_body, headers={"content-type": "text/plain"}
+            )
+
+        client = make_http_client(robots_settings, transport=httpx.MockTransport(handler))
+        clients.append(client)
+        return RobotsGate(session, client, robots_settings)
+
+    yield factory
+
+    for client in clients:
+        await client.aclose()
+
+
+@pytest.fixture
+def gate(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory()
+
+
+@pytest.fixture
+def second_worker_gate(gate_factory: GateFactory) -> RobotsGate:
+    """ВТОРОЙ экземпляр ворот — другой воркер. Кэш у него общий не потому, что
+    объект тот же, а потому, что кэш лежит в БД."""
+    return gate_factory()
+
+
+@pytest.fixture
+def gate_kaspersky(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=load_fixture("robots_kaspersky_feed_disallow.txt"))
+
+
+@pytest.fixture
+def gate_wildcards(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=WILDCARDS_SECTION)
+
+
+@pytest.fixture
+def gate_404(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_status=404, robots_body=b"not found")
+
+
+@pytest.fixture
+def gate_503(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_status=503, robots_body=b"service unavailable")
+
+
+@pytest.fixture
+def gate_garbage(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=load_fixture("robots_binary_garbage.bin"))
+
+
+@pytest.fixture
+def gate_dirty(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=DIRTY_SECTION)
+
+
+@pytest.fixture
+def gate_krebs_crawl_delay(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=load_fixture("robots_krebs_crawl_delay.txt"))
+
+
+@pytest.fixture
+def gate_small_crawl_delay(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=SMALL_CRAWL_DELAY_SECTION)
+
+
+@pytest.fixture
+def gate_crawl_delay(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=CRAWL_DELAY_SECTION)
+
+
+@pytest.fixture
+def gate_fractional_delay(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=load_fixture("robots_fractional_delay.txt"))
+
+
+@pytest.fixture
+def gate_sitemaps(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=load_fixture("robots_sitemaps.txt"))
+
+
+@pytest.fixture
+def gate_redirecting(gate_factory: GateFactory) -> RobotsGate:
+    """`/robots.txt` уводит редиректом на ДРУГОЙ хост — для страницы это
+    `REDIRECT_OFFSITE`, для `robots.txt` норма (RFC 9309 §2.3.1.2)."""
+    return gate_factory(
+        routes={
+            "https://a.example/robots.txt": (
+                301,
+                b"",
+                {"location": "https://b.example/robots.txt"},
+            ),
+            "https://b.example/robots.txt": (
+                200,
+                DISALLOW_SECTION,
+                {"content-type": "text/plain"},
+            ),
+        }
+    )
+
+
+@pytest.fixture
+def gate_huge(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=huge_body())
+
+
+@pytest.fixture
+def gate_cut_line(gate_factory: GateFactory) -> RobotsGate:
+    return gate_factory(robots_body=cut_line_body())
+
+
+@pytest_asyncio.fixture
+async def source(session: AsyncSession) -> Source:
+    src = Source(
+        name="ORION Test Feed",
+        home_url="https://a.example/",
+        type=SourceType.FEED,
+        entry_point_url="https://a.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(src)
+    await session.flush()
+    return src
+
+
+@pytest_asyncio.fixture
+async def source_with_override(session: AsyncSession) -> Source:
+    src = Source(
+        name="ORION Test Feed с переопределением",
+        home_url="https://a.example/overridden/",
+        type=SourceType.FEED,
+        entry_point_url="https://a.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+        robots_override=True,
+        robots_override_reason="куратор: раздел ценен, владелец уведомлён",
+        robots_override_by="Куратор Иванов",
+        robots_override_at=datetime.now(UTC),
+    )
+    session.add(src)
+    await session.flush()
+    return src
+
+
+@pytest.fixture
+def source_with_anonymous_override() -> Source:
+    """Переопределение БЕЗ подписи. В базу не кладётся намеренно: схема такую
+    строку не принимает (`ck_sources_robots_override_is_signed`), и это вторая
+    линия обороны. Проверяется здесь ПЕРВАЯ — та, что в коде ворот: даже если
+    такой объект возник в памяти (правка в обход ORM, старая строка, ручной
+    ввод), решение принимается по `robots.txt`."""
+    return Source(
+        id=uuid.uuid4(),
+        name="Анонимное переопределение",
+        home_url="https://a.example/anonymous/",
+        type=SourceType.FEED,
+        entry_point_url="https://a.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+        robots_override=True,
+    )
+
+
+@pytest_asyncio.fixture
+async def other_source_on_the_same_host(session: AsyncSession) -> Source:
+    src = Source(
+        name="Соседний источник того же хоста",
+        home_url="https://a.example/neighbour/",
+        type=SourceType.FEED,
+        entry_point_url="https://a.example/neighbour/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(src)
+    await session.flush()
+    return src

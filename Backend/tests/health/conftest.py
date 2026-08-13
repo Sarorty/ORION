@@ -55,6 +55,7 @@ from pipeline.conftest import (  # noqa: F401 — общие фикстуры к
     pipeline_session_factory,
     queue,
     recorded_requests,
+    robots_factory,
     source,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -192,11 +193,27 @@ async def http_client(
     коду ответа: маршрутом его выразить нельзя вовсе, а базовая линия обязана
     писаться и по такому обходу — иначе она состоит из одних удачных, то есть
     по построению не может показать деградацию, ради которой заведена.
+
+    `/robots.txt` этого хоста при этом ОТВЕЧАЕТ, и это не поблажка сцене, а
+    условие её существования (задача 8). С воротами вежливости в конвейере
+    недостижимый `/robots.txt` означает «правил мы не знаем» и вердикт
+    `robots_disallowed` ДО запроса — то есть хост, недоступный ЦЕЛИКОМ, до
+    загрузчика больше не доходит и исхода `source_unreachable` не даёт вовсе.
+    Чтобы сцена по-прежнему проверяла то, ради чего написана — наблюдение
+    пишется и по НЕУДАЧНОЙ ЗАГРУЗКЕ, — недоступной остаётся сама лента, а не
+    весь хост. Случай «недоступен весь хост» проверяется отдельно, в
+    `tests/pipeline/test_robots_gate.py`.
     """
     inner = _make_handler(health_routes, recorded_requests)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == _UNREACHABLE_HOST:
+            if request.url.path == "/robots.txt":
+                return httpx.Response(
+                    200,
+                    content=b"User-agent: *\nDisallow:\n",
+                    headers={"content-type": "text/plain"},
+                )
             raise httpx.ConnectError("симулированный отказ соединения", request=request)
         return inner(request)
 

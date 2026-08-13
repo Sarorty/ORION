@@ -119,7 +119,28 @@ async def _batch_of_five(session, http_routes, blob_store, poisoned_index: int) 
     return sources
 
 
+async def _refreshed(session, *sources: Source) -> None:
+    """Перечитать строки источников ЯВНО — после круга, в котором задача упала.
+
+    Откат транзакции упавшей задачи (`run_once`, докстринг `pipeline.py`, п.2)
+    ГАСИТ атрибуты всех объектов сессии. Раньше это ничего не значило: до задачи
+    8 отравленное хранилище бросало исключение раньше, чем круг успевал
+    обратиться к базе, транзакции не было вовсе, и `rollback()` был холостым.
+    Теперь круг читает строку реестра ДО похода в сеть — ворота вежливости
+    спрашивают у неё переопределение куратора, — поэтому откат стал настоящим.
+
+    Это свойство САВЕПОЙНТНОЙ сессии тестов, где конвейер и тест делят одну
+    сессию (см. `pipeline_session_factory` в `conftest.py`); в проде у них разные
+    соединения, и погасить объекты теста конвейеру нечем. Обращение к погашенному
+    атрибуту в асинхронном коде — не ленивая подгрузка, а `MissingGreenlet`,
+    поэтому перечитывание здесь явное.
+    """
+    for source in sources:
+        await session.refresh(source)
+
+
 async def _collect_task(session, source: Source) -> Task:
+    await _refreshed(session, source)
     row = await session.execute(
         select(Task)
         .where(Task.source_id == source.id, Task.kind == TaskKind.COLLECT_LIST)
@@ -129,6 +150,7 @@ async def _collect_task(session, source: Source) -> Task:
 
 
 async def _decisions_of(session, source: Source) -> list[Decision]:
+    await _refreshed(session, source)
     rows = await session.execute(select(Decision).where(Decision.source_id == source.id))
     return list(rows.scalars().all())
 
@@ -154,6 +176,7 @@ async def test_a_poisoned_task_does_not_kill_the_rest_of_the_batch(
     assert processed.settled == 4
 
     await drain(pipeline, session)
+    await _refreshed(session, *sources)
 
     # Хвост дошёл до полки: четыре здоровых источника дали по публикации.
     publications = await session.execute(select(Publication))

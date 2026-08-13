@@ -89,6 +89,18 @@ class Source(Base):
         # Горячий запрос планировщика (решение 9 задачи): due_for_crawl
         # фильтрует по state и сортирует по next_crawl_at.
         sa.Index("ix_sources_state_next_crawl_at", "state", "next_crawl_at"),
+        # Переопределение `robots.txt` НЕ БЫВАЕТ АНОНИМНЫМ — вторая, независимая
+        # линия обороны, тот же приём, что `reason NOT NULL` в журнале решений.
+        # Первая линия — в коде ворот (`fetching.robots.override_is_signed`):
+        # переопределение без названной причины и имени не действует, и факт
+        # отклонённого переопределения пишется в `details` решения. Схема
+        # закрывает путь в обход ORM: строка, у которой запрет снят, а снявшего
+        # нет, не должна существовать вовсе.
+        sa.CheckConstraint(
+            "robots_override = false OR "
+            "(robots_override_reason IS NOT NULL AND robots_override_by IS NOT NULL)",
+            name="robots_override_is_signed",
+        ),
     )
 
     # --- Группа 1: кто это ---

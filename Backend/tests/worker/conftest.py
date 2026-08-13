@@ -64,6 +64,7 @@ from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
+from orion_aggregator.fetching.robots import RobotsGate
 from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal, PipelineStage
 from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.models.source import Source
@@ -82,7 +83,7 @@ _TRUNCATE = sa.text(
     # Имена в кавычках: `fetch` — зарезервированное слово PostgreSQL, и без
     # кавычек оператор не разбирается вовсе.
     'TRUNCATE TABLE config_snapshot, sources, task, host_gate, raw_item, "fetch", '
-    "publication, decision RESTART IDENTITY CASCADE"
+    "publication, decision, robots_txt RESTART IDENTITY CASCADE"
 )
 
 
@@ -416,6 +417,20 @@ async def downloader(
 
 
 @pytest_asyncio.fixture
+async def robots_client(
+    http_routes: dict[str, Any],  # noqa: F811 — фикстура из tests/pipeline/conftest.py
+    fast_settings: Settings,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Клиент для ворот вежливости там, где своего клиента у сборки нет
+    (`seeded_source` строит конвейер только ради `enqueue_source`). Транспорт тот
+    же, что у загрузчика: ворота обязаны быть настоящими даже там, где их не
+    спрашивают, — конвейер без ворот собираться не должен вовсе."""
+    transport = httpx.MockTransport(_slow_handler(http_routes, [], 0.0))
+    async with make_http_client(fast_settings, transport=transport) as client:
+        yield client
+
+
+@pytest_asyncio.fixture
 async def config_snapshot_id(session_factory: async_sessionmaker[AsyncSession]) -> int:
     async with session_factory() as session:
         snapshot_id = await ConfigSnapshotRegistry(session).ensure({"worker_test": "task-5"})
@@ -447,6 +462,7 @@ async def seeded_source(
     fast_settings: Settings,
     blob_store: FilesystemBlobStore,
     downloader: Downloader,
+    robots_client: httpx.AsyncClient,
     config_snapshot_id: int,
 ) -> Source:
     """Источник плюс поставленная задача обхода — ПРОДОВЫМ путём
@@ -456,6 +472,7 @@ async def seeded_source(
     pipeline = Pipeline(
         session_factory,
         lambda session: PostgresTaskQueue(session, fast_settings),
+        lambda session: RobotsGate(session, robots_client, fast_settings),
         blob_store,
         downloader,
         config_snapshot_id,
@@ -608,6 +625,13 @@ async def worker_factory(
         clients.append(client)
         own_downloader = Downloader(client, settings, blob_store)
 
+        # Ворота вежливости — на ТОМ ЖЕ клиенте, что загрузчик, как в проде.
+        # `/robots.txt` в маршрутах пакета не замощён и отдаёт 404: «файла нет,
+        # ограничений нет» (RFC 9309 §2.3.1.3), то есть сцены воркера проверяют
+        # свои свойства, а не вежливость.
+        def robots_factory(session: AsyncSession) -> RobotsGate:
+            return RobotsGate(session, client, settings)
+
         def plain_queue_factory(session: AsyncSession) -> PostgresTaskQueue:
             return PostgresTaskQueue(session, settings)
 
@@ -641,6 +665,7 @@ async def worker_factory(
         pipeline = Pipeline(
             session_factory,
             queue_factory,
+            robots_factory,
             blob_store,
             own_downloader,
             config_snapshot_id,

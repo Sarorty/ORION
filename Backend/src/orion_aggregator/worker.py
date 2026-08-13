@@ -45,6 +45,7 @@ from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.db.session import make_engine, make_sessionmaker
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
+from orion_aggregator.fetching.robots import RobotsGate
 from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal
 from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.pipeline import LeaseHolder, Pipeline, RoundResult, SessionContext
@@ -387,6 +388,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
         blobs = FilesystemBlobStore(settings.blob_root)
         async with make_http_client(settings) as client:
+            # Ворота вежливости строятся из ТОЙ ЖЕ сессии, в которой идёт круг,
+            # и тем же клиентом, что загрузчик: запись кэша `robots.txt` обязана
+            # лечь в транзакцию задачи, ради которой вердикт спрошен, а
+            # `/robots.txt` — уйти с тем же `User-Agent` и таймаутом, что и всё
+            # остальное.
+            def robots_factory(session: AsyncSession) -> RobotsGate:
+                return RobotsGate(session, client, settings)
+
             lease_keeper = LeaseKeeper(
                 session_factory,
                 queue_factory,
@@ -397,6 +406,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             pipeline = Pipeline(
                 session_factory,
                 queue_factory,
+                robots_factory,
                 blobs,
                 Downloader(client, settings, blobs),
                 config_snapshot_id,
