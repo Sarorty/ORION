@@ -67,6 +67,7 @@ from import_registry import (
     load_records,
     parse_rules_of,
     plan_import,
+    report_as_json,
     source_type_of,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -1182,5 +1183,164 @@ async def test_main_reports_no_warning_when_every_api_endpoint_is_recognised(
     assert run.code == 0
     assert "ПРЕДУПРЕЖДЕНИЕ" not in run.printed, (
         "предупреждение напечатано там, где предупреждать не о чем"
+    )
+
+
+# --- 10. Машинно-читаемый протокол (`--json-out`) ----------------------------
+#
+# Протокол импорта — то, по чему разбирают, ЧТО именно залито в реестр перед
+# приёмочным прогоном. На саму метрику он не влияет, поэтому его молчаливое
+# отсутствие не роняет ничего: команда шага 1 выглядит успешной, а разбирать
+# после неё нечего. Значит, сторожить его обязана сюита.
+#
+# Сцены сверяют СОДЕРЖИМОЕ файла, а не факт его существования: пустой файл и
+# файл с чужим отчётом обязаны их ронять. У сцены с флагом есть обратная
+# половина без флага — код, пишущий файл ВСЕГДА (в том числе в неожиданное
+# место), прошёл бы проверку «файл появился».
+
+
+async def _protocol_of_a_clean_rerun(
+    scene: _MainScene,
+    records: list[dict[str, Any]],
+    *,
+    now: datetime,
+    expect_machine: int,
+) -> dict[str, Any]:
+    """Тот же протокол, посчитанный сценой самостоятельно, — эталон для сверки.
+
+    База чистится ПЕРЕД пересчётом: после прогона `main` в ней уже лежат его
+    строки, и повторный `import_registry` на них насчитал бы «пропущено как уже
+    существующие» вместо «импортировано». Сессия не коммитится — эталон не
+    вправе оставить в базе ни строки, иначе он подменил бы собой предмет
+    следующих проверок.
+
+    `now` берётся из написанного файла: момент импорта `main` выбирает сам, и
+    навязать его снаружи нечем. Само значение сторожится отдельно — сцена
+    зажимает его между двумя снятиями часов вокруг прогона.
+    """
+    await _wipe(scene.engine)
+    async with AsyncSession(scene.engine) as session:
+        report = await import_registry(session, records, now=now, expect_machine=expect_machine)
+        await session.rollback()
+    return report_as_json(report)
+
+
+async def test_main_writes_the_machine_readable_protocol_where_the_flag_points(
+    main_scene: _MainScene,
+) -> None:
+    """С `--json-out` файл появляется, разбирается как JSON и равен протоколу
+    ЭТОГО прогона — целиком, ключ в ключ.
+
+    Сверять факт существования было бы нельзя: пустой файл, заготовка или отчёт
+    соседнего прогона такую проверку прошли бы, а разбирают потом именно
+    содержимое. Каталог у файла намеренно несуществующий — скрипт обязан
+    создать его сам, иначе команда методики упала бы на первом же запуске.
+    """
+    records = _two_good_records()
+    json_path = main_scene.tmp_path / "протокол" / "импорт.json"
+
+    before = datetime.now(UTC)
+    run = await main_scene.run(records, "--expect-machine", "2", "--json-out", str(json_path))
+    after = datetime.now(UTC)
+
+    assert run.code == 0, f"импорт с --json-out отказал: код {run.code}"
+    assert json_path.is_file(), (
+        f"машинно-читаемый протокол не записан по указанному пути {json_path}: "
+        "шаг 1 приёмки объявлен состоявшимся, а разбирать его нечем"
+    )
+
+    written: dict[str, Any] = json.loads(json_path.read_text(encoding="utf-8"))
+    stamp = datetime.fromisoformat(str(written["now"]))
+    assert before <= stamp <= after, (
+        f"момент импорта в протоколе ({stamp}) не попал между снятиями часов "
+        f"вокруг прогона ({before} … {after}) — в файле не время этого прогона"
+    )
+
+    expected = await _protocol_of_a_clean_rerun(main_scene, records, now=stamp, expect_machine=2)
+    assert written == expected, (
+        "содержимое машинно-читаемого протокола разошлось с протоколом этого "
+        f"прогона.\nв файле: {written}\nожидалось: {expected}"
+    )
+
+    assert f"машинно-читаемый протокол: {json_path}" in run.printed, (
+        "о записанном файле не сказано ни слова: куратор не узнает ни что "
+        "протокол есть, ни где он лежит"
+    )
+
+
+async def test_main_writes_no_protocol_file_when_the_flag_is_absent(
+    main_scene: _MainScene,
+) -> None:
+    """Обратная половина: без `--json-out` не создаётся НИЧЕГО, а импорт всё
+    равно состоялся.
+
+    Без неё код, пишущий файл всегда — в том числе в неожиданное место, вроде
+    рабочего каталога прогона, — прошёл бы проверку выше. Поэтому смотрится не
+    один ожидаемый путь, а весь временный каталог целиком.
+    """
+    run = await main_scene.run(_two_good_records(), "--expect-machine", "2")
+
+    assert run.code == 0, f"импорт без --json-out отказал: код {run.code}"
+    assert len(run.rows) == 2, f"импорт без --json-out не залил реестр: {run.rows}"
+
+    left_behind = sorted(item.name for item in main_scene.tmp_path.rglob("*"))
+    assert left_behind == ["реестр.json"], (
+        f"без --json-out во временном каталоге появилось лишнее: {left_behind}"
+    )
+    assert "машинно-читаемый протокол" not in run.printed, (
+        "скрипт объявил о машинно-читаемом протоколе, которого не просили"
+    )
+
+
+def _three_machine_records_and_one_listing() -> list[dict[str, Any]]:
+    """Вход, у которого все три числа протокола РАЗНЫЕ: записей 4, машинных 3,
+    импортировано 3 из 3. Одинаковые числа не отличили бы отчёт этого прогона от
+    заготовки, в которой поля перепутаны местами."""
+    return [
+        _feed_record(),
+        _feed_record(
+            name="вторая лента",
+            url="https://second.example/blog",
+            rss="https://second.example/rss.xml",
+        ),
+        _wordpress_api_record("интерфейс", "wp.example"),
+        {"name": "листинг", "url": "https://html.example/blog", "type": "html"},
+    ]
+
+
+async def test_the_key_counts_of_the_written_protocol_match_the_registry_in_the_database(
+    main_scene: _MainScene,
+) -> None:
+    """Числа протокола — настоящие: столько записей было на входе, столько из
+    них машинных, столько строк реально лежит в базе после прогона.
+
+    Сторожится не сериализация (её сторожит сцена сверки целиком), а то, что в
+    файл уехал отчёт ИМЕННО этого прогона. Состав реестра спрашивается у базы
+    запросом: «импортировано: 3» скрипт печатает сам и в файл пишет сам.
+    """
+    records = _three_machine_records_and_one_listing()
+    json_path = main_scene.tmp_path / "протокол.json"
+
+    run = await main_scene.run(records, "--expect-machine", "3", "--json-out", str(json_path))
+
+    assert run.code == 0, f"импорт отказал: код {run.code}"
+    assert json_path.is_file(), f"машинно-читаемый протокол не записан: {json_path}"
+    written: dict[str, Any] = json.loads(json_path.read_text(encoding="utf-8"))
+
+    assert written["records_total"] == len(records) == 4, (
+        f"записей на входе в протоколе: {written['records_total']}, подано: {len(records)}"
+    )
+    assert written["machine_total"] == 3, (
+        f"машинных в протоколе: {written['machine_total']}, машинных на входе: 3"
+    )
+    assert written["imported"] == len(run.rows), (
+        f"импортировано по протоколу {written['imported']}, а в базе строк {len(run.rows)}"
+    )
+    assert tuple(sorted(written["imported_names"])) == run.rows, (
+        f"имена импортированных в протоколе {sorted(written['imported_names'])} "
+        f"не те, что в базе: {list(run.rows)}"
+    )
+    assert written["skipped_listing"] == 1, (
+        f"листинг не отмечен пропущенным: skipped_listing={written['skipped_listing']}"
     )
     assert "интерфейсов без правил разбора: 0" in _collapsed(run.printed)

@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import dataclasses
 import datetime as dt
 import json
@@ -96,6 +95,7 @@ from db_provisioning import (
     generate_database_name,
     maintenance_url,
 )
+from process_alarm import keeping_the_process_alarm
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from orion_aggregator.api import app as api_app
@@ -143,66 +143,6 @@ SOON = NOW + dt.timedelta(seconds=2)
 # верное поведение прод-пути; тест, ради своего удобства правящий прод-путь,
 # проверял бы после этого не тот код, который поедет в приёмку. Поэтому
 # сохранение и возврат делает сюита.
-
-_ALARM_ALREADY_DUE_S = 0.001
-"""Чем взводится таймер, чей срок истёк, пока шёл вызов `main`.
-
-Ноль означал бы «снять таймер», то есть ровно то, что этот код и чинит.
-Миллисекунда — это «потолок уже просрочен, сработай немедленно»: pytest-timeout
-уронит тест по своему сторожу, как уронил бы и без вызова `main`.
-"""
-
-
-@contextlib.contextmanager
-def _keeping_the_suite_alarm() -> Iterator[None]:
-    """Снимает и возвращает ОБА состояния `SIGALRM` вокруг чужого кода.
-
-    Состояний два, и одного мало: `install_time_bomb` ставит свой обработчик
-    (`detonate`, выходящий из процесса через `os._exit`), а `main` в `finally`
-    обнуляет таймер. Вернув таймер, но не обработчик, сюита продолжила бы
-    прогон с чужим обработчиком на своём сигнале — и первый же потолок вместо
-    красного теста дал бы `os._exit(2)` посреди сюиты, без отчёта и без
-    teardown.
-
-    Возврат — в `finally`: сцена, упавшая утверждением, не имеет права уносить
-    потолок с собой, иначе дыра появляется ровно там, где что-то уже сломано.
-
-    Из остатка вычитается время самого вызова, чтобы возврат не ПРОДЛЕВАЛ
-    потолок: сюите обещаны тридцать секунд на тест, а не тридцать секунд после
-    каждого `main`.
-    """
-    handler = signal.getsignal(signal.SIGALRM)
-    remaining, interval = signal.getitimer(signal.ITIMER_REAL)
-    entered = time.monotonic()
-    try:
-        yield
-    finally:
-        if handler is not None:
-            signal.signal(signal.SIGALRM, handler)
-        if remaining > 0.0:
-            left = remaining - (time.monotonic() - entered)
-            signal.setitimer(signal.ITIMER_REAL, max(left, _ALARM_ALREADY_DUE_S), interval)
-
-
-@pytest.fixture(autouse=True)
-def the_suite_alarm_outlives_every_scene() -> Iterator[None]:
-    """Сеть под ВСЕМИ сценами файла, а не под перечисленными.
-
-    `autouse` здесь не удобство: сцен, зовущих `main`, в файле десяток, и
-    защита, которую надо не забыть вписать в сигнатуру одиннадцатой, — это не
-    защита, а договорённость. Стоит она два системных вызова на тест.
-
-    Возврат внутри `_run_main` (вокруг самого вызова `main`) этой фикстурой не
-    заменяется, а дополняется: там потолок обязан ожить СРАЗУ после `main` —
-    остаток сцены и её утверждения тоже идут под ним, — а здесь подобрано то,
-    что могло бы утечь мимо `_run_main`.
-
-    Сцена жёсткого потолка (`install_time_bomb` в отдельном процессе) этой
-    фикстуры не касается вовсе: там сигнал ставится и срабатывает в ДРУГОМ
-    процессе, и обязан срабатывать по-настоящему.
-    """
-    with _keeping_the_suite_alarm():
-        yield
 
 
 def _sentinel_alarm(_signum: int, _frame: object) -> None:
@@ -556,13 +496,23 @@ def test_the_default_paths_ask_cgroup_v2_before_v1() -> None:
     интерфейсами действует он, и порядок наоборот напечатал бы в отчёте
     недействующий лимит v1.
 
-    Чего эта сцена не ловит и не может: опечатки в имени файла. Разработка идёт
-    на macOS, где `/sys/fs/cgroup` нет вовсе, и отличить правильное имя от
-    правдоподобного можно только на Linux — прогоном в контейнере, а не
-    сюитой. Утверждение вида «путь равен такой-то строке» этого не заменяет:
-    оно было бы второй копией той же строки и падало бы на всяком законном
-    изменении (вложенный срез cgroup, иной корень в другом рантайме), ничего
-    при этом не проверяя.
+    ИМЯ ФАЙЛА СЦЕНА ЛОВИТ, и это стоит сказать прямо: раньше здесь стояло
+    обратное («опечатку в имени поймать нечем»), и утверждение это опровергалось
+    тремя строками ниже — `memory.max` в `paths[0].name` падает от
+    `memory.maxx` ровно так, как и должно. Неверный комментарий тут дороже
+    отсутствующего: он приглашает следующего снять работающее утверждение как
+    ничего не проверяющее.
+
+    Аргумент «вторая копия той же строки» верен для ПОЛНОГО пути и неверен для
+    ИМЕНИ: имя переживает и вложенный срез cgroup, и иной корень в другом
+    рантайме, а опечатку в нём — нет. Поэтому сверяется имя, а не путь целиком.
+
+    Чего сцена действительно не ловит: промежуточный сегмент пути. Строка
+    `/sys/fs/cgroup/memory/memory.max` прошла бы все утверждения здесь, а на
+    cgroup v2 такого файла нет. Разработка идёт на macOS, где `/sys/fs/cgroup`
+    нет вовсе, и различить эти два пути можно только на Linux. Действующий путь
+    подтверждён прогоном в контейнере (`memory.max = 2147483648`,
+    `memory.swap.max = 0`), то есть замером, а не сюитой.
     """
     paths = acceptance_run.CGROUP_LIMIT_PATHS
 
@@ -1360,7 +1310,7 @@ async def _run_main(
     целиком, без отчёта и без teardown. `real_time_bomb=True` берут ровно те
     сцены, чей предмет — сама работа с сигналом.
 
-    ВЫЗОВ ОБЁРНУТ `_keeping_the_suite_alarm`, и это не гигиена, а предмет
+    ВЫЗОВ ОБЁРНУТ `keeping_the_process_alarm`, и это не гигиена, а предмет
     раздела 0: `main` в своём `finally` обнуляет `ITIMER_REAL`, то есть снимает
     потолок сюиты на весь остаток теста вместе с его teardown. Обёртка
     возвращает и таймер, и обработчик СРАЗУ после `main` — так что утверждения
@@ -1378,7 +1328,7 @@ async def _run_main(
     monkeypatch.setattr(acceptance_run, "make_http_client", scene.network.client)
 
     argv = ["--subset", LABEL, "--document", str(scene.document), *extra]
-    with _keeping_the_suite_alarm():
+    with keeping_the_process_alarm():
         code = await acceptance_run.main(argv)
         alarm_left_by_main, _ = signal.getitimer(signal.ITIMER_REAL)
 
@@ -1415,7 +1365,7 @@ async def test_a_scene_that_called_main_gives_the_suite_its_own_alarm_back(
 
     Приём. Сцена ставит на `SIGALRM` СВОЙ обработчик и взводит СВОЙ таймер с
     заведомым остатком, зовёт `main` — и после возврата спрашивает оба
-    состояния. Уберите возврат из `_keeping_the_suite_alarm` — остаток станет
+    состояния. Уберите возврат из `keeping_the_process_alarm` — остаток станет
     нулём (его обнулил `finally` самого `main`), а обработчиком окажется
     `detonate`, то есть `os._exit(2)` на месте потолка сюиты.
 
@@ -1465,7 +1415,7 @@ async def test_main_disarms_its_own_hard_ceiling_before_it_returns(
     кодом 2 в произвольный момент.
 
     Проверяется в единственном окне, где это ещё видно, — остатком, замеренным
-    внутри `_keeping_the_suite_alarm` сразу после возврата `main` и до того,
+    внутри `keeping_the_process_alarm` сразу после возврата `main` и до того,
     как сюита вернула себе своё. Сторожевой таймер взводится намеренно: без
     него сцена держалась бы на том, что потолок pytest вообще включён, и
     молчаливо проходила бы при запуске без `--timeout`.
