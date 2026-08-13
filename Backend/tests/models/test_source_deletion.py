@@ -31,6 +31,7 @@
 (`SourceState.RETIRED`), поэтому цена отказа — ноль.
 """
 
+import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -38,7 +39,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 import sqlalchemy.exc
 
-from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import (
@@ -48,6 +49,7 @@ from orion_aggregator.models.publication import (
 )
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
+from orion_aggregator.models.source_observation import SourceObservation
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind
 
@@ -156,6 +158,29 @@ async def test_deleting_a_source_with_tasks_is_refused(session, source):
     assert await _count(session, Task) == 1
 
 
+async def test_deleting_a_source_with_observations_is_refused(session, source):
+    """Базовая линия обходов — тот же корпус калибровки, что и отвергнутые
+    публикации, и по той же причине: задним числом эти факты не
+    восстанавливаются (Р6). Каскад унёс бы её одним `DELETE FROM sources`
+    молча, а именно молчаливость и делает такую потерю невосполнимой."""
+    session.add(
+        SourceObservation(
+            source_id=source.id,
+            crawl_id=uuid.uuid4(),
+            outcome=Outcome.ACCEPTED,
+            outcome_group=OutcomeGroup.TAKEN,
+            counts_as_failure=False,
+            parse_rules_version=1,
+        )
+    )
+    await session.flush()
+
+    with pytest.raises(sqlalchemy.exc.IntegrityError):
+        await _delete_source(session, source.id)
+
+    assert await _count(session, SourceObservation) == 1
+
+
 async def test_deleting_a_source_keeps_fetch_rows_and_only_clears_the_link(session, source):
     """Вторая половина инварианта: где `source_id` допускает NULL, строка
     переживает источник, теряя только связь. Это ровно то, что уже обещали
@@ -217,5 +242,6 @@ async def test_no_foreign_key_to_sources_deletes_rows_on_cascade(session):
     assert by_child["raw_item"] == "r"
     assert by_child["publication"] == "r"
     assert by_child["task"] == "r"
+    assert by_child["source_observation"] == "r"
     assert by_child["fetch"] == "n"
     assert by_child["decision"] == "n"

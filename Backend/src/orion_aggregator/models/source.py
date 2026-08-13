@@ -136,6 +136,14 @@ class Source(Base):
     )
     consecutive_failures: Mapped[int] = mapped_column(nullable=False, default=0)
     failure_ratio: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    # Размер окна, по которому посчитана failure_ratio. Хранится РЯДОМ с долей
+    # и не выводится из неё: одна неудача из одного наблюдения и пятьдесят из
+    # пятидесяти дают одно и то же число, и без этого поля молодой источник
+    # выглядит мёртвым — та же по структуре ошибка, что трактовка отсутствия
+    # доверия как низкого доверия (см. trust_prior ниже).
+    failure_ratio_window_n: Mapped[int] = mapped_column(
+        nullable=False, server_default=sa.text("0"), default=0
+    )
     median_publish_interval_s: Mapped[int | None] = mapped_column(nullable=True)
     # trust_prior — не «доверие по умолчанию низкое», а выключенный уровень 0
     # классификатора (решение 3 задачи). Классификатор сдвигает порог на

@@ -60,11 +60,11 @@ brief, §Context, пункт D1): воркер падал МЕЖДУ скачи�
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import Protocol
 from urllib.parse import urljoin
 
@@ -72,10 +72,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.collectors.feed import collect_feed
+from orion_aggregator.collectors.protocol import CollectionResult, SkipReason
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, closes_the_address, closes_the_task
 from orion_aggregator.domain.url import normalize_url
 from orion_aggregator.fetching.downloader import Downloader, FetchResult
+from orion_aggregator.health import CrawlObservation, SourceHealth
 from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication, PublicationRepository
@@ -113,6 +115,25 @@ _MAX_ERROR_CHARS = 300
 и трассировка чужой библиотеки на несколько килобайт делает журнал
 нечитаемым, не добавляя к диагнозу ничего сверх типа исключения и первой
 строки сообщения."""
+
+_SKIP_REASON_LABELS: Mapping[SkipReason, str] = MappingProxyType(
+    {
+        SkipReason.NO_LINK: "ссылки нет вовсе",
+        SkipReason.LINK_NOT_NORMALIZED: "ссылки не нормализовались",
+        SkipReason.NO_DATE: "даты нет",
+        SkipReason.DATE_NOT_PARSED: "дата не разобралась",
+        SkipReason.OVER_URL_CAP: "адрес не взят из-за потолка",
+    }
+)
+"""Причины пропуска ЧЕЛОВЕЧЕСКИМИ словами — только для текста причины в
+журнале, который читает человек. В наблюдение за источником уезжают сами ключи
+`SkipReason`, а не эти подписи: по подписи нельзя ни считать метрики, ни
+сравнивать источники между собой.
+
+Причина, не нашедшая подписи, печатается своим ключом (`.get` с запасным
+значением), а не роняет обход: новый член перечисления, добавленный более
+поздней задачей, обязан стоить нечитаемой строки в журнале, а не потерянного
+обхода источника."""
 
 _ADDRESS_CLOSING_OUTCOMES: tuple[Outcome, ...] = tuple(
     outcome for outcome in Outcome if closes_the_address(outcome)
@@ -597,8 +618,106 @@ class Pipeline:
     async def _process_collect_list(
         self, session: AsyncSession, journal: DecisionJournal, queue: TaskQueue, task: ClaimedTask
     ) -> Outcome:
+        """Обход источника целиком: разбор ленты плюс наблюдение за источником.
+
+        Разделение на два метода не косметическое. Наблюдение обязано быть
+        записано ПО ЛЮБОМУ исходу, включая те, на которых разбор ленты
+        заканчивается ранним возвратом (лента не пришла, тело не сохранено):
+        базовая линия из одних удачных обходов — систематическая ошибка
+        выжившего, она по построению не может показать деградацию, ради
+        обнаружения которой заведена. Пока запись стояла бы в конце тела
+        разбора, каждый ранний возврат молча уносил бы её с собой.
+        """
+        counters = _CrawlCounters()
+        outcome, result = await self._collect_from_entry_point(
+            session, journal, queue, task, counters
+        )
+        await self._record_crawl(session, task, outcome, result, counters)
+        return outcome
+
+    async def _record_crawl(
+        self,
+        session: AsyncSession,
+        task: ClaimedTask,
+        outcome: Outcome,
+        result: FetchResult,
+        counters: _CrawlCounters,
+    ) -> None:
+        """Наблюдение за источником и его здоровье — В ТОЙ ЖЕ транзакции, что и
+        остальные записи задачи (см. докстринг `health`).
+
+        `parse_rules_version` берётся по СВЕЖЕЙ строке реестра
+        (`_source_for_task`), а не из слепка в payload: правила разбора
+        меняются между постановкой задачи и её исполнением, и наблюдение,
+        подписанное старой версией, приписало бы падение полноты не той
+        причине.
+
+        Два случая обходятся без строки наблюдения, и оба штатные. Источник
+        удалён, пока задача ждала — записывать наблюдение не за кем, а
+        `after_task` при этом всё равно зовётся и просто не находит строки:
+        отдельная ветка «а вдруг вернётся» была бы догадкой. Задача пришла без
+        `crawl_id` — так законно выглядят задачи, поставленные до появления
+        планировщика (очередь переживает выкатку) и `Pipeline.enqueue_source`;
+        наблюдение без обхода не к чему привязать, но здоровье источника по
+        исходу такой задачи пишется наравне со всеми (Р6: по исходу КАЖДОЙ
+        задачи).
+        """
+        health = SourceHealth(session, self._settings)
+        crawl_id = _task_crawl_id(task)
+        source = await self._source_for_task(session, task)
+        if crawl_id is None or source is None:
+            await health.after_task(source_id=task.source_id, outcome=outcome)
+            return
+        await health.after_crawl(
+            CrawlObservation(
+                crawl_id=crawl_id,
+                source_id=source.id,
+                task_id=task.id,
+                outcome=outcome,
+                status_code=result.status_code,
+                content_size=result.blob.size if result.blob is not None else None,
+                content_sha256=result.blob.sha256 if result.blob is not None else None,
+                elapsed_ms=result.elapsed_ms,
+                links_found=counters.found,
+                links_skipped=counters.skipped,
+                links_passed_gate=counters.links_passed_gate,
+                links_enqueued=counters.links_enqueued,
+                schedule_lag_s=_task_schedule_lag_s(task),
+                parse_rules_version=source.parse_rules_version,
+            )
+        )
+
+    async def _source_for_task(self, session: AsyncSession, task: ClaimedTask) -> Source | None:
+        """Строка реестра ВНУТРИ транзакции задачи — по свежему состоянию, а не
+        по слепку в payload.
+
+        Этап 0 намеренно не перечитывал `Source` в транзакции задачи и клал всё
+        нужное в `payload`: обработка может идти на другом соединении, для
+        которого строка, ещё не закоммиченная тем, кто ставил задачу, попросту
+        не существует. Здесь это уже не так — задача выдана `claim()`, то есть
+        её постановка закоммичена, — а работать по слепку нельзя: и правила
+        разбора, и переопределение `robots.txt` куратором меняются МЕЖДУ
+        постановкой и исполнением, и слепок описывал бы вчерашний реестр.
+
+        Отсутствие строки — штатный `None`, а не исключение: источник могли
+        удалить, пока задача ждала в очереди, и ронять из-за этого обработку
+        значило бы менять удаление источника на потерю пачки задач.
+        """
+        found = await session.execute(select(Source).where(Source.id == task.source_id))
+        return found.scalar_one_or_none()
+
+    async def _collect_from_entry_point(
+        self,
+        session: AsyncSession,
+        journal: DecisionJournal,
+        queue: TaskQueue,
+        task: ClaimedTask,
+        counters: _CrawlCounters,
+    ) -> tuple[Outcome, FetchResult]:
         """Обходит ленту источника и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
-        обхода (`run_once` спрашивает у него `closes_the_task`).
+        обхода (`run_once` спрашивает у него `closes_the_task`), вместе с
+        итогом загрузки самой точки входа — из него наблюдение берёт код
+        ответа, объём и хэш тела.
 
         Исход — тот, с которым загрузилась сама точка входа. Лента, ответившая
         503, обязана дать повтор: до маршрутизации таблицей источник в этом
@@ -613,6 +732,7 @@ class Pipeline:
         источник, обойдённый ровно один раз в жизни.
         """
         entry_point_url = str(task.payload["entry_point_url"])
+        crawl_id = _task_crawl_id(task)
         result = await self._downloader.fetch(entry_point_url)
         entry_point_normalized = normalize_url(entry_point_url)
 
@@ -662,10 +782,14 @@ class Pipeline:
             source_rules_version=_SOURCE_RULES_VERSION,
         )
         if result.outcome is not Outcome.ACCEPTED or result.blob is None:
-            return result.outcome
+            # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
+            # означал бы «листинг не дал ни одной ссылки» — совсем другое
+            # состояние источника, и различить их потом будет нечем.
+            return result.outcome, result
 
         content = await self._blobs.get(result.blob.sha256)
         collected = collect_feed(content, result.final_url)
+        counters.count_entries(collected)
         if collected.skipped:
             # Решение 4 задачи: вызывающий узнаёт, сколько ссылок не
             # нормализовалось, и обязан это зажурналировать, а не молча
@@ -686,9 +810,12 @@ class Pipeline:
             await journal.record(
                 stage=PipelineStage.COLLECT,
                 outcome=Outcome.UNKNOWN_FAILURE,
-                reason=(
-                    f"{collected.skipped} ссылок(и) записей ленты не нормализовались и пропущены"
-                ),
+                # Причина собирается ИЗ СЛОВАРЯ — числом и перечислением
+                # причин: терять разбор по причинам ровно в том сообщении,
+                # ради которого он и заводится, было бы смешно. Ключи те же
+                # самые, что уезжают в наблюдение (`counters.skipped`), — один
+                # источник на двух потребителей, а не два похожих списка.
+                reason=_skipped_reason(collected),
                 source_id=task.source_id,
                 url_normalized=None,
                 url_raw=entry_point_url,
@@ -761,6 +888,13 @@ class Pipeline:
                 )
                 continue
 
+            # Ворота пройдены: адрес — НОВЫЙ материал. Это свойство ИСТОЧНИКА,
+            # и оно считается отдельно от того, поставили ли мы задачу
+            # (`counters.enqueued` ниже): постановку мог пропустить Р4, и
+            # засчитав такой пропуск сюда, мы записали бы нашу внутреннюю
+            # экономию в деградацию источника.
+            counters.passed_gate += 1
+
             entry_host = normalize_url(entry.url_normalized)
             # Исходный адрес, ДОСТРОЕННЫЙ от финального адреса ленты, — тот же
             # самый, что уезжает в `payload` ниже. Два места, одно значение:
@@ -776,8 +910,8 @@ class Pipeline:
                     host=entry_host.host if entry_host is not None else None,
                     # В payload кладётся адрес, по которому реально уйдёт
                     # запрос (см. `_process_fetch_page`), поэтому он обязан
-                    # быть абсолютным: `FeedEntry.url_raw` — ссылка из ленты
-                    # КАК ЕСТЬ, и она бывает относительной (абсолютной
+                    # быть абсолютным: `CollectedEntry.url_raw` — ссылка из
+                    # ленты КАК ЕСТЬ, и она бывает относительной (абсолютной
                     # `collect_feed` делает только нормализованную форму).
                     # База — ФИНАЛЬНЫЙ адрес загрузки ленты, тот же, от
                     # которого достраивался `url_normalized` (урок §3.5:
@@ -796,10 +930,20 @@ class Pipeline:
                     payload={
                         "url_raw": request_url,
                         "raw_item_id": str(raw_item_id),
+                        # Обход, породивший эту страницу. Едет в
+                        # `fetch.crawl_id` (см. `_process_fetch_page`): без
+                        # него «доля принятых публикаций от числа скачанных»
+                        # считалась бы по календарному окну, то есть смешивала
+                        # бы обходы разных дней и разных версий правил разбора.
+                        # `None` не кладётся вовсе — задача старой формы
+                        # отличается от задачи с пустым обходом.
+                        **({"crawl_id": str(crawl_id)} if crawl_id is not None else {}),
                     },
                     url_raw=request_url,
                 )
             )
+            if queued is not None:
+                counters.enqueued += 1
             if queued is None:
                 # Живая задача на этот адрес уже стоит (Р4). Это РЕШЕНИЕ
                 # ворот, и оно обязано попасть в журнал: журнал ведётся по
@@ -823,7 +967,7 @@ class Pipeline:
                     source_rules_version=_SOURCE_RULES_VERSION,
                 )
 
-        return result.outcome
+        return result.outcome, result
 
     async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
         """Разобран ли адрес окончательно — есть ли публикация с исходом,
@@ -893,9 +1037,28 @@ class Pipeline:
         # него ответит, фиксируется в `Fetch.final_url`.
         result = await self._downloader.fetch(url_raw)
 
-        fetch_row = _fetch_row(source_id=task.source_id, url_normalized=url, result=result)
+        fetch_row = _fetch_row(
+            source_id=task.source_id,
+            url_normalized=url,
+            result=result,
+            # Обход, чьей страницей является эта загрузка, — из payload задачи,
+            # читаемого защитно: задачи, поставленные до появления обходов,
+            # законно приходят без него (очередь переживает выкатку), и `None`
+            # здесь означает «страница не принадлежит обходу», а не ошибку.
+            crawl_id=_task_crawl_id(task),
+        )
         session.add(fetch_row)
         await session.flush()
+
+        # Здоровье источника — по исходу КАЖДОЙ задачи (Р6), а не только
+        # обхода: страница, стабильно отвечающая 403, говорит о том, что нас
+        # перестали пускать, ровно столько же, сколько молчащий листинг.
+        # Наблюдения здесь не пишется: базовая линия ведётся ПО ОБХОДАМ, а
+        # строка на каждую страницу завела бы второй слой загрузок рядом с
+        # `fetch`, где эти же данные уже лежат.
+        await SourceHealth(session, self._settings).after_task(
+            source_id=task.source_id, outcome=result.outcome
+        )
 
         await journal.record(
             stage=PipelineStage.FETCH,
@@ -1007,7 +1170,13 @@ async def record_task_death(
     )
 
 
-def _fetch_row(*, source_id: uuid.UUID | None, url_normalized: str, result: FetchResult) -> Fetch:
+def _fetch_row(
+    *,
+    source_id: uuid.UUID | None,
+    url_normalized: str,
+    result: FetchResult,
+    crawl_id: uuid.UUID | None = None,
+) -> Fetch:
     """Строка слоя загрузок по итогу одной попытки — ОДНА на обе стадии.
 
     Общий конструктор, а не два одинаковых списка полей на COLLECT и
@@ -1022,9 +1191,17 @@ def _fetch_row(*, source_id: uuid.UUID | None, url_normalized: str, result: Fetc
     `cascade_step` — единственный признак, каким шагом каскада получено тело;
     `elapsed_ms` — единственный источник для здоровья источника. Их нельзя
     переснять позже: страницы меняются.
+
+    `crawl_id` — единственное поле с умолчанием, и умолчание это `None`
+    осознанно: загрузка САМОЙ ТОЧКИ ВХОДА обходу не помечается. Она уже описана
+    строкой наблюдения (`source_observation`: код ответа, объём, хэш,
+    длительность), и пометив её ещё и здесь, мы удвоили бы знаменатель величины
+    «доля принятых публикаций от числа скачанных за обход» — она про СТРАНИЦЫ,
+    а листинг публикацией не становится никогда.
     """
     return Fetch(
         source_id=source_id,
+        crawl_id=crawl_id,
         url_normalized=url_normalized,
         final_url=result.final_url,
         status_code=result.status_code,
@@ -1075,6 +1252,110 @@ def _dead_task_of(task: ClaimedTask, outcome: Outcome) -> DeadTask:
         attempts=task.attempts,
         last_outcome=outcome,
     )
+
+
+def _task_crawl_id(task: ClaimedTask) -> uuid.UUID | None:
+    """Идентификатор обхода из payload задачи — читается ЗАЩИТНО, тем же
+    приёмом и по той же причине, что `_task_raw_item_id`: задачи, поставленные
+    до появления планировщика обхода, законно приходят без него (очередь
+    переживает перезапуск, в том числе развёртывание новой версии), и
+    `Pipeline.enqueue_source` его не кладёт вовсе.
+
+    `None` здесь — не «мы не смогли прочесть», а «эта задача обходу не
+    принадлежит»: строки наблюдения по ней не будет, здоровье источника
+    запишется как у всех.
+    """
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("crawl_id")
+    if raw is None:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
+
+
+def _task_schedule_lag_s(task: ClaimedTask) -> float | None:
+    """Отставание обхода от расписания — из payload, куда его положил
+    планировщик (`ScheduledCrawl.overdue_s`, посчитанный ЧАСАМИ СЕРВЕРА).
+
+    Это единственный путь, которым отставание остаётся измеримым: в журнал
+    решений планировщик его не пишет и писать не будет — «обойдён с
+    опозданием» не решение о материале, места в словаре исходов ему нет, а
+    записанное обобщённым исходом оно отравило бы долю обобщённых исходов, у
+    которой приёмочный порог 1%.
+
+    Читается защитно и по той же асимметрии цены, что и соседи: пропавшее
+    отставание стоит одного незаполненного поля наблюдения, а исключение
+    стоило бы всего обхода — payload у задачи один и тот же на каждой попытке,
+    поэтому отказ был бы детерминированным вплоть до `dead`.
+    """
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("overdue_s")
+    # bool — подкласс int, и `True` молча стал бы отставанием в одну секунду.
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    return float(raw)
+
+
+def _skipped_reason(collected: CollectionResult) -> str:
+    """Текст причины для журнала: сколько записей ленты потеряно при разборе и
+    ПО КАКИМ причинам.
+
+    Число и разбивка вместе, а не одно из двух: числом меряют, разбивкой
+    чинят. Порядок причин задаётся объявлением `SkipReason`, а не порядком
+    ключей словаря, — иначе одна и та же ситуация давала бы в журнале разный
+    текст от прогона к прогону.
+    """
+    total = sum(collected.skipped.values())
+    parts = [
+        f"{_SKIP_REASON_LABELS.get(reason, reason.value)}: {collected.skipped[reason]}"
+        for reason in SkipReason
+        if reason in collected.skipped
+    ]
+    return f"записей ленты пропущено при разборе: {total}; по причинам: {', '.join(parts)}"
+
+
+@dataclass
+class _CrawlCounters:
+    """Четыре числа обхода, накапливаемые ПО ХОДУ разбора списка.
+
+    Изменяемый объект, а не возврат из каждой ветки: разбор списка отвечает за
+    исход задачи, а наблюдение пишется снаружи и по любому исходу, включая
+    ранние возвраты. Ноль и `None` при этом не одно и то же — см. `found`.
+    """
+
+    found: int | None = None
+    """`None` — до подсчёта не дошли (лента не пришла или тело не сохранено);
+    ноль — листинг не дал ни одной ссылки. Разница ровно та, ради которой
+    заводится базовая линия."""
+    skipped: dict[str, int] | None = None
+    passed_gate: int = 0
+    enqueued: int = 0
+
+    @property
+    def links_passed_gate(self) -> int | None:
+        """Ноль ворот на неразобранном списке — не ноль, а «не считали».
+        Отдельные свойства вместо `int | None` в самих счётчиках нужны, чтобы
+        инкремент по ходу разбора оставался одной строкой без проверки на
+        `None` в каждом витке цикла."""
+        return self.passed_gate if self.found is not None else None
+
+    @property
+    def links_enqueued(self) -> int | None:
+        return self.enqueued if self.found is not None else None
+
+    def count_entries(self, collected: CollectionResult) -> None:
+        """Отметить, что список РАЗОБРАН: с этого момента ноль означает ноль.
+
+        `skipped` копируется словарём со СТРОКОВЫМИ ключами: значения
+        `SkipReason` — строки, но в колонку `jsonb` уезжает то, что осталось от
+        них после чужого сериализатора, а по этим ключам будут считаться
+        метрики. Приведение делается один раз и здесь, а не у каждого
+        потребителя.
+        """
+        self.found = len(collected.entries)
+        self.skipped = {str(reason): count for reason, count in collected.skipped.items()}
 
 
 def _task_raw_item_id(task: ClaimedTask) -> uuid.UUID | None:

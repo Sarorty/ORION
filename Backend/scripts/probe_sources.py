@@ -117,6 +117,7 @@ import feedparser
 import httpx
 
 from orion_aggregator.collectors.feed import collect_feed
+from orion_aggregator.collectors.protocol import SkipReason
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.url import normalize_url
 
@@ -503,6 +504,11 @@ class FeedRecord:
     entries_total: int
     entries_usable: int
     entries_skipped: int
+    """Записи, ПОТЕРЯННЫЕ при разборе, — только по причинам, оставляющим нас
+    без адреса (`no_link`, `link_not_normalized`). Пропуски по дате в это число
+    не входят: с задачи 7 `CollectionResult.skipped` считает и их, но запись без
+    даты не отбрасывается, и приплюсовав её сюда, замер объявил бы потерянным
+    материал, который никуда не делся."""
     entries_with_date: int
     date_share: float | None
 
@@ -973,6 +979,15 @@ def _feed_record(body: bytes, final_url: str) -> FeedRecord:
     bozo_exception = parsed.get("bozo_exception")
     collected = collect_feed(body, final_url)
     usable = len(collected.entries)
+    # `skipped` с задачи 7 — словарь ПО ПРИЧИНАМ, а не число. Здесь считаются
+    # только те причины, после которых записи не остаётся: пропуск по дате
+    # оставляет запись в `entries`, и сложив всё подряд, замер получил бы
+    # `entries_total` больше, чем записей в ленте.
+    lost = sum(
+        count
+        for reason, count in collected.skipped.items()
+        if reason in (SkipReason.NO_LINK, SkipReason.LINK_NOT_NORMALIZED)
+    )
     with_date = sum(1 for item in collected.entries if item.published_at is not None)
     version = parsed.get("version")
     bozo_class = _class_name(bozo_exception) if isinstance(bozo_exception, BaseException) else None
@@ -980,9 +995,9 @@ def _feed_record(body: bytes, final_url: str) -> FeedRecord:
         version=str(version) if version else None,
         bozo=bozo,
         bozo_class=bozo_class,
-        entries_total=usable + collected.skipped,
+        entries_total=usable + lost,
         entries_usable=usable,
-        entries_skipped=collected.skipped,
+        entries_skipped=lost,
         entries_with_date=with_date,
         date_share=round(with_date / usable, 4) if usable else None,
     )

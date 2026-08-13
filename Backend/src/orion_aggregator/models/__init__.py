@@ -19,6 +19,7 @@ from orion_aggregator.models.publication import (
 )
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source, SourceRepository
+from orion_aggregator.models.source_observation import SourceObservation
 from orion_aggregator.models.task import Task
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "RawItem",
     "RawItemKind",
     "Source",
+    "SourceObservation",
     "SourceRepository",
     "Task",
 ]

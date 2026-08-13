@@ -56,7 +56,10 @@ class Fetch(Base):
     нормализованному адресу — независимо от того, чем она закончилась."""
 
     __tablename__ = "fetch"
-    __table_args__ = (sa.Index("ix_fetch_url_normalized", "url_normalized"),)
+    __table_args__ = (
+        sa.Index("ix_fetch_url_normalized", "url_normalized"),
+        sa.Index("ix_fetch_crawl_id", "crawl_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     # NULL допустим и означает то же, что и в decision.source_id
@@ -67,6 +70,16 @@ class Fetch(Base):
         Uuid, sa.ForeignKey("sources.id", ondelete="SET NULL"), nullable=True
     )
     url_normalized: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    # Обход, СТРАНИЦЕЙ которого является эта загрузка. Не внешний ключ:
+    # собственной таблицы обходов в системе нет (обход — событие, а не
+    # сущность). NULL законен и означает три разных вещи разом: загрузка не
+    # принадлежит обходу (ручной прогон), задача поставлена до появления
+    # `crawl_id` в payload — очередь переживает выкатку, — либо это загрузка
+    # САМОЙ ТОЧКИ ВХОДА. Последнее намеренно: точка входа уже описана строкой
+    # наблюдения (`source_observation`: код ответа, объём, хэш, длительность),
+    # и пометив её ещё и здесь, мы удвоили бы знаменатель величины «доля
+    # принятых публикаций от числа скачанных за обход» — она про СТРАНИЦЫ.
+    crawl_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     # См. докстринг модуля: финальный адрес ПОСЛЕ всех редиректов, а не тот,
     # с которого загрузка была начата. Без этого поля относительные ссылки
     # на скачанной странице достраиваются от неверной базы и целый источник

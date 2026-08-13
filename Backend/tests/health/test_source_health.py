@@ -1,0 +1,275 @@
+"""Поля здоровья источника: кто их двигает и по какому исходу (Р6)."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
+from orion_aggregator.health import HEALTH_EFFECT, RESPONDED, health_effect
+
+# `pytestmark = pytest.mark.asyncio` здесь НЕ ставится, в отличие от соседнего
+# файла: половина проверок этого модуля синхронна (таблица влияния в базу не
+# ходит намеренно), а пометка на синхронной функции даёт предупреждение pytest
+# и ничего не даёт взамен — режим `asyncio_mode = "auto"` из `pyproject.toml`
+# распознаёт асинхронные тесты сам.
+
+
+@pytest.mark.parametrize("outcome", list(Outcome))
+def test_the_failure_counter_follows_the_outcome_groups(outcome):
+    """Р6 задаёт счётчик ГРУППАМИ: растят «взять не удалось» и «извлечь не
+    удалось», обнуляют «материал взят» и «материал оказался не тем».
+
+    Таблица `HEALTH_EFFECT` написана руками (чтобы новый исход не получал
+    эффект молча), и цена этого решения — риск разойтись с `OUTCOME_GROUP`.
+    Тест сверяет два НЕЗАВИСИМЫХ источника построчно и потому этот риск
+    закрывает; будь эффект вычислен из группы, та же проверка была бы
+    тавтологией и не значила бы ничего."""
+    effect = health_effect(outcome)
+    failing = group_of(outcome) in (OutcomeGroup.FETCH_FAILED, OutcomeGroup.EXTRACT_FAILED)
+    assert effect.counts_as_failure is failing
+    assert effect.accepted is (group_of(outcome) is OutcomeGroup.TAKEN)
+
+
+def test_clearing_and_counting_can_never_both_be_true():
+    """Первая редакция разметки допускала исход, у которого истинны и «ответил»,
+    и «неудача», а SQL решал это порядком веток `CASE` — и `bot_protection`
+    ОБНУЛЯЛ счётчик (проверено на PG 17: `CASE WHEN true THEN 0 WHEN true THEN
+    8 END` → 0). Тест закрепляет, что решать нечего."""
+    for outcome in Outcome:
+        effect = health_effect(outcome)
+        assert not (effect.counts_as_failure and effect.accepted)
+
+
+def test_a_response_is_not_the_same_thing_as_a_success():
+    """`RESPONDED` — единственное, что задаётся перечислением, и оно ПЕРЕСЕКАЕТ
+    границы групп: 404 и платный доступ лежат в «взять не удалось», но ответ у
+    них есть, а у таймаута и `robots_disallowed` его нет. Смешение «ответил» с
+    «дал материал» — тот самый случай, когда мёртвый источник выглядит живым
+    (Р6)."""
+    assert Outcome.PAGE_NOT_FOUND in RESPONDED
+    assert Outcome.PAYWALL in RESPONDED
+    assert Outcome.TIMEOUT not in RESPONDED
+    assert Outcome.SOURCE_UNREACHABLE not in RESPONDED
+    assert Outcome.ROBOTS_DISALLOWED not in RESPONDED  # мы туда не ходили вовсе (Р7)
+
+
+def test_the_health_table_names_every_outcome_exactly_once():
+    """Сторож стыка (раздел «Стыки»): задача 9 заводит 25-й исход, и он обязан
+    получить строку ЗДЕСЬ, в чужой для неё таблице.
+
+    Прежняя пара сторожей не ловила этого вовсе, и это стоит назвать, чтобы
+    форму не «упростили» обратно. `test_a_response_is_not_the_same_thing_as_a_success`
+    — фиксированный список из пяти утверждений про уже существующие исходы: он
+    зелен при любом числе новых. `test_health_is_written_for_every_task_outcome`
+    сверяет реализацию с `health_effect()`, то есть с тем же источником истины,
+    из которого реализация и считает: при выводе эффекта из групп новый исход
+    получал бы его сам собой, и тест оставался бы зелёным на молча
+    необработанном исходе.
+
+    Здесь сверяются ключи таблицы со СЛОВАРЁМ исходов — двумя независимыми
+    списками, — и красным становится ровно факт «исход есть, строки нет». Тест
+    не ходит в базу намеренно: пропуск обязан называться одной строкой, а не
+    через падение восьми асинхронных тестов на `KeyError`."""
+    assert set(HEALTH_EFFECT) == set(Outcome)
+
+
+async def test_a_successful_crawl_stamps_both_timestamps_and_clears_the_failure_counter(
+    session, source, health
+):
+    """Полей здоровья у предшественника не было вовсе — ни `last_success`, ни
+    `failure_count`; все 116 источников были помечены включёнными. На этапе 0
+    поля завелись, но их не писала ни одна строка рабочего кода."""
+    source.consecutive_failures = 3
+    await health.after_task(source_id=source.id, outcome=Outcome.ACCEPTED)
+    await session.refresh(source)
+    assert source.last_response_at is not None
+    assert source.last_accepted_at is not None
+    assert source.consecutive_failures == 0
+
+
+async def test_an_unreachable_source_counts_a_failure_and_does_not_touch_last_response_at(
+    session, source, health
+):
+    """Шесть источников предшественника были помечены недоступными и
+    оставались включёнными: недоступность нигде не накапливалась. Ответа не
+    было — `last_response_at` не двигается, счётчик растёт."""
+    await health.after_task(source_id=source.id, outcome=Outcome.SOURCE_UNREACHABLE)
+    await session.refresh(source)
+    assert source.last_response_at is None
+    assert source.consecutive_failures == 1
+
+
+async def test_a_page_not_found_is_a_response_and_still_a_failure(session, source, health):
+    """Два факта об одном исходе, и их нельзя смешивать (Р6): источник ответил
+    — `last_response_at` двигается; материала мы не получили — счётчик неудач
+    растёт. Ранняя редакция Р6 («обнуляются любым ответом») отменена именно
+    здесь: 404 и платный доступ суть ответы, но неудачи, и на этом разделении
+    стоит различение трёх состояний деградации."""
+    source.consecutive_failures = 2
+    await health.after_task(source_id=source.id, outcome=Outcome.PAGE_NOT_FOUND)
+    await session.refresh(source)
+    assert source.last_response_at is not None
+    assert source.consecutive_failures == 3
+    assert source.last_accepted_at is None
+
+
+async def test_bot_protection_grows_the_failure_counter_and_never_clears_it(
+    session, source, health
+):
+    """Прямая проверка дефекта, найденного ревью и воспроизведённого на PG 17:
+    при порядке веток `CASE WHEN :responded THEN 0 WHEN :failure THEN +1`
+    защита от роботов ОБНУЛЯЛА счётчик — ровно наоборот задуманному, и молча.
+    Это худший из возможных промахов: источник, который нас перестал пускать,
+    выглядел бы здоровее всех."""
+    source.consecutive_failures = 4
+    await health.after_task(source_id=source.id, outcome=Outcome.BOT_PROTECTION)
+    await session.refresh(source)
+    assert source.consecutive_failures == 5
+
+
+async def test_last_accepted_at_moves_only_on_an_accepted_publication(session, source, health):
+    """Ответ был, публикации не было. Готовит место под Р8: исход «нового нет»
+    (304) встанет ровно сюда — он обновляет `last_response_at`, но НЕ
+    `last_accepted_at`. Иначе условные запросы, работая идеально, выглядели бы
+    как источник, публикующий каждый час. Здесь берётся `duplicate_by_url` —
+    исход той же группы, существующий уже сейчас; задача 9 добавляет к нему
+    «нового нет» — и, поскольку он ляжет в «материал оказался не тем», счётчик
+    неудач он обнулит автоматически, а `RESPONDED` придётся дополнить руками:
+    это и стережёт тест `test_a_response_is_not_the_same_thing_as_a_success`."""
+    await health.after_task(source_id=source.id, outcome=Outcome.DUPLICATE_BY_URL)
+    await session.refresh(source)
+    assert source.last_response_at is not None
+    assert source.last_accepted_at is None
+
+
+async def test_health_is_written_in_the_same_transaction_as_the_task_outcome(
+    pipeline, source, session, blob_store, db_probe, seeded_crawl
+):
+    """Откат упавшей задачи обязан откатывать и здоровье. Иначе возможно
+    состояние «источник ответил», при котором строки `fetch` не существует, —
+    и этап 8 судит по факту, которого не было.
+
+    Обход СТАВИТСЯ (`seeded_crawl`), иначе круг не захватит ничего и все три
+    утверждения выполнились бы на пустой очереди — тест был бы зелен при
+    полностью отсутствующей записи здоровья.
+    """
+    blob_store.armed = True  # падение сразу после записи blob, до коммита задачи
+    await pipeline.run_once("w1")
+    await session.refresh(source)
+    assert source.last_response_at is None
+    assert await db_probe.count_observations(source.id) == 0
+    assert await db_probe.count_fetches(source_id=source.id) == 0
+
+
+async def test_a_failure_to_complete_the_task_rolls_back_the_health_it_wrote(
+    pipeline, source, session, queue, db_probe, seeded_crawl, monkeypatch
+):
+    """Вторая половина того же предмета, и без неё первая половина слепа.
+
+    В сцене выше падение случается ДО того, как здоровье вообще написано, —
+    она доказывает лишь, что до записи дело не дошло. Транзакционную границу
+    видно только там, где запись УЖЕ СДЕЛАНА, а фиксация ещё нет: `complete()`
+    роняется после успешного обхода, и если здоровье с наблюдением жили в той
+    же транзакции — они обязаны откатиться вместе с ним. Вынесенный вперёд
+    `commit()` (или собственная транзакция у `SourceHealth`) оставляет их на
+    месте, и тест краснеет.
+    """
+
+    async def refuses_to_complete(task_id, worker_id) -> None:
+        raise RuntimeError("симулированный отказ очереди при завершении задачи")
+
+    monkeypatch.setattr(queue, "complete", refuses_to_complete)
+
+    assert (await pipeline.run_once("w1")).claimed == 1
+    await session.refresh(source)
+    assert source.last_response_at is None
+    assert source.last_accepted_at is None
+    assert await db_probe.count_observations(source.id) == 0
+    assert await db_probe.count_fetches(source_id=source.id) == 0
+
+
+async def test_failure_ratio_is_computed_over_the_last_fifty_observations(
+    session, source, health, make_observations
+):
+    """Окно — пятьдесят наблюдений (Р6), а не календарный период: источник с
+    суточным интервалом даёт за неделю 7 точек, с часовым — 168, и один порог
+    означал бы для них разное. Лестница деградации этапа 8 к тому же сама
+    меняет частоту опроса.
+
+    Старые наблюдения обязаны ВЫПАСТИ из окна: 25 неудач, вытесненные
+    пятьюдесятью успехами, дают ноль. Проверка обеих величин обязательна —
+    доля без размера окна не отличает «ноль из пятидесяти» от «ноль из
+    одного»."""
+    await make_observations(source, failures=25, successes=0)
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(1.0)
+
+    await make_observations(source, failures=0, successes=50)
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(0.0)
+    assert source.failure_ratio_window_n == 50
+
+
+async def test_failure_ratio_reports_how_many_observations_it_is_based_on(
+    session, source, health, make_observations
+):
+    """Одна неудача из одного наблюдения и пятьдесят из пятидесяти дают одно
+    число. Без размера окна молодой источник неотличим от мёртвого — та же по
+    структуре ошибка, что трактовка отсутствия доверия как низкого доверия
+    (`Source.trust_prior`, решение этапа 0)."""
+    await make_observations(source, failures=1, successes=0)
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(1.0)
+    assert source.failure_ratio_window_n == 1
+
+
+async def test_next_crawl_at_is_pushed_forward_by_a_failure_but_never_backwards(
+    session, source, health
+):
+    """Штраф за неудачу только отодвигает срок (Р6: право решающего голоса у
+    планировщика, здоровье может лишь отодвинуть). Возврат назад дал бы цикл
+    «опросили — упало — опросили немедленно»: у предшественника молчащий
+    источник получал 57 штурмов за проход.
+
+    Две половины обязательны: без первой утверждение `>=` выполняется и при
+    полностью не работающем штрафе."""
+    near = datetime.now(UTC) + timedelta(seconds=1)
+    source.next_crawl_at = near
+    await session.flush()
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await session.refresh(source)
+    assert source.next_crawl_at > near
+
+    far = datetime.now(UTC) + timedelta(days=1)
+    source.next_crawl_at = far
+    await session.flush()
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await session.refresh(source)
+    assert source.next_crawl_at == far
+
+
+@pytest.mark.parametrize("outcome", list(Outcome))
+async def test_health_is_written_for_every_task_outcome(session, source, health, outcome):
+    """Р6: здоровье пишется по исходу КАЖДОЙ задачи. Не «по успешным» и не «по
+    перечисленным в коде» — сторож против исхода, добавленного позже и молча
+    оставшегося без обработки (список исходов уже дважды дрейфовал, следующим
+    придёт «нового нет» по Р8).
+
+    Утверждения сверяют ВСЕ ТРИ последствия с ожидаемым эффектом, от
+    известного начального состояния. Ранняя редакция этого теста утверждала
+    `source.updated_at is not None` — колонка объявлена `nullable=False` с
+    `server_default`, то есть утверждение не могло быть ложным никогда, и тест
+    был зелёным при полностью пустом обработчике, создавая параметризацией
+    видимость покрытия всех исходов."""
+    effect = health_effect(outcome)
+    source.consecutive_failures = 7
+    source.last_response_at = None
+    source.last_accepted_at = None
+    await session.flush()
+
+    await health.after_task(source_id=source.id, outcome=outcome)
+    await session.refresh(source)
+
+    assert (source.last_response_at is not None) is effect.responded
+    assert (source.last_accepted_at is not None) is effect.accepted
+    assert source.consecutive_failures == (8 if effect.counts_as_failure else 0)
