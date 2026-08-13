@@ -16,6 +16,8 @@ Networks получил один и тот же пятимегабайтный �
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from sqlalchemy import select
 
@@ -89,6 +91,17 @@ async def _fetch_tasks(session) -> list[Task]:
         .where(Task.kind == TaskKind.FETCH_PAGE)
         .order_by(Task.created_at, Task.id)
         .execution_options(populate_existing=True)
+    )
+    return list(rows.scalars().all())
+
+
+async def _all_tasks(session) -> list[Task]:
+    """ВСЕ задачи, любого вида. Сторож отсутствия обязан смотреть именно так:
+    ревью показало мутацией, что фильтр по `FETCH_PAGE` оставлял дыру —
+    возвращённый механизм, ставящий задачу видом `COLLECT_LIST`, оставлял пакет
+    зелёным при докстринге «ни одной задачи на индекс»."""
+    rows = await session.execute(
+        select(Task).order_by(Task.created_at, Task.id).execution_options(populate_existing=True)
     )
     return list(rows.scalars().all())
 
@@ -182,10 +195,12 @@ async def test_the_address_it_moved_to_never_becomes_a_task_of_its_own(
     приёмку, а переносил её: было 96 ложных приёмок одного тела под чужими
     адресами, стала бы одна — под адресом, который больше не возьмётся никогда.
 
-    Сцена — та самая, что воспроизвели зондом ревью: три статейных адреса, все
-    три уводят на индекс блога, индекс — валидный HTML без маркеров. Требуется:
-    ни одной задачи на индекс, ни одной публикации, и НИ ОДНОГО ЗАПРОСА к
-    индексу сверх тех трёх, что сделал сам редирект.
+    Сцена: ДВА статейных адреса, оба уводят на индекс блога, индекс — валидный
+    HTML без маркеров. Требуется: ни одной задачи на индекс — ЛЮБОГО вида, не
+    только страничного (ревью показало мутацией, что фильтр по виду оставлял
+    дыру: механизм, ставящий задачу видом `COLLECT_LIST`, проходил молча), — ни
+    одной публикации и ни одного запроса к индексу сверх тех двух, что сделал
+    сам редирект.
 
     Цена решения названа и принята: переехавшая статья (одна на корпус, Elastic)
     вернётся только тогда, когда источник упомянет её в ленте. Пропуск обратим,
@@ -201,10 +216,13 @@ async def test_the_address_it_moved_to_never_becomes_a_task_of_its_own(
 
     await drain(pipeline, session)
 
-    addresses = sorted(task.url_normalized for task in await _fetch_tasks(session))
+    addresses = sorted(
+        f"{task.kind.value}:{task.url_normalized}" for task in await _all_tasks(session)
+    )
     assert addresses == [
-        "https://a.example/blog/an-article",
-        "https://a.example/blog/another-article",
+        "collect_list:https://a.example/feed",
+        "fetch_page:https://a.example/blog/an-article",
+        "fetch_page:https://a.example/blog/another-article",
     ], f"конвейер поставил задачу на адрес назначения: {addresses}"
     assert await _publications(session) == [], (
         "тело индекса блога легло на полку под своим адресом — адрес закрыт навсегда"
@@ -214,6 +232,51 @@ async def test_the_address_it_moved_to_never_becomes_a_task_of_its_own(
         f"к адресу назначения ушло {len(followed)} запросов вместо двух — то есть "
         "конвейер сходил за ним отдельно, а не только следуя редиректу"
     )
+
+
+async def test_an_entry_point_whose_body_is_a_markup_redirect_is_a_visible_refusal(
+    session, pipeline, source, http_routes, db_probe
+):
+    """ТОЧКА ВХОДА, ОТДАВШАЯ РЕДИРЕКТ РАЗМЕТКОЙ, — НЕ ПУСТОЙ ЛИСТИНГ.
+
+    Круг починки 1 обусловил эту ветку ожиданием, объяснив это тем, что
+    листингу такое тело даст `ACCEPTED`, а сборщик скажет «названный отказ —
+    видимый и нетерминальный». Повторное ревью прогнало сцену и показало
+    обратное: пустой листинг без пропусков — законный `accepted`, задача
+    закрывается `done` с первой попытки, счётчик неудач ОБНУЛЯЕТСЯ, а
+    `last_accepted_at` двигается. То есть точка входа уходила из видимого
+    отказа в молчаливый успех — направление, противоположное правилу этапа.
+
+    Обусловливание снято: чтение ТЕЛА задаётся обеим ролям, и это не
+    исключение, а правило модуля — подпись «страница не найдена» и маркеры
+    защиты от роботов листингу задаются ровно так же. Обратное («вердикт о теле
+    выносит сборщик») сказано про ЗАГОЛОВОК `Content-Type`, который ставит
+    инфраструктура источника; здесь же мы читаем разметку, и она говорит прямо:
+    материала тут нет, иди на другой адрес.
+
+    Сцена проверяет ровно то, что теперь происходит: названное решение,
+    неудачу в здоровье источника и неудачу в наблюдении за обходом."""
+    crawl_id = uuid.uuid4()
+    http_routes[_ENTRY_POINT] = _Route(
+        200, _HTML, body=_load_fixture("arctic_wolf_meta_refresh.html")
+    )
+    await pipeline.enqueue_source(source, crawl_id=crawl_id)
+
+    await drain(pipeline, session)
+
+    collect = await session.execute(select(Decision).where(Decision.stage == PipelineStage.COLLECT))
+    assert [decision.outcome for decision in collect.scalars().all()] == [Outcome.ADDRESS_MOVED], (
+        "обход точки входа записан приёмкой: молчаливый успех вместо видимого отказа"
+    )
+    await session.refresh(source)
+    assert source.consecutive_failures == 1, "счётчик неудач источника не вырос"
+    assert source.last_accepted_at is None, (
+        "источник, отдавший заглушку-редирект вместо ленты, помечен давшим материал"
+    )
+    assert source.last_response_at is not None, "ответ был — источник не молчал"
+    observation = await db_probe.single_observation(source.id)
+    assert observation.outcome == Outcome.ADDRESS_MOVED
+    assert observation.counts_as_failure is True, "обход не засчитан неудачей в базовой линии"
 
 
 async def test_a_body_that_is_only_a_markup_redirect_leaves_nothing_behind(

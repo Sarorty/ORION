@@ -929,19 +929,41 @@ def test_a_markup_redirect_that_carries_a_script_is_still_a_moved_address() -> N
     assert classify_body(200, _HTML, body) is Outcome.ADDRESS_MOVED
 
 
-def test_a_listing_whose_body_is_a_markup_redirect_is_not_a_moved_address() -> None:
-    """ВТОРАЯ ДВЕРЬ К ТЕРМИНАЛЬНОМУ ИСХОДУ, найденная ревью. `ADDRESS_MOVED`
-    закрывает ЗАДАЧУ, поэтому точка входа, чьё тело оказалось редиректом
-    разметкой, закрывала бы обход `complete()`-ом с первой попытки: источник
-    обошёлся бы ровно один раз в жизни и молча.
+def test_a_markup_redirect_is_a_moved_address_for_a_listing_too() -> None:
+    """ЧТЕНИЕ ТЕЛА ЗАДАЁТСЯ ОБЕИМ РОЛЯМ — как подпись «страница не найдена» и
+    маркеры защиты от роботов, которые листингу задавались всегда.
 
-    Это тот же дефект, что уже случался с картой сайта в `.xml.gz`: вердикт о
-    теле листинга выносит СБОРЩИК разбором, а не мы по разметке. Листингу такое
-    тело даёт `ACCEPTED`, и дальше сборщик скажет названный нетерминальный
-    отказ."""
+    Круг починки 1 обусловил эту ветку ожиданием, объяснив это уроком карты
+    сайта в `.xml.gz`. Урок был про ЗАГОЛОВОК `Content-Type`, который ставит
+    инфраструктура источника; здесь читается сама разметка. Повторное ревью
+    прогнало сцену и показало цену обусловливания: точка входа с таким телом
+    давала пустой листинг, то есть законный `accepted`, — счётчик неудач
+    источника обнулялся, `last_accepted_at` двигался, и источник, переставший
+    отдавать ленту, выглядел здоровым и публикующим.
+
+    Что происходит на живом конвейере после снятия условия, проверяет
+    `tests/pipeline/test_moved_address.py::
+    test_an_entry_point_whose_body_is_a_markup_redirect_is_a_visible_refusal`:
+    названное решение, рост счётчика неудач, неудача в наблюдении."""
     body = _load_fixture("arctic_wolf_meta_refresh.html")
     assert classify_body(200, _HTML, body, BodyExpectation.ARTICLE) is Outcome.ADDRESS_MOVED
-    assert classify_body(200, _HTML, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
+    assert classify_body(200, _HTML, body, BodyExpectation.LISTING) is Outcome.ADDRESS_MOVED
+
+
+def test_a_real_feed_is_not_mistaken_for_a_markup_redirect() -> None:
+    """Оборотная сторона: у ЛЕНТЫ тега обновления не бывает, и вопрос к ней
+    ничего не стоит. Лента без единой записи (законное состояние: источник
+    ничего не публиковал) обязана остаться принятой — иначе снятие условия
+    покупалось бы отказом на пустых лентах."""
+    empty_feed = _html(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>Лента без записей</title>"
+        "<id>https://a.example/feed/</id>"
+        "<updated>2026-08-01T12:00:00Z</updated>"
+        "</feed>"
+    )
+    assert classify_body(200, _FEED, empty_feed, BodyExpectation.LISTING) is Outcome.ACCEPTED
 
 
 def test_a_stub_that_apologises_before_redirecting_is_still_a_moved_address() -> None:
