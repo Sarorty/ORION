@@ -101,7 +101,7 @@ async def test_enqueue_source_commits_the_task_before_it_returns(
     committed_source: Source,
     blob_store: BlobStore,
     downloader: Downloader,
-    robots_factory,
+    robots,
     settings: Settings,
 ) -> None:
     """Задача, поставленная `enqueue_source`, видна ДРУГОМУ соединению.
@@ -129,7 +129,7 @@ async def test_enqueue_source_commits_the_task_before_it_returns(
         pipeline = Pipeline(
             factory,
             lambda _session: queue,
-            robots_factory,
+            robots,
             blob_store,
             downloader,
             snapshot_id,

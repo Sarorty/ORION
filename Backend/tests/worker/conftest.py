@@ -472,7 +472,7 @@ async def seeded_source(
     pipeline = Pipeline(
         session_factory,
         lambda session: PostgresTaskQueue(session, fast_settings),
-        lambda session: RobotsGate(session, robots_client, fast_settings),
+        RobotsGate(session_factory, robots_client, fast_settings),
         blob_store,
         downloader,
         config_snapshot_id,
@@ -625,12 +625,12 @@ async def worker_factory(
         clients.append(client)
         own_downloader = Downloader(client, settings, blob_store)
 
-        # Ворота вежливости — на ТОМ ЖЕ клиенте, что загрузчик, как в проде.
-        # `/robots.txt` в маршрутах пакета не замощён и отдаёт 404: «файла нет,
-        # ограничений нет» (RFC 9309 §2.3.1.3), то есть сцены воркера проверяют
-        # свои свойства, а не вежливость.
-        def robots_factory(session: AsyncSession) -> RobotsGate:
-            return RobotsGate(session, client, settings)
+        # Ворота вежливости — на ТОМ ЖЕ клиенте, что загрузчик, и на той же
+        # фабрике сессий, как в проде. `/robots.txt` в маршрутах пакета не
+        # замощён и отдаёт 404: «файла нет, ограничений нет» (RFC 9309
+        # §2.3.1.3), то есть сцены воркера проверяют свои свойства, а не
+        # вежливость.
+        robots = RobotsGate(session_factory, client, settings)
 
         def plain_queue_factory(session: AsyncSession) -> PostgresTaskQueue:
             return PostgresTaskQueue(session, settings)
@@ -665,7 +665,7 @@ async def worker_factory(
         pipeline = Pipeline(
             session_factory,
             queue_factory,
-            robots_factory,
+            robots,
             blob_store,
             own_downloader,
             config_snapshot_id,

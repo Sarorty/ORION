@@ -55,7 +55,7 @@ from pipeline.conftest import (  # noqa: F401 — общие фикстуры к
     pipeline_session_factory,
     queue,
     recorded_requests,
-    robots_factory,
+    robots,
     source,
 )
 from sqlalchemy.ext.asyncio import AsyncSession

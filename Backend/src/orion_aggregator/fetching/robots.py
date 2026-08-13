@@ -50,14 +50,21 @@ site» — конвенция старого черновика, которую 
   направления ошибки — мы остаёмся на `Crawl-delay` или на умолчании.
 
 ДВА КЭША, И ОНИ ПРО РАЗНОЕ. Общий (таблица `robots_txt`, ключ — хост) снимает
-повторный ПОХОД В СЕТЬ и общий у всех воркеров; локальный (`_PARSER_CACHE`,
+повторный ПОХОД В СЕТЬ и общий у всех воркеров; локальный (`PARSER_CACHE`,
 ключ — `content_sha256`) снимает повторный РАЗБОР и живёт в памяти процесса. Это
 кэш чистой функции от содержимого: он не бывает «протухшим» относительно БД —
 либо содержимое то же, либо ключ другой.
 
 ЗАПРОС `/robots.txt` НЕ ПРОХОДИТ ЧЕРЕЗ `host_gate`: иначе ворота хоста ждали бы
-вердикта, а вердикт — ворот. Частота остаётся вежливой конструктивно — один
-запрос на хост за срок жизни кэша. Он не проходит и через `Downloader`, и это не
+вердикта, а вердикт — ворот. Частота держится ДРУГИМ механизмом — сроком жизни
+кэша: один запрос на хост за `robots_ttl_s`. Этот инвариант не бесплатен и один
+раз уже не держался: пока запись кэша лежала в транзакции задачи, она
+откатывалась вместе с упавшей задачей, и умирающая задача ходила за
+`/robots.txt` на каждой из пяти попыток (померено на продовых сессиях: пачка из
+пяти источников с одним отравленным дала `{p1: 1, p2: 5, p3: 1, p4: 1, p5: 1}`).
+Отсюда собственная транзакция у записи кэша — см. докстринг `RobotsGate`.
+
+ЗАПРОС `/robots.txt` НЕ ПРОХОДИТ И ЧЕРЕЗ `Downloader`, и это не
 экономия: `Downloader` объявил бы смену хоста `REDIRECT_OFFSITE` (верно для
 страницы и неверно для `robots.txt` — RFC 9309 §2.3.1.2 требует следовать не
 менее чем пяти редиректам, в том числе на другой authority), прогнал бы тело
@@ -81,6 +88,8 @@ import hashlib
 import math
 import re
 from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Literal
 from urllib.robotparser import RobotFileParser
@@ -119,11 +128,16 @@ RFC говорит о *parseable rules*, а не о файле целиком �
 не удалось, пропускается, остальные правила соблюдаются. Мусор ВМЕСТО файла (ни
 одной директивы) — это `unparsable_body`, то есть правил нет и ограничений нет."""
 
-_PARSER_CACHE: OrderedDict[str, _ParsedRobots] = OrderedDict()
-_PARSER_CACHE_MAX = 256
-"""Потолок локального кэша разбора. Не «на всякий случай»: ключ — содержимое
-чужого файла, то есть множество ключей задаёт внешний мир, а не мы. Вытесняется
-самый давний."""
+PARSER_CACHE: OrderedDict[str, _ParsedRobots] = OrderedDict()
+PARSER_CACHE_MAX = 256
+"""Локальный кэш разбора и его потолок.
+
+Имена БЕЗ подчёркивания намеренно: потолок — ПОВЕДЕНИЕ, а не обещание, и
+проверяется он прогоном напрямую (`tests/fetching/test_robots.py`,
+`test_the_parse_cache_evicts_the_oldest_and_keeps_the_recently_used`), а не через
+сеть и базу. Нужен он не «на всякий случай»: ключ — содержимое ЧУЖОГО файла, то
+есть множество ключей задаёт внешний мир, а не мы. Вытесняется самый давний,
+использование обновляет давность."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,16 +257,28 @@ _GATE_SQL = sa.text(
 class RobotsGate:
     """Спрашивается ПЕРЕД каждым походом в чужую сеть.
 
-    Сессия — ЧУЖАЯ и не коммитится здесь: запись кэша обязана лечь в ту же
-    транзакцию, что и решение, ради которого вердикт спрошен. Клиент — тот же,
-    что у загрузчика (`fetching.client.make_http_client`), но запрос уходит своим:
-    см. докстринг модуля.
+    СВОЯ СЕССИЯ И СВОЯ ТРАНЗАКЦИЯ НА ЗАПИСЬ КЭША, а не сессия задачи, — и это
+    исправление, а не стиль. Кэш `robots.txt` не результат работы задачи, а общее
+    знание о хосте; положенный в транзакцию задачи, он откатывается вместе с ней,
+    и заявленный этим модулем инвариант «один запрос на хост за срок жизни кэша»
+    перестаёт держаться. Померено на продовых сессиях: пачка из пяти источников,
+    у второго обработка падает исключением — `{p1: 1, p2: 5, p3: 1, p4: 1,
+    p5: 1}` обращений к `/robots.txt`, то есть умирающая задача ходила к чужому
+    хосту на каждой из пяти попыток. Приём тот же, что у такта обслуживания
+    (задача 5): своя транзакция каждому делу, потому что откат одного не должен
+    стирать работу другого.
+
+    Клиент — тот же, что у загрузчика (`fetching.client.make_http_client`), но
+    запрос уходит своим: см. докстринг модуля.
     """
 
     def __init__(
-        self, session: AsyncSession, client: httpx.AsyncClient, settings: Settings
+        self,
+        session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+        client: httpx.AsyncClient,
+        settings: Settings,
     ) -> None:
-        self._session = session
+        self._session_factory = session_factory
         self._client = client
         self._settings = settings
 
@@ -290,13 +316,20 @@ class RobotsGate:
         return await self._verdict_from(cached, url, source)
 
     async def _cached(self, host: str) -> _Cached | None:
-        """Живая строка кэша — по часам БД, как везде в проекте."""
-        found = await self._session.execute(
-            sa.select(*_CACHE_COLUMNS).where(
-                RobotsTxt.host == host, RobotsTxt.expires_at > sa.func.now()
+        """Живая строка кэша — по часам БД, как везде в проекте.
+
+        Читается СВОЕЙ короткой сессией, а не сессией задачи: чтение и запись
+        кэша обязаны смотреть на одно и то же состояние, а держать сессию
+        открытой через сетевой запрос (между промахом и записью) значило бы
+        занимать соединение на время чужого ответа.
+        """
+        async with self._session_factory() as session:
+            found = await session.execute(
+                sa.select(*_CACHE_COLUMNS).where(
+                    RobotsTxt.host == host, RobotsTxt.expires_at > sa.func.now()
+                )
             )
-        )
-        row = found.tuples().one_or_none()
+            row = found.tuples().one_or_none()
         if row is None:
             return None
         content, sha256, crawl_delay_ms, sitemaps, kind, undefined_since = row
@@ -310,17 +343,24 @@ class RobotsGate:
         )
 
     async def _refresh(self, host: str) -> _Cached:
-        """Поход за файлом, запись кэша и пересчёт интервала хоста."""
+        """Поход за файлом, запись кэша и пересчёт интервала хоста.
+
+        Запись и пересчёт — ОДНА транзакция, и она СВОЯ (см. докстринг класса):
+        строка кэша и интервал хоста описывают один и тот же замер, а вместе с
+        задачей не откатываются вовсе.
+        """
         reading = await self._read(host)
         parsed = (
-            await self._parsed(reading.content, reading.content_sha256)
+            await parse_cached(reading.content, reading.content_sha256)
             if reading.content is not None and reading.unavailable_kind is None
             else None
         )
         crawl_delay_ms = self._crawl_delay_ms(parsed)
         sitemaps = parsed.sitemaps if parsed is not None else ()
-        undefined_since = await self._store(host, reading, crawl_delay_ms, sitemaps)
-        await self._apply_interval(host, crawl_delay_ms)
+        async with self._session_factory() as session:
+            undefined_since = await self._store(session, host, reading, crawl_delay_ms, sitemaps)
+            await self._apply_interval(session, host, crawl_delay_ms)
+            await session.commit()
         return _Cached(
             content=reading.content,
             content_sha256=reading.content_sha256,
@@ -385,7 +425,7 @@ class RobotsGate:
         # разбора ключом, и второй, посчитанный от перекодированного текста,
         # завёл бы в кэше вторую запись того же файла.
         content_sha256 = hashlib.sha256(raw).hexdigest()
-        parsed = await self._parsed(content, content_sha256)
+        parsed = await parse_cached(content, content_sha256)
         return _Reading(
             status_code=status_code,
             final_url=final_url,
@@ -397,24 +437,6 @@ class RobotsGate:
                 None if parsed.has_directives else "в теле ответа нет ни одной директивы"
             ),
         )
-
-    async def _parsed(self, content: str, sha256: str | None) -> _ParsedRobots:
-        """Разбор под ЛОКАЛЬНЫМ кэшем, ключ — хэш содержимого.
-
-        Разбор — блокирующая операция (чужой цикл по строкам и компиляция
-        регулярных выражений), поэтому уезжает в поток: цикл событий держит
-        сессию БД и соседние задачи круга.
-        """
-        key = sha256 if sha256 is not None else hashlib.sha256(content.encode()).hexdigest()
-        hit = _PARSER_CACHE.get(key)
-        if hit is not None:
-            _PARSER_CACHE.move_to_end(key)
-            return hit
-        parsed = await asyncio.to_thread(_parse_robots, content)
-        _PARSER_CACHE[key] = parsed
-        while len(_PARSER_CACHE) > _PARSER_CACHE_MAX:
-            _PARSER_CACHE.popitem(last=False)
-        return parsed
 
     def _crawl_delay_ms(self, parsed: _ParsedRobots | None) -> int | None:
         """`Crawl-delay` в миллисекундах: сперва стандартная библиотека, потом
@@ -437,13 +459,18 @@ class RobotsGate:
         return math.ceil(declared * 1000)
 
     async def _store(
-        self, host: str, reading: _Reading, crawl_delay_ms: int | None, sitemaps: tuple[str, ...]
+        self,
+        session: AsyncSession,
+        host: str,
+        reading: _Reading,
+        crawl_delay_ms: int | None,
+        sitemaps: tuple[str, ...],
     ) -> dt.datetime | None:
         """Запись кэша. Возвращает `undefined_since` — тот, что оказался в
         строке: при повторном 5xx он ОСТАЁТСЯ прежним, и именно прежний обязан
         уехать в вердикт.
         """
-        clock = await self._session.execute(sa.select(sa.func.now()))
+        clock = await session.execute(sa.select(sa.func.now()))
         now: dt.datetime = clock.scalar_one()
         undefined = reading.unavailable_kind in _UNDEFINED_KINDS
         ttl = (
@@ -491,17 +518,19 @@ class RobotsGate:
                 ),
             },
         ).returning(RobotsTxt.undefined_since)
-        written = await self._session.execute(upsert)
+        written = await session.execute(upsert)
         undefined_since: dt.datetime | None = written.scalar_one()
         return undefined_since
 
-    async def _apply_interval(self, host: str, crawl_delay_ms: int | None) -> None:
+    async def _apply_interval(
+        self, session: AsyncSession, host: str, crawl_delay_ms: int | None
+    ) -> None:
         """Объявленная задержка — в `host_gate`, действующий интервал — оттуда же
         пересчётом. Пишется по КАЖДОМУ чтению файла, включая недоступность:
         молчащий файл не даёт права ходить чаще, но и не имеет права оставить
         хост без строки ворот вовсе.
         """
-        await self._session.execute(
+        await session.execute(
             _GATE_SQL,
             {
                 "host": host,
@@ -513,7 +542,7 @@ class RobotsGate:
     async def _verdict_from(self, cached: _Cached, url: str, source: Source) -> RobotsVerdict:
         """Сборка вердикта из строки кэша — ОДИН раз и целиком."""
         if cached.unavailable_kind is None and cached.content is not None:
-            parsed = await self._parsed(cached.content, cached.content_sha256)
+            parsed = await parse_cached(cached.content, cached.content_sha256)
             allowed = parsed.parser.can_fetch(self._agent_token, url)
             verdict_source: VerdictSource = "robots"
         else:
@@ -532,6 +561,32 @@ class RobotsGate:
             unavailable_kind=cached.unavailable_kind,
             undefined_since=cached.undefined_since,
         )
+
+
+async def parse_cached(content: str, sha256: str | None) -> _ParsedRobots:
+    """Разбор под ЛОКАЛЬНЫМ кэшем, ключ — хэш содержимого.
+
+    ФУНКЦИЯ МОДУЛЯ, а не метод ворот: кэш общий на процесс, у него нет ни
+    сессии, ни клиента, ни настроек, и вытеснение из него — свойство модуля,
+    которое проверяется прогоном напрямую (`tests/fetching/test_robots.py`), а
+    не через сеть и базу.
+
+    Разбор — блокирующая операция (чужой цикл по строкам и компиляция
+    регулярных выражений), поэтому уезжает в поток: цикл событий держит
+    соединения с базой и соседние задачи круга.
+    """
+    key = sha256 if sha256 is not None else hashlib.sha256(content.encode()).hexdigest()
+    hit = PARSER_CACHE.get(key)
+    if hit is not None:
+        PARSER_CACHE.move_to_end(key)
+        return hit
+    parsed = await asyncio.to_thread(_parse_robots, content)
+    PARSER_CACHE[key] = parsed
+    # Вытесняется самый давний: ключ задаёт содержимое ЧУЖИХ файлов, то есть
+    # множество ключей определяет внешний мир, а не мы.
+    while len(PARSER_CACHE) > PARSER_CACHE_MAX:
+        PARSER_CACHE.popitem(last=False)
+    return parsed
 
 
 def _parse_robots(content: str) -> _ParsedRobots:

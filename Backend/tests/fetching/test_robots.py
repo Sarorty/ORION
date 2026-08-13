@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import urllib.robotparser
 from datetime import timedelta
@@ -26,8 +27,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import orion_aggregator.fetching.client
-import orion_aggregator.fetching.robots
 from orion_aggregator.config import get_settings
+from orion_aggregator.fetching import robots
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.robots_txt import RobotsTxt
 
@@ -39,6 +40,12 @@ from orion_aggregator.models.robots_txt import RobotsTxt
 # и разобранное дерево, а не работу с базой.
 
 _DISALLOW_SECTION = b"User-agent: *\nDisallow: /private/\nAllow: /blog/\n"
+
+
+def _cache_key(content: str) -> str:
+    """Ключ локального кэша разбора считается ЗДЕСЬ независимо от кода ворот:
+    иначе тест сверял бы выражение с самим собой."""
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 async def _kind(session: AsyncSession, host: str) -> str | None:
@@ -423,7 +430,7 @@ def test_the_blocking_read_of_robotfileparser_is_never_called():
     ловил бы и законный `response.read()`, и промахивался бы мимо
     `getattr(parser, "read")()`. Заодно проверяется, что искомый вызов вообще
     существует в дереве (`parse`), — иначе тест зеленел бы на пустом файле."""
-    tree = ast.parse(Path(orion_aggregator.fetching.robots.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(robots.__file__).read_text(encoding="utf-8"))
     called = {
         node.func.attr
         for node in ast.walk(tree)
@@ -461,3 +468,75 @@ def test_certificate_verification_is_never_disabled():
         and not (isinstance(kw.value, ast.Constant) and kw.value.value is True)
     ]
     assert falsy_verify == []
+
+
+# ---------------------------------------------------------------------------
+# Круг починки 1: вид недоступности — машиночитаемое различие, а не текст.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("scene", "expected_kind", "reason_fragment"),
+    [
+        ({"robots_status": 404, "robots_body": b"not found"}, "absent_4xx", "404"),
+        ({"robots_status": 503, "robots_body": b"unavailable"}, "undefined_5xx", "503"),
+        ({"robots_body": b"\x89PNG\r\n\x1a\n\xff\xfe\x00binary"}, "unparsable_body", "директив"),
+        ({"robots_failure": "connect_error"}, "unreachable", "ConnectError"),
+    ],
+    ids=["absent_4xx", "undefined_5xx", "unparsable_body", "unreachable"],
+)
+async def test_each_kind_of_unavailability_is_named_by_its_own_name(
+    gate_factory, session, source, scene, expected_kind, reason_fragment
+):
+    """Четыре вида недоступности — четыре РАЗНЫХ имени, и различие
+    машиночитаемое: по нему отличают разрешающую недоступность от запрещающей, а
+    «источник лежал» от «источник не обходился».
+
+    Направление вердикта этих подмен не ловит: `unreachable` и `undefined_5xx`
+    запрещают оба, `absent_4xx` и `unparsable_body` разрешают оба, — то есть
+    внутри пары имя можно испортить, ничего не сломав в поведении. Измерено:
+    подмена `unreachable` на `undefined_5xx` и `unparsable_body` на `absent_4xx`
+    не роняла НИ ОДНОГО теста, как и полностью не записанная причина. Отсюда этот
+    сторож — на имя и на непустую причину, а не на `allowed`.
+
+    Причина проверяется на СОДЕРЖАНИЕ, а не на непустоту: «непустая строка»
+    остаётся зелёной у любой заглушки, а имя вида без кода ответа или без класса
+    исключения не отвечает на вопрос, из-за чего хост закрыт."""
+    gate = gate_factory(**scene)
+    verdict = await gate.verdict("https://a.example/blog/one", source)
+    assert verdict.unavailable_kind == expected_kind
+
+    row = await session.get(RobotsTxt, "a.example")
+    assert row.unavailable_kind == expected_kind
+    assert reason_fragment in (row.unavailable_reason or "")
+
+
+async def test_the_parse_cache_evicts_the_oldest_and_keeps_the_recently_used():
+    """Потолок локального кэша разбора — не обещание, а поведение.
+
+    Ключ задаёт ВНЕШНИЙ МИР (содержимое чужих файлов), поэтому потолок здесь не
+    украшение: без вытеснения словарь растёт ровно столько, сколько разных
+    `robots.txt` мы встретили за жизнь процесса. Проверяются обе половины:
+    лишнее вытесняется, а недавно использованное — переживает вытеснение
+    (иначе «кэш» отдавал бы промах ровно на том файле, который читают чаще всех).
+
+    Кэш чистится перед прогоном намеренно: он общий на процесс, и соседние тесты
+    оставляют в нём свои записи."""
+    robots.PARSER_CACHE.clear()
+    limit = robots.PARSER_CACHE_MAX
+
+    def body(number: int) -> str:
+        return f"User-agent: *\nDisallow: /section-{number}/\n"
+
+    for number in range(limit):
+        await robots.parse_cached(body(number), None)
+    assert len(robots.PARSER_CACHE) == limit
+
+    # Самый давний ключ трогаем ещё раз — он обязан пережить вытеснение.
+    await robots.parse_cached(body(0), None)
+    for number in range(limit, limit + 5):
+        await robots.parse_cached(body(number), None)
+
+    assert len(robots.PARSER_CACHE) == limit
+    assert _cache_key(body(0)) in robots.PARSER_CACHE, "недавно использованный разбор вытеснен"
+    assert _cache_key(body(1)) not in robots.PARSER_CACHE, "самый давний разбор не вытеснен"

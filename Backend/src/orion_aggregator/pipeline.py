@@ -303,7 +303,7 @@ class Pipeline:
         self,
         session_factory: Callable[[], SessionContext],
         queue_factory: Callable[[AsyncSession], TaskQueue],
-        robots_factory: Callable[[AsyncSession], RobotsGate],
+        robots: RobotsGate,
         blobs: BlobStore,
         downloader: Downloader,
         config_snapshot_id: int,
@@ -314,13 +314,14 @@ class Pipeline:
         # ФАБРИКА, а не готовая очередь (задача 5, шаг 5): очередь строится из
         # той сессии, которую круг открыл сам, — см. докстринг модуля.
         self._queue_factory = queue_factory
-        # Ворота вежливости — тоже фабрикой и по той же причине: запись кэша
-        # `robots.txt` обязана лечь в ТУ ЖЕ транзакцию, что и решение, ради
-        # которого вердикт спрошен. Аргумент ОБЯЗАТЕЛЬНЫЙ, без умолчания:
-        # конвейер, собранный без ворот, молча ходил бы в чужую сеть, не
-        # спросив разрешения, — а это ровно то состояние, из которого мы
-        # выбираемся. Пусть сборка падает громко.
-        self._robots_factory = robots_factory
+        # Ворота вежливости — ГОТОВЫЙ объект, а не фабрика от сессии: свою
+        # транзакцию на запись кэша они открывают сами (см. докстринг
+        # `RobotsGate`), потому что кэш `robots.txt` — общее знание о хосте, а не
+        # результат работы задачи, и откат задачи не должен его стирать.
+        # Аргумент ОБЯЗАТЕЛЬНЫЙ, без умолчания: конвейер, собранный без ворот,
+        # молча ходил бы в чужую сеть, не спросив разрешения, — а это ровно то
+        # состояние, из которого мы выбираемся. Пусть сборка падает громко.
+        self._robots = robots
         self._blobs = blobs
         self._downloader = downloader
         self._config_snapshot_id = config_snapshot_id
@@ -766,7 +767,6 @@ class Pipeline:
 
     async def _robots_allows(
         self,
-        session: AsyncSession,
         journal: DecisionJournal,
         task: ClaimedTask,
         source: Source,
@@ -788,7 +788,7 @@ class Pipeline:
         того же хоста, и в журнал попал бы вид недоступности, к которому этот
         отказ не относится.
         """
-        verdict = await self._robots_factory(session).verdict(url_raw, source)
+        verdict = await self._robots.verdict(url_raw, source)
         if verdict.allowed:
             return verdict
         await journal.record(
@@ -882,7 +882,6 @@ class Pipeline:
         # узнавался бы постфактум — ровно та болезнь предшественника, из-за
         # которой пятнадцать доменов отвечали отказом в каждом из 127 циклов.
         verdict = await self._robots_allows(
-            session,
             journal,
             task,
             source,
@@ -1041,9 +1040,7 @@ class Pipeline:
             # по Р4), он виден в базовой линии источника как разрыв между
             # `links_found` и `links_passed_gate`, и это правда о нём.
             if (
-                await self._robots_allows(
-                    session, journal, task, source, entry.url_normalized, request_url
-                )
+                await self._robots_allows(journal, task, source, entry.url_normalized, request_url)
                 is None
             ):
                 continue
@@ -1243,7 +1240,7 @@ class Pipeline:
         # успевает и запретить раздел, и перестать отвечать. Отсев экономит
         # очередь, эта проверка держит инвариант «ни один запрос в чужую сеть не
         # уходит без вердикта ворот».
-        verdict = await self._robots_allows(session, journal, task, source, url, url_raw)
+        verdict = await self._robots_allows(journal, task, source, url, url_raw)
         if verdict is None:
             # Здоровье пишется и здесь: Р6 требует его по исходу КАЖДОЙ задачи,
             # а `robots_disallowed` в таблице влияния помечен «источник не

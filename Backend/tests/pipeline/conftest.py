@@ -56,6 +56,12 @@ class _Route:
     body: bytes | None = None
     stream: httpx.AsyncByteStream | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
+    unreachable: bool = False
+    """Хост не отвечает ВООБЩЕ: транспорт бросает `httpx.ConnectError`, а не
+    отдаёт код ответа. Маршрутом кода ответа этого не выразить, а ветка нужна
+    настоящая: и `Downloader` (`source_unreachable`), и ворота вежливости
+    (`unreachable` — полный запрет по RFC 9309 §2.3.1.4) рождаются именно из
+    исключения транспорта, а не из статуса."""
 
 
 class _TrackingByteStream(httpx.AsyncByteStream):
@@ -167,6 +173,8 @@ def _make_handler(
             return httpx.Response(
                 404, content=b"not mapped in test fixture", headers={"content-type": "text/plain"}
             )
+        if route.unreachable:
+            raise httpx.ConnectError("симулированный отказ соединения", request=request)
         headers = {"content-type": route.content_type, **route.extra_headers}
         if route.stream is not None:
             return httpx.Response(route.status_code, stream=route.stream, headers=headers)
@@ -306,25 +314,30 @@ def pipeline_session_factory(session: AsyncSession) -> Callable[[], SessionConte
 
 
 @pytest.fixture
-def robots_factory(
-    http_client: httpx.AsyncClient, settings: Settings
-) -> Callable[[AsyncSession], RobotsGate]:
+def robots(
+    pipeline_session_factory: Callable[[], SessionContext],
+    http_client: httpx.AsyncClient,
+    settings: Settings,
+) -> RobotsGate:
     """Ворота вежливости поверх ТОГО ЖЕ смоделированного транспорта, что и
     загрузчик: `/robots.txt` пакета не замощён по умолчанию, поэтому отдаёт 404
     — «файла нет, ограничений нет» (RFC 9309 §2.3.1.3). Сцены, которым нужен
-    другой ответ, замащивают его сами (см. `test_robots_gate.py`)."""
+    другой ответ, замащивают его сами (см. `test_robots_gate.py`).
 
-    def factory(session: AsyncSession) -> RobotsGate:
-        return RobotsGate(session, http_client, settings)
-
-    return factory
+    Фабрика сессий — ТА ЖЕ, что у конвейера, то есть одна savepoint-сессия теста
+    на всех. Это не обход контракта ворот, а его выполнение в тестовой обвязке:
+    `commit()` на такой сессии ОСВОБОЖДАЕТ savepoint текущего шага, поэтому
+    записанный воротами кэш переживает последующий `rollback()` упавшей задачи —
+    ровно то свойство, которое в проде даёт отдельное соединение (см. докстринг
+    `pipeline.py` про границы транзакций и `RobotsGate` про свою транзакцию)."""
+    return RobotsGate(pipeline_session_factory, http_client, settings)
 
 
 @pytest.fixture
 def pipeline(
     pipeline_session_factory: Callable[[], SessionContext],
     queue: PostgresTaskQueue,
-    robots_factory: Callable[[AsyncSession], RobotsGate],
+    robots: RobotsGate,
     blob_store: _CrashingBlobStore,
     downloader: Downloader,
     config_snapshot_id: int,
@@ -342,7 +355,7 @@ def pipeline(
     return Pipeline(
         pipeline_session_factory,
         lambda _session: queue,
-        robots_factory,
+        robots,
         blob_store,
         downloader,
         config_snapshot_id,

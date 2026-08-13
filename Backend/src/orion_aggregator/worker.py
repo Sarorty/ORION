@@ -388,13 +388,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
         blobs = FilesystemBlobStore(settings.blob_root)
         async with make_http_client(settings) as client:
-            # Ворота вежливости строятся из ТОЙ ЖЕ сессии, в которой идёт круг,
-            # и тем же клиентом, что загрузчик: запись кэша `robots.txt` обязана
-            # лечь в транзакцию задачи, ради которой вердикт спрошен, а
-            # `/robots.txt` — уйти с тем же `User-Agent` и таймаутом, что и всё
-            # остальное.
-            def robots_factory(session: AsyncSession) -> RobotsGate:
-                return RobotsGate(session, client, settings)
+            # Ворота вежливости получают ТУ ЖЕ фабрику сессий, что и всё
+            # остальное, и тот же клиент, что загрузчик: `/robots.txt` уходит с
+            # тем же `User-Agent` и таймаутом. Сессию под запись кэша ворота
+            # открывают СВОЮ (см. докстринг `RobotsGate`) — кэш хоста не
+            # результат работы задачи и вместе с ней откатываться не должен.
+            robots = RobotsGate(session_factory, client, settings)
 
             lease_keeper = LeaseKeeper(
                 session_factory,
@@ -406,7 +405,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             pipeline = Pipeline(
                 session_factory,
                 queue_factory,
-                robots_factory,
+                robots,
                 blobs,
                 Downloader(client, settings, blobs),
                 config_snapshot_id,

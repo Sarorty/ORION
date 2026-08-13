@@ -16,6 +16,7 @@ from __future__ import annotations
 import ssl
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -130,6 +131,15 @@ async def gate_factory(
     """
     clients: list[httpx.AsyncClient] = []
 
+    @asynccontextmanager
+    async def session_factory() -> AsyncIterator[AsyncSession]:
+        """Ворота открывают СВОЮ сессию под запись кэша (докстринг `RobotsGate`).
+        Здесь ею остаётся одна savepoint-сессия теста, ничего не закрывающая на
+        выходе, — тем же приёмом, что `pipeline_session_factory`: `commit()`
+        освобождает savepoint шага, поэтому кэш переживает откат задачи, а
+        наружу теста не уезжает ничего."""
+        yield session
+
     def factory(
         *,
         robots_body: bytes = DISALLOW_SECTION,
@@ -151,7 +161,7 @@ async def gate_factory(
 
         client = make_http_client(robots_settings, transport=httpx.MockTransport(handler))
         clients.append(client)
-        return RobotsGate(session, client, robots_settings)
+        return RobotsGate(session_factory, client, robots_settings)
 
     yield factory
 
