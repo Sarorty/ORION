@@ -12,8 +12,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +28,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.fetching.client import make_http_client
-from orion_aggregator.journal import PipelineStage
+from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.pipeline import Pipeline
+from orion_aggregator.queue.postgres import PostgresTaskQueue
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
+from orion_aggregator.scheduler import CrawlScheduler
 
 from .conftest import _CrashingBlobStore, _make_handler, _Route, drain
 
@@ -186,13 +189,47 @@ async def _publications(session: AsyncSession) -> list[Publication]:
     return list(rows.scalars().all())
 
 
-async def _poll(pipeline: Pipeline, session: AsyncSession, source: Source) -> None:
-    """Один ЗАПЛАНИРОВАННЫЙ обход источника целиком — постановка задачи обхода
-    плюс её обработка вместе со всеми порождёнными страничными задачами."""
-    assert await pipeline.enqueue_source(source) is not None, (
-        "задача обхода не поставлена: живая задача на этот адрес ещё стоит"
+@pytest.fixture
+def poll(
+    pipeline: Pipeline,
+    session: AsyncSession,
+    source: Source,
+    settings: Settings,
+    config_snapshot_id: int,
+) -> Callable[[], Awaitable[None]]:
+    """Один ЗАПЛАНИРОВАННЫЙ обход источника целиком: тик планировщика плюс
+    обработка поставленной им задачи вместе со всеми порождёнными страничными.
+
+    Обход ставит ПЛАНИРОВЩИК, а не `Pipeline.enqueue_source`, и это не
+    формальность. `crawl_id` и `overdue_s` кладёт в payload именно он, а без
+    `crawl_id` конвейер пишет здоровье через `after_task` и НЕ ПИШЕТ строки
+    наблюдения вовсе (`_record_crawl`). То есть на `enqueue_source` целая
+    половина прод-пути «нового нет» — наблюдение за обходом с этим исходом —
+    не исполнялась бы ни разу, и её отказ (например, CHECK схемы, не знающий
+    нового исхода) не был бы виден ничем.
+    """
+    scheduler = CrawlScheduler(
+        lambda s: PostgresTaskQueue(s, settings),
+        lambda s: DecisionJournal(s, config_snapshot_id),
+        settings,
     )
-    await drain(pipeline, session)
+
+    async def run() -> None:
+        source.next_crawl_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.flush()
+        crawls = await scheduler.schedule_due(session, now=datetime.now(UTC), limit=16)
+        assert len(crawls) == 1, f"планировщик отобрал не один источник, а {len(crawls)}"
+        assert crawls[0].task_id is not None, "обход не поставлен: живая задача уже стоит"
+        await drain(pipeline, session)
+
+    return run
+
+
+async def _observations(session: AsyncSession) -> list[Any]:
+    result = await session.execute(
+        sa.text("SELECT outcome, content_sha256, links_found FROM source_observation ORDER BY id")
+    )
+    return list(result.all())
 
 
 def _conditional_requests_to(recorded: list[httpx.Request], url: str) -> list[httpx.Request]:
@@ -206,28 +243,27 @@ def _conditional_requests_to(recorded: list[httpx.Request], url: str) -> list[ht
 
 async def test_the_second_poll_of_an_unchanged_entry_point_downloads_nothing(
     session: AsyncSession,
-    pipeline: Pipeline,
-    source: Source,
+    poll: Callable[[], Awaitable[None]],
     recorded_requests: list[httpx.Request],
 ) -> None:
     """96% работы предшественника уходило впустую именно здесь: каждый цикл
     качалось всё заново, а дедупликация делалась постфактум базой."""
-    await _poll(pipeline, session, source)  # первый обход: 200 + ETag
+    await poll()  # первый обход: 200 + ETag
     assert await _fetch_rows_with_body(session) == 1, "первый обход не скачал ленту вовсе"
 
-    await _poll(pipeline, session, source)  # второй обход: 304
+    await poll()  # второй обход: 304
 
     assert recorded_requests[-1].headers["if-none-match"] == FIRST_ETAG
     assert await _fetch_rows_with_body(session) == 1
 
 
 async def test_not_modified_closes_the_task_and_creates_no_publication(
-    session: AsyncSession, pipeline: Pipeline, source: Source
+    session: AsyncSession, poll: Callable[[], Awaitable[None]]
 ) -> None:
     """Публикация с пустым content_sha256 закрыла бы адрес навсегда: upsert умеет
     только DO NOTHING."""
-    await _poll(pipeline, session, source)
-    await _poll(pipeline, session, source)
+    await poll()
+    await poll()
 
     tasks = await _collect_tasks(session)
     assert len(tasks) == 2, "второй обход не поставлен или слился с первым"
@@ -248,12 +284,22 @@ async def test_not_modified_closes_the_task_and_creates_no_publication(
     assert len(publications) == 3
     assert [p for p in publications if p.outcome == Outcome.NOT_MODIFIED] == []
 
+    # Наблюдение за ОБХОДОМ пишется и по «нового нет» — базовая линия из одних
+    # удачных обходов есть систематическая ошибка выжившего. Тела у него нет, и
+    # ссылки не считались вовсе: `None` здесь означает «до подсчёта не дошли», а
+    # ноль означал бы «листинг не дал ни одной ссылки» — совсем другое
+    # состояние источника.
+    observations = await _observations(session)
+    assert [row.outcome for row in observations] == ["accepted", "not_modified"]
+    assert observations[-1].content_sha256 is None
+    assert observations[-1].links_found is None
+
 
 async def test_not_modified_updates_the_response_time_but_not_the_accepted_time(
-    session: AsyncSession, pipeline: Pipeline, source: Source
+    session: AsyncSession, poll: Callable[[], Awaitable[None]], source: Source
 ) -> None:
     """Р8 дословно: 304 — не отказ, но и не принятая публикация."""
-    await _poll(pipeline, session, source)
+    await poll()
     await session.refresh(source)
     responded_before = source.last_response_at
     accepted_before = source.last_accepted_at
@@ -261,7 +307,7 @@ async def test_not_modified_updates_the_response_time_but_not_the_accepted_time(
         "первый обход не записал здоровья вовсе — сравнивать не с чем"
     )
 
-    await _poll(pipeline, session, source)
+    await poll()
     await session.refresh(source)
 
     assert source.last_response_at is not None and source.last_response_at > responded_before, (
@@ -274,9 +320,7 @@ async def test_not_modified_updates_the_response_time_but_not_the_accepted_time(
 
 
 async def test_validators_are_written_only_after_the_listing_is_fully_collected(
-    session: AsyncSession,
-    pipeline: Pipeline,
-    source: Source,
+    poll: Callable[[], Awaitable[None]],
     captured_statements: list[str],
 ) -> None:
     """Порядок записей в одной транзакции: задачи FETCH_PAGE, затем http_validator.
@@ -285,7 +329,7 @@ async def test_validators_are_written_only_after_the_listing_is_fully_collected(
     прохода в безвозвратную потерю хвоста листинга: следующий опрос ушёл бы с
     условными заголовками, получил 304 и не стал бы разбирать ленту вовсе.
     """
-    await _poll(pipeline, session, source)
+    await poll()
 
     task_inserts = [i for i, sql in enumerate(captured_statements) if _is_task_insert(sql)]
     validator_inserts = [
@@ -345,7 +389,7 @@ async def test_a_crash_after_the_listing_was_collected_leaves_no_validators_behi
 
 
 async def test_a_response_without_any_validators_stores_no_row(
-    session: AsyncSession, pipeline: Pipeline, source: Source, feed: _ConditionalFeed
+    session: AsyncSession, poll: Callable[[], Awaitable[None]], feed: _ConditionalFeed
 ) -> None:
     """CHECK `ck_http_validator_not_empty` запрещает строку из двух `NULL`,
     поэтому `store(...)` зовётся только когда сервер прислал хоть один
@@ -356,7 +400,7 @@ async def test_a_response_without_any_validators_stores_no_row(
     feed.etag = None
     feed.last_modified = None
 
-    await _poll(pipeline, session, source)
+    await poll()
 
     tasks = await _collect_tasks(session)
     assert tasks[-1].status == TaskStatus.DONE, (
@@ -370,21 +414,21 @@ async def test_a_response_without_any_validators_stores_no_row(
 
 async def test_changing_the_entry_point_url_starts_without_validators(
     session: AsyncSession,
-    pipeline: Pipeline,
+    poll: Callable[[], Awaitable[None]],
     source: Source,
     recorded_requests: list[httpx.Request],
 ) -> None:
     """Ключ — адрес, поэтому правила «сбрось валидаторы при смене входа» нет
     вовсе: его невозможно забыть исполнить."""
-    await _poll(pipeline, session, source)
-    await _poll(pipeline, session, source)
+    await poll()
+    await poll()
     # Первая половина: по СТАРОМУ адресу условные заголовки уходят. Без неё
     # проверка ниже зелена и на конвейере, который их не шлёт никогда.
     assert _conditional_requests_to(recorded_requests, ENTRY_POINT)[-1].headers["if-none-match"]
 
     source.entry_point_url = MOVED_ENTRY_POINT
     await session.flush()
-    await _poll(pipeline, session, source)
+    await poll()
 
     moved = _conditional_requests_to(recorded_requests, MOVED_ENTRY_POINT)
     assert len(moved) == 1, "новый адрес не опрошен вовсе"
@@ -398,7 +442,7 @@ async def test_changing_the_entry_point_url_starts_without_validators(
 
 
 async def test_a_server_that_rotates_etags_is_visible_in_the_journal(
-    session: AsyncSession, pipeline: Pipeline, source: Source, feed: _ConditionalFeed
+    session: AsyncSession, poll: Callable[[], Awaitable[None]], feed: _ConditionalFeed
 ) -> None:
     """Разный ETag на одинаковое содержимое мы видим и меряем, но не лечим
     догадкой: подмена исхода стоила бы разбора листинга.
@@ -406,12 +450,12 @@ async def test_a_server_that_rotates_etags_is_visible_in_the_journal(
     `decisions` берётся запросом: без этого в теле стояло бы неопределённое
     имя и тест падал бы `NameError` независимо от реализации — то есть был бы
     не строгим, а неработающим."""
-    await _poll(pipeline, session, source)
+    await poll()
     # Тело ТО ЖЕ, `ETag` другой, и на условный запрос сервер отвечает полным
     # ответом — ровно поведение источника, крутящего валидатор впустую.
     feed.honours_conditional = False
     feed.etag = SECOND_ETAG
-    await _poll(pipeline, session, source)
+    await poll()
 
     decisions = await _decisions_at_stage(session, PipelineStage.COLLECT)
     assert decisions[-1].details["content_unchanged"] is True
@@ -425,13 +469,13 @@ async def test_a_server_that_rotates_etags_is_visible_in_the_journal(
 
 
 async def test_not_modified_stays_out_of_the_download_metric_denominator(
-    session: AsyncSession, pipeline: Pipeline, source: Source
+    session: AsyncSession, poll: Callable[[], Awaitable[None]]
 ) -> None:
     """Опрос точки входа — стадия сбора списка; метрика считается по стадии
     загрузки страницы (Р8/Р9). Иначе получилась бы та же ловушка, что с
     robots.txt: чем лучше работают условные запросы, тем хуже метрика."""
-    await _poll(pipeline, session, source)
-    await _poll(pipeline, session, source)
+    await poll()
+    await poll()
 
     rows = await session.execute(
         select(Decision).where(Decision.outcome == Outcome.NOT_MODIFIED).order_by(Decision.id)
