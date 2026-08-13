@@ -206,13 +206,39 @@ class ReachableSubsetRepository:
         return found.scalar_one_or_none()
 
     async def members(self, label: str) -> list[ReachableSubsetMember]:
-        """Все члены снимка — достижимые первыми, затем по адресу точки входа.
-        Порядок задан полностью: две выдачи одного снимка обязаны выглядеть
-        одинаково, иначе их нельзя сравнить глазами."""
+        """Все члены снимка в ТОМ ЖЕ порядке, в каком их отдаёт эндпоинт
+        `GET /sources/reachable-subset/{label}`: достижимые первыми, затем по
+        ИМЕНИ ИСТОЧНИКА, затем по его идентификатору.
+
+        ПОРЯДОК ОБЯЗАН СОВПАДАТЬ С ЭНДПОИНТОМ, и это не вкус. Р10 требует
+        сверять два носителя состава подмножества — снимок в базе и выписку для
+        человека — СРАВНЕНИЕМ, командой, а не глазами (это делает задача 13).
+        Два чтения одного снимка, расходящиеся порядком, делают такую сверку
+        либо ложноположительной, либо ложноотрицательной. Померено на именах
+        «Аврора» и «Ярость», размещённых на хостах в обратном алфавитном
+        порядке: сортировка по адресу точки входа и сортировка по имени дают
+        противоположные последовательности.
+
+        Третий ключ (`source_id`) обязателен: имена источников не уникальны, и
+        без него порядок «почти полон» — то есть не определён ровно там, где
+        сверка и сломается. Сторож совпадения двух чтений —
+        `tests/test_api.py::test_both_readings_of_a_snapshot_agree_on_the_order`.
+
+        МЕТОД СУЩЕСТВУЕТ ДЛЯ ВНЕШНИХ ПОТРЕБИТЕЛЕЙ (он объявлен в интерфейсах
+        задачи и им пользуется сверка носителей), а не для эндпоинта: эндпоинту
+        нужны имена источников рядом с вердиктом, и он берёт их своим запросом.
+        Отсюда единственное требование к обоим: порядок один. Разъедутся —
+        разъедется сверка, а не выдача.
+        """
         found = await self._session.execute(
             select(ReachableSubsetMember)
             .join(ReachableSubset, ReachableSubset.id == ReachableSubsetMember.subset_id)
+            .join(Source, Source.id == ReachableSubsetMember.source_id)
             .where(ReachableSubset.label == label)
-            .order_by(ReachableSubsetMember.reachable.desc(), ReachableSubsetMember.entry_point_url)
+            .order_by(
+                ReachableSubsetMember.reachable.desc(),
+                Source.name,
+                ReachableSubsetMember.source_id,
+            )
         )
         return list(found.scalars().all())

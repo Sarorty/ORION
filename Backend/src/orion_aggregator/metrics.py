@@ -161,6 +161,36 @@ async def generic_outcome_share(
     `EXTRACT_FAILED` — как и в `refetch_ratio`, пустой знаменатель это
     законный результат запроса, а не исключение и не `None`.
     """
+    return (await generic_outcome_counts(session, since=since, until=until)).share
+
+
+@dataclass(frozen=True, slots=True)
+class GenericOutcomeCounts:
+    """Доля обобщённых исходов ВМЕСТЕ со своими счётчиками.
+
+    Существует потому, что доля без счётчиков непроверяема снаружи: 1.0 на одном
+    решении и 1.0 на восьмистах — разные факты, а по одному отношению их не
+    различить. Второе следствие практическое: потребителю, которому нужны и
+    доля, и счётчики (эндпоинт разбивки по источникам), иначе пришлось бы
+    спрашивать базу ДВАЖДЫ об одном и том же окне — один раз за отношением,
+    второй за числами, из которых оно и получено.
+    """
+
+    generic: int
+    total: int
+    share: float
+
+
+async def generic_outcome_counts(
+    session: AsyncSession, *, since: dt.datetime, until: dt.datetime
+) -> GenericOutcomeCounts:
+    """Числитель, знаменатель и доля обобщённых исходов за окно
+    `[since, until)` — ОДНИМ запросом.
+
+    Разбор смысла величины — в докстринге `generic_outcome_share` выше; она же
+    и есть тонкая обёртка над этой функцией, оставленная потому, что метрика
+    объявлена в интерфейсах задачи 10 отдающей одно число.
+    """
     generic_case = sa.case((Decision.outcome.in_(GENERIC_OUTCOMES), 1))
     stmt = sa.select(
         sa.func.count().label("total"),
@@ -169,9 +199,9 @@ async def generic_outcome_share(
     row = (await session.execute(stmt)).one()
     total = int(row.total)
     generic = int(row.generic)
-    if total == 0:
-        return 0.0
-    return generic / total
+    return GenericOutcomeCounts(
+        generic=generic, total=total, share=generic / total if total else 0.0
+    )
 
 
 async def outcome_breakdown(

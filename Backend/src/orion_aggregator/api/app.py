@@ -56,6 +56,7 @@ from orion_aggregator.metrics import (
     UnknownSubsetError,
     download_success_rate,
     download_success_rate_by_source,
+    generic_outcome_counts,
     generic_outcome_share,
     generic_outcome_share_by_source,
     outcome_breakdown,
@@ -418,18 +419,21 @@ async def generic_outcome_share_breakdown(
     должны сходиться ПРЯМО В ОТВЕТЕ, а не после того, как читатель сложит
     столбец и сходит за общей цифрой во второй эндпоинт. Именно расхождение
     двух опубликованных чисел стоило этапу 0 переписывания критерия приёмки.
+
+    ЗАПРОСОВ К БАЗЕ РОВНО ДВА, И ПРИ `limit` ТОЖЕ ДВА. `overall` берётся у
+    `generic_outcome_counts`, который отдаёт числитель и знаменатель вместе с
+    отношением: раньше здесь стояли три прохода по одному окну — разбивка,
+    отношение и ВТОРАЯ, неурезанная разбивка ради счётчиков. Считать `overall`
+    по урезанной выдаче нельзя: он описывал бы верхушку списка и не сходился бы
+    с общей метрикой, то есть ровно тот дефект, ради устранения которого блок и
+    стоит рядом.
     """
     window_since = since.astimezone(UTC)
     window_until = until.astimezone(UTC)
     rows = await generic_outcome_share_by_source(
         session, since=window_since, until=window_until, limit=limit
     )
-    overall = await generic_outcome_share(session, since=window_since, until=window_until)
-    all_rows = (
-        rows
-        if limit is None
-        else await generic_outcome_share_by_source(session, since=window_since, until=window_until)
-    )
+    overall = await generic_outcome_counts(session, since=window_since, until=window_until)
     return {
         "window": {"since": window_since.isoformat(), "until": window_until.isoformat()},
         "sources": [
@@ -443,15 +447,11 @@ async def generic_outcome_share_breakdown(
             for row in rows
         ],
         "overall": {
-            "share": overall,
+            "share": overall.share,
             "threshold": _GENERIC_OUTCOME_SHARE_THRESHOLD,
-            "meets_threshold": overall <= _GENERIC_OUTCOME_SHARE_THRESHOLD,
-            # Счётчики берутся по ПОЛНОЙ выдаче, а не по обрезанной `limit`:
-            # иначе `overall` описывал бы верхушку списка и не сходился бы с
-            # общей метрикой — то есть ровно тот дефект, ради устранения
-            # которого блок и стоит рядом.
-            "generic": sum(row.generic for row in all_rows),
-            "total": sum(row.total for row in all_rows),
+            "meets_threshold": overall.share <= _GENERIC_OUTCOME_SHARE_THRESHOLD,
+            "generic": overall.generic,
+            "total": overall.total,
         },
     }
 
@@ -526,9 +526,12 @@ async def reachable_subset(
     subset = await repo.get(label)
     if subset is None:
         raise HTTPException(status_code=404, detail=f"снимка с меткой {label!r} в базе нет")
-    # Порядок задан ПОЛНОСТЬЮ (достижимые первыми, затем по имени источника):
-    # две выдачи одного снимка обязаны выглядеть одинаково, иначе их нельзя
-    # сравнить глазами — а сверять оба носителя Р10 требует именно сравнением.
+    # Порядок ТОТ ЖЕ, что у `ReachableSubsetRepository.members`, и полный:
+    # достижимые первыми, затем по имени источника, затем по его
+    # идентификатору (имена не уникальны). Два чтения одного снимка,
+    # расходящиеся порядком, делают сверку носителей (Р10, задача 13) либо
+    # ложноположительной, либо ложноотрицательной — разбор в докстринге
+    # `members`, сторож совпадения — `test_both_readings_of_a_snapshot_agree_on_the_order`.
     members = (
         await session.execute(
             sa.select(
@@ -541,7 +544,11 @@ async def reachable_subset(
             )
             .join(Source, Source.id == ReachableSubsetMember.source_id)
             .where(ReachableSubsetMember.subset_id == subset.id)
-            .order_by(ReachableSubsetMember.reachable.desc(), Source.name)
+            .order_by(
+                ReachableSubsetMember.reachable.desc(),
+                Source.name,
+                ReachableSubsetMember.source_id,
+            )
         )
     ).all()
     return {

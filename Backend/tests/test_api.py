@@ -18,7 +18,9 @@ lifespan-события, а обе зависимости приложения, 
 
 import asyncio
 import socket
+import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -42,6 +44,7 @@ from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal, PipelineStage
 from orion_aggregator.models.fetch import Fetch
+from orion_aggregator.models.reachable_subset import ReachableSubsetRepository
 from orion_aggregator.models.source import Source
 
 pytestmark = pytest.mark.asyncio
@@ -61,20 +64,54 @@ def _override_session(session: AsyncSession):
     return _get
 
 
-@pytest_asyncio.fixture
-async def client(session: AsyncSession, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
-    """`httpx.AsyncClient` поверх `ASGITransport(app=app)`. Переопределения
-    снимаются по завершении теста (`finally`), чтобы одно переопределение не
-    утекло в соседний тест этого модуля — все они используют общий объект
-    `app`."""
+@asynccontextmanager
+async def _client_over(
+    session: AsyncSession, settings: Settings
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Клиент поверх `ASGITransport(app=app)` с подменёнными зависимостями.
+
+    Одно тело на все фикстуры клиента: вторая копия этой обвязки разошлась бы с
+    первой в том, что именно подменено, — и тест ходил бы в базу, которую сам не
+    заполнял. Переопределения снимаются в `finally`, чтобы одно не утекло в
+    соседний тест: объект `app` у всех общий.
+    """
     app.dependency_overrides[get_session] = _override_session(session)
-    app.dependency_overrides[get_app_settings] = _override_settings(Settings(blob_root=tmp_path))
+    app.dependency_overrides[get_app_settings] = _override_settings(settings)
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def client(session: AsyncSession, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    """Клиент БЕЗ настроенной метки подмножества: `reachable_subset_label`
+    остаётся своим умолчанием `None`, то есть запрос без параметра `subset`
+    метрику Р9 не считает."""
+    async with _client_over(session, Settings(blob_root=tmp_path)) as ac:
+        yield ac
+
+
+@pytest_asyncio.fixture
+def client_with_label(session: AsyncSession, tmp_path: Path):
+    """Фабрика клиента, которому метка подмножества задана НАСТРОЙКОЙ.
+
+    Ветка запасной метки — единственный путь, по которому зелёный приёмочный
+    вердикт за весь этап выносится БЕЗ параметра в запросе, и направление
+    возможной ошибки здесь в сторону молчаливой приёмки. Фабрика, а не
+    фикстура-значение: сцены задают разные метки, включая заведомо
+    несуществующую.
+    """
+
+    @asynccontextmanager
+    async def make(label: str) -> AsyncIterator[httpx.AsyncClient]:
+        settings = Settings(blob_root=tmp_path, reachable_subset_label=label)
+        async with _client_over(session, settings) as ac:
+            yield ac
+
+    return make
 
 
 @pytest_asyncio.fixture
@@ -745,3 +782,139 @@ async def test_reachable_subset_endpoint_answers_404_for_an_unknown_label(client
     как «замер сделан, достижимых нет»."""
     response = await client.get("/sources/reachable-subset/нет-такого")
     assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Запасная метка подмножества из настройки — ветка, по которой выносится
+# зелёный приёмочный вердикт БЕЗ параметра в запросе.
+#
+# Направление возможной ошибки здесь в сторону молчаливой приёмки, поэтому
+# сцены поимённо перебирают все три исхода ветки: метка есть в настройке,
+# метка запроса её перекрывает, метка настройки неизвестна.
+# ---------------------------------------------------------------------------
+
+
+async def test_the_subset_label_from_the_settings_is_used_when_the_request_omits_it(
+    client_with_label, session: AsyncSession
+):
+    """Развёрнутый стенд приёмки называет свой снимок ОДИН раз в окружении, а
+    не в каждом запросе. Ответ обязан назвать метку, по которой посчитал, — без
+    неё величина непроверяема (Р9: двое, считая независимо, обязаны получить
+    одно число)."""
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    await create_subset(session, "этап-1", reachable=[inside])
+    await attempts(session, inside, "https://in.example/a", [Outcome.ACCEPTED])
+
+    async with client_with_label("этап-1") as client:
+        body = (await client.get("/metrics/acceptance", params=_WIDE_WINDOW)).json()
+
+    assert body["download_success_rate"]["subset"]["label"] == "этап-1"
+    assert body["download_success_rate"]["value"] == 1.0
+    assert body["download_success_rate"]["meets_threshold"] is True
+    assert "reason" not in body["download_success_rate"]
+
+
+async def test_an_explicit_subset_parameter_beats_the_one_from_the_settings(
+    client_with_label, session: AsyncSession
+):
+    """Параметр запроса ПОБЕЖДАЕТ настройку, и ответ называет победившую метку.
+    Иначе стенд, настроенный на одно подмножество, молча отвечал бы по нему на
+    вопрос о другом — то есть публиковал бы число под чужим именем."""
+    configured = await make_source(session, "https://configured.example/", name="из настройки")
+    asked = await make_source(session, "https://asked.example/", name="из запроса")
+    await create_subset(session, "этап-1", reachable=[configured])
+    await create_subset(session, "этап-1-другой", reachable=[asked])
+    await attempts(session, configured, "https://configured.example/a", [Outcome.ACCEPTED])
+    await attempts(session, asked, "https://asked.example/a", [Outcome.TIMEOUT])
+
+    async with client_with_label("этап-1") as client:
+        body = (
+            await client.get(
+                "/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1-другой"}
+            )
+        ).json()
+
+    assert body["download_success_rate"]["subset"]["label"] == "этап-1-другой"
+    # Числа тоже от запрошенного подмножества, а не от настроенного: совпадение
+    # одной лишь метки прошло бы и при ответе по чужим данным.
+    assert body["download_success_rate"]["value"] == 0.0
+    assert body["download_success_rate"]["meets_threshold"] is False
+
+
+async def test_an_unknown_subset_label_in_the_settings_is_refused_not_zeroed(client_with_label):
+    """Опечатка в ОКРУЖЕНИИ судится так же, как опечатка в запросе: 422, а не
+    нули. Настройка читается из `ORION_REACHABLE_SUBSET_LABEL`, то есть
+    опечатка в ней достижима ровно так же, — а нули читались бы как «ничего не
+    скачали», то есть как факт о системе."""
+    async with client_with_label("нет-такого") as client:
+        response = await client.get("/metrics/acceptance", params=_WIDE_WINDOW)
+
+    assert response.status_code == 422
+
+
+async def test_download_success_rate_exactly_at_the_threshold_meets_it(
+    client, session: AsyncSession
+):
+    """Порог записан как «≥ 0,9»: значение РОВНО 0.9 — сдано, а не провалено.
+
+    Сцена названа по образцу соседней метрики
+    (`test_refetch_ratio_exactly_at_the_threshold_meets_it`): у неё граница
+    подписана именем, у этой была закреплена лишь попутно — и асимметрия
+    читается как недоделка. Подмена `>=` на `>` здесь ложный ОТКАЗ (дешёвый,
+    виден сразу), но объявлять несданным ровно то значение, которое Р9
+    объявляет сданным, — это расхождение кода с критерием приёмки.
+
+    Девять взятых страниц из десяти дают ровно 0.9 в двоичной арифметике без
+    округления; одиннадцатая, невзятая, уводит долю ниже порога — так сцена
+    различает обе стороны сравнения, а не одну.
+    """
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    await create_subset(session, "этап-1", reachable=[inside])
+    for n in range(9):
+        await attempts(session, inside, f"https://in.example/{n}", [Outcome.ACCEPTED])
+    await attempts(session, inside, "https://in.example/paid", [Outcome.PAYWALL])
+
+    body = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+    assert body["download_success_rate"]["value"] == 0.9
+    assert body["download_success_rate"]["threshold"] == 0.9
+    assert body["download_success_rate"]["meets_threshold"] is True
+
+    await attempts(session, inside, "https://in.example/gone", [Outcome.PAGE_NOT_FOUND])
+    below = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+    assert below["download_success_rate"]["value"] < 0.9
+    assert below["download_success_rate"]["meets_threshold"] is False
+
+
+async def test_both_readings_of_a_snapshot_agree_on_the_order(client, session: AsyncSession):
+    """Два чтения одного снимка — репозиторий и эндпоинт — обязаны дать ОДНУ
+    последовательность.
+
+    Р10 требует сверять два носителя состава подмножества командой, а не
+    глазами (это делает задача 13), и расхождение порядков сделает сверку либо
+    ложноположительной, либо ложноотрицательной.
+
+    Имена намеренно расставлены ПРОТИВ адресов: «Аврора» живёт на `z.example`,
+    «Ярость» — на `a.example`. Сортировка по адресу точки входа и сортировка по
+    имени дают на этих данных противоположные последовательности, поэтому
+    совпадение двух чтений здесь — факт, а не совпадение по построению.
+    """
+    aurora = await make_source(session, "https://z.example/", name="Аврора")
+    fury = await make_source(session, "https://a.example/", name="Ярость")
+    excluded = await make_source(session, "https://m.example/", name="Бездна")
+    await create_subset(session, "этап-1", reachable=[aurora, fury], unreachable=[excluded])
+
+    from_repository = [
+        m.source_id for m in await ReachableSubsetRepository(session).members("этап-1")
+    ]
+    body = (await client.get("/sources/reachable-subset/этап-1")).json()
+    from_endpoint = [uuid.UUID(m["source_id"]) for m in body["members"]]
+
+    assert from_repository == from_endpoint
+    # И порядок именно тот, что обещан обоими докстрингами: достижимые первыми,
+    # затем по имени. Утверждение поимённое — совпадение двух чтений само по
+    # себе прошло бы и при двух ОДИНАКОВО неверных порядках.
+    assert [m["name"] for m in body["members"]] == ["Аврора", "Ярость", "Бездна"]
