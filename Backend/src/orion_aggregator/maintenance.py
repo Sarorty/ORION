@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -60,6 +61,26 @@ _Done = TypeVar("_Done")
 обёртка, дающая ему собственную транзакцию, одна на всех."""
 
 
+class ScheduledCrawl(Protocol):
+    """Ровно та часть `scheduler.ScheduledCrawl`, которой пользуется такт
+    обслуживания: БЫЛ ЛИ ОБХОД ПОСТАВЛЕН.
+
+    Раньше здесь стоял `object`, и `MaintenanceReport.scheduled` считал длину
+    списка — то есть отчитывался о поставленных обходах числом ОТОБРАННЫХ
+    источников. Числа расходятся ровно там, где это важнее всего: второй такт
+    по источнику с уже живой задачей обхода отбирает его снова (срок
+    продвигается всегда — иначе источник с зависшим обходом крутился бы в
+    выдаче каждый тик), но НЕ ставит ничего, и отчёт называл это единицей.
+    Отчёт обслуживания не имеет права называть работу, которой нет, — по нему
+    судят, идёт ли обход реестра.
+
+    Читается ОДНО поле, а не весь `ScheduledCrawl`: `crawl_id` и `overdue_s` —
+    знание планировщика, такту обслуживания оно не принадлежит."""
+
+    @property
+    def task_id(self) -> uuid.UUID | None: ...
+
+
 class CrawlScheduler(Protocol):
     """Планировщик обхода (`scheduler.CrawlScheduler`). Здесь объявлена ровно
     та его часть, которой пользуется такт обслуживания, — протоколом, а не
@@ -72,7 +93,7 @@ class CrawlScheduler(Protocol):
 
     async def schedule_due(
         self, session: AsyncSession, *, now: datetime, limit: int
-    ) -> Sequence[object]: ...
+    ) -> Sequence[ScheduledCrawl]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +113,10 @@ class MaintenanceReport:
     requeued: int
     dead: int
     scheduled: int
+    """Сколько задач обхода такт ПОСТАВИЛ — не сколько источников отобрал.
+    Отобранный источник, чья постановка пропущена по Р4 (живая задача обхода
+    уже стоит), сюда не входит: его срок продвинут, но новой работы в очереди
+    не появилось. См. протокол `ScheduledCrawl` выше."""
 
 
 class Maintenance:
@@ -274,11 +299,12 @@ class Maintenance:
         интервал), а упавшая постановка обязана откатить продвижение срока, но
         не должна ни ронять воркера, ни отменять работу соседних дел такта.
 
-        Возвращается ЧИСЛО ОТОБРАННЫХ источников, включая те, чья постановка
-        пропущена по Р4 (живая задача уже стоит): и в том, и в другом случае
-        источник взят этим тактом и его срок продвинут, а различает эти два
-        случая `ScheduledCrawl.task_id` — знание планировщика, которое такту
-        обслуживания не принадлежит (у него на руках `Sequence[object]`).
+        Возвращается число ПОСТАВЛЕННЫХ задач обхода, а не отобранных
+        источников: источник, чью постановку пропустил Р4 (живая задача обхода
+        уже стоит), отобран и его срок продвинут, но работы в очереди от этого
+        не прибавилось, и называть это поставленным обходом значит врать
+        отчёту, по которому судят, идёт ли обход реестра. Разбор — в докстринге
+        протокола `ScheduledCrawl`.
 
         `now` ЗДЕСЬ ОСТАЁТСЯ ЧАСАМИ ПРОЦЕССА, и это названный, а не
         просмотренный путь. Он той же природы, что вылеченный дефект срока
@@ -300,4 +326,4 @@ class Maintenance:
         scheduled = await self._scheduler.schedule_due(
             session, now=datetime.now(UTC), limit=self.settings.scheduler_batch_size
         )
-        return len(scheduled)
+        return sum(1 for crawl in scheduled if crawl.task_id is not None)

@@ -26,20 +26,26 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
+from pydantic import PostgresDsn
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from orion_aggregator.config import Settings
+from orion_aggregator import pipeline as pipeline_module
+from orion_aggregator import scheduler as scheduler_module
+from orion_aggregator import worker
+from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.source_state import SourceState, SourceType
 from orion_aggregator.journal import DecisionJournal
 from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.models.source import Source
 from orion_aggregator.queue.postgres import PostgresTaskQueue
-from orion_aggregator.queue.protocol import TaskKind, TaskSpec
+from orion_aggregator.queue.protocol import TaskKind, TaskSpec, TaskStatus
 from orion_aggregator.scheduler import CrawlScheduler
 
 pytestmark = pytest.mark.asyncio
@@ -235,8 +241,15 @@ class _Decision:
 
 
 class _SchedulerProbe:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, independent: Any) -> None:
         self._session = session
+        self.independent = independent
+        """Проба ПАКЕТА, на своём соединении. Берётся отсюда, а не пишется
+        заново: у неё уже есть вопросы про партиции журнала и про статусы
+        задач, а третья копия арифметики имени партиции разъехалась бы с
+        обеими. Ею спрашивают ровно то, что обязано быть ЗАКОММИЧЕНО чужой
+        транзакцией, — местная проба на такой вопрос отвечать не умеет и не
+        должна."""
 
     async def count_tasks(self, *, kind: TaskKind) -> int:
         result = await self._session.execute(
@@ -281,8 +294,47 @@ class _SchedulerProbe:
 
 
 @pytest.fixture
-def db_probe(session: AsyncSession) -> _SchedulerProbe:
-    return _SchedulerProbe(session)
+def db_probe(session: AsyncSession, db_probe: Any) -> _SchedulerProbe:
+    """Местная проба поверх пробы пакета: второй аргумент — та самая
+    `conftest._DbProbe`, которую это имя закрывает собой (переопределение
+    фикстуры вправе попросить закрытую им же фикстуру уровнем выше)."""
+    return _SchedulerProbe(session, independent=db_probe)
+
+
+_LOCK_WAIT_CEILING_S = 2
+"""Потолок ОЖИДАНИЯ БЛОКИРОВКИ в тесте гонки, серверный.
+
+Исправный планировщик не ждёт никогда: `SKIP LOCKED` уводит второго без
+источника, а не ставит его в очередь за первым. Поэтому любое ожидание здесь
+есть сам предмет проверки — и оно обязано КОНЧАТЬСЯ. Без потолка сцена не
+имела ни одной формы отказа, кроме зависания: три разные поломки атомарности
+краснели только по потолку в 30 секунд, а сниматься приходилось teardown'у на
+подвисшем соединении — прогон файла однажды не уложился и в десять минут.
+Секунды хватает с запасом, две взяты на загруженную машину."""
+
+
+async def _schedule_without_waiting(
+    scheduler: CrawlScheduler, session: AsyncSession, now: datetime
+) -> list[Any]:
+    """Планирование, которому запрещено ЖДАТЬ чужую блокировку.
+
+    `lock_timeout` — серверный, и это существенно: `asyncio.wait_for` снаружи
+    оборвал бы ожидание в Python, оставив запрос висеть в базе, а соединение —
+    непригодным для отката; потолок на стороне сервера снимает сам запрос, и
+    сессия остаётся живой для teardown.
+
+    Ожидание превращается в ВНЯТНОЕ утверждение, а не в чужую ошибку драйвера:
+    «планировщик ждал» и есть диагноз, ради которого сцена существует.
+    """
+    await session.execute(sa.text(f"SET LOCAL lock_timeout = '{_LOCK_WAIT_CEILING_S}s'"))
+    try:
+        return await scheduler.schedule_due(session, now=now, limit=10)
+    except DBAPIError as waited:
+        pytest.fail(
+            f"планировщик ЖДАЛ чужой блокировки дольше {_LOCK_WAIT_CEILING_S} с вместо того, "
+            "чтобы уйти без источника: право на постановку разыгрывается не одним оператором "
+            f"под FOR UPDATE SKIP LOCKED ({type(waited.orig).__name__})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -367,8 +419,8 @@ async def test_two_schedulers_do_not_enqueue_the_same_source_twice(
     await make_source(next_crawl_at=datetime.now(UTC) - timedelta(seconds=1))
     now = datetime.now(UTC)
     results = await asyncio.gather(
-        scheduler_factory(left_session).schedule_due(left_session, now=now, limit=10),
-        scheduler_factory(right_session).schedule_due(right_session, now=now, limit=10),
+        _schedule_without_waiting(scheduler_factory(left_session), left_session, now),
+        _schedule_without_waiting(scheduler_factory(right_session), right_session, now),
     )
     await left_session.commit()
     await right_session.commit()
@@ -502,6 +554,133 @@ async def test_the_maintenance_tick_schedules_the_crawl_and_reports_it(
     report = await maintenance.run_due(force=True)
     assert report.scheduled == 1
     assert await db_probe.count_tasks(kind=TaskKind.COLLECT_LIST) == 1
+
+
+async def test_the_maintenance_tick_reports_the_crawls_it_placed_not_the_sources_it_took(
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    scheduler_factory: Callable[..., CrawlScheduler],
+    scheduler_settings: Settings,
+    config_snapshot_id: int,
+    make_source: Callable[..., Awaitable[Source]],
+    db_probe: _SchedulerProbe,
+) -> None:
+    """Отчёт обслуживания не имеет права называть работу, которой нет.
+
+    Источник с уже живой задачей обхода отбирается КАЖДЫМ тактом (срок
+    продвигается всегда — иначе источник с зависшим обходом крутился бы в
+    выдаче), но задачи от этого не прибавляется: Р4 постановку пропускает. Пока
+    `scheduled` считал длину списка, второй такт отчитывался единицей при нуле
+    новых задач — то есть по отчёту обход реестра шёл бы и тогда, когда он
+    стоит."""
+    source = await make_source(next_crawl_at=datetime.now(UTC) - timedelta(seconds=1))
+    maintenance = Maintenance(
+        session_factory,
+        lambda bound: PostgresTaskQueue(bound, scheduler_settings),
+        scheduler_factory(),
+        config_snapshot_id,
+        scheduler_settings,
+    )
+    assert (await maintenance.run_due(force=True)).scheduled == 1
+
+    # Срок возвращается в прошлое — так выглядит источник, чей обход завис:
+    # такт снова обязан его отобрать, а поставить — нечего.
+    await session.execute(
+        sa.update(Source).where(Source.id == source.id).values(next_crawl_at=datetime.now(UTC))
+    )
+    await session.commit()
+    assert (await maintenance.run_due(force=True)).scheduled == 0
+    assert await db_probe.count_tasks(kind=TaskKind.COLLECT_LIST) == 1
+
+
+async def test_a_failed_scheduler_tick_neither_kills_the_worker_nor_erases_its_neighbours(
+    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    scheduler_with_broken_queue: CrawlScheduler,
+    scheduler_settings: Settings,
+    config_snapshot_id: int,
+    make_source: Callable[..., Awaitable[Source]],
+    expired_tasks: list[Any],
+    db_probe: _SchedulerProbe,
+) -> None:
+    """У планировщика СВОЯ транзакция и СВОЙ перехват — как у трёх соседей по
+    такту.
+
+    Сцена ставит все четыре утверждения разом, потому что порознь они ничего не
+    стоят: партиция журнала снесена (её обязан создать этот же такт), две
+    аренды истекли (их обязан вернуть этот же такт), постановка обхода падает.
+
+    Обслуживание не должно быть способом убить обработку — воркер жив. Дела
+    такта не должны быть связаны судьбой — партиция создана и аренды возвращены
+    ЗАКОММИЧЕННО, при том что соседнее дело откатилось. И собственный откат
+    обязан быть полным: продвинутый срок обхода не пережил упавшую постановку
+    ни на микросекунду, иначе источник замолчал бы на целый интервал.
+    """
+    source = await make_source(next_crawl_at=datetime.now(UTC) - timedelta(seconds=1))
+    before = source.next_crawl_at
+    await db_probe.independent.drop_partition()
+
+    maintenance = Maintenance(
+        session_factory,
+        lambda bound: PostgresTaskQueue(bound, scheduler_settings),
+        scheduler_with_broken_queue,
+        config_snapshot_id,
+        scheduler_settings,
+    )
+    report = await maintenance.run_due(force=True)
+
+    assert report.scheduled == 0
+    assert report.partitions_ensured_for is not None
+    assert report.requeued == len(expired_tasks) == 2
+    assert await db_probe.independent.partition_exists()
+    assert await db_probe.independent.count_tasks(status=TaskStatus.READY) == 2
+    await session.refresh(source)
+    assert source.next_crawl_at == before
+    assert await db_probe.count_tasks(kind=TaskKind.COLLECT_LIST) == 0
+
+
+async def test_the_production_worker_crawls_a_due_source_without_a_single_manual_enqueue(
+    monkeypatch: pytest.MonkeyPatch,
+    database_url: str,
+    tmp_path: Path,
+    make_source: Callable[..., Awaitable[Source]],
+    db_probe: _SchedulerProbe,
+) -> None:
+    """Воркер собирается ПРОД-ПУТЁМ — через `worker.main`, а не тестовой
+    фабрикой, повторяющей ту же сборку рядом.
+
+    Сборка и есть предмет проверки: `Maintenance` принимает планировщика
+    параметром, и `None` на его месте — законное значение, от которого всё
+    остальное продолжает работать. Ровно так этап 0 и жил: отбор просроченных
+    источников не звала ни одна строка рабочего кода, и заметили это только при
+    разборе аудита. Тестовая фабрика воркера здесь бесполезна по построению —
+    она повторяет сборку, а не берёт её, и `None` в проде оставила бы
+    незамеченным.
+
+    Подменяются РОВНО настройки (адрес базы и каталог копий); ни один объект
+    сборки не подставляется. Кругов ноль: такт обслуживания делается ПЕРЕД
+    первым кругом и принудительно, а проверяется здесь именно он — задача
+    обхода, появившаяся из расписания, а не из чужой постановки. В сеть при
+    этом никто не ходит: круг, который её выполнил бы, не начинается.
+    """
+    await make_source(next_crawl_at=datetime.now(UTC) - timedelta(seconds=1))
+    settings = get_settings().model_copy(
+        update={"database_url": PostgresDsn(database_url), "blob_root": tmp_path}
+    )
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+
+    assert await worker.main(["--rounds", "0"]) == 0
+    assert await db_probe.count_tasks(kind=TaskKind.COLLECT_LIST) == 1
+
+
+async def test_the_scheduler_and_the_pipeline_stamp_the_same_source_rules_version() -> None:
+    """Версия правил разбора источника записана в журнал ДВУМЯ модулями, и
+    копии две. Пока механизма правил разбора нет, обе равны 1 — но равенство
+    закрепляется прогоном, а не комментарием: раз копии две, разъедутся они
+    молча, и разъедутся в записях журнала, по которому считаются приёмочные
+    метрики. То же правило уже применено к порогу попыток и к формуле растущей
+    задержки, у которых копии живут в Python и в SQL."""
+    assert scheduler_module._SOURCE_RULES_VERSION == pipeline_module._SOURCE_RULES_VERSION
 
 
 async def test_the_scheduler_tick_has_its_own_throttle_and_its_own_batch_size(
