@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from pipeline.conftest import drain
 
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
 from orion_aggregator.health import HEALTH_EFFECT, RESPONDED, health_effect
@@ -232,7 +233,13 @@ async def test_next_crawl_at_is_pushed_forward_by_a_failure_but_never_backwards(
     источник получал 57 штурмов за проход.
 
     Две половины обязательны: без первой утверждение `>=` выполняется и при
-    полностью не работающем штрафе."""
+    полностью не работающем штрафе.
+
+    Дальний срок взят заведомо за потолком штрафа (семь суток), а не «через
+    сутки», как в первой редакции: штраф меряется теперь ИНТЕРВАЛОМ ОБХОДА
+    источника, у которого умолчание — сутки, поэтому вторая неудача честно
+    уносит срок на двое суток вперёд, и прежнее «через сутки» проверяло бы не
+    «штраф не двигает назад», а «штраф меньше суток»."""
     near = datetime.now(UTC) + timedelta(seconds=1)
     source.next_crawl_at = near
     await session.flush()
@@ -240,7 +247,7 @@ async def test_next_crawl_at_is_pushed_forward_by_a_failure_but_never_backwards(
     await session.refresh(source)
     assert source.next_crawl_at > near
 
-    far = datetime.now(UTC) + timedelta(days=1)
+    far = datetime.now(UTC) + timedelta(days=30)
     source.next_crawl_at = far
     await session.flush()
     await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
@@ -273,3 +280,168 @@ async def test_health_is_written_for_every_task_outcome(session, source, health,
     assert (source.last_response_at is not None) is effect.responded
     assert (source.last_accepted_at is not None) is effect.accepted
     assert source.consecutive_failures == (8 if effect.counts_as_failure else 0)
+
+
+_NO_RESPONSE_IN_FETCH_FAILED: frozenset[Outcome] = frozenset(
+    {
+        Outcome.SOURCE_UNREACHABLE,  # соединения не было вовсе
+        Outcome.TIMEOUT,  # ответа не дождались
+        Outcome.ROBOTS_DISALLOWED,  # мы туда не ходили: запрет читается ДО запроса (Р7)
+    }
+)
+"""Исключения из правила Р6, выписанные ЗДЕСЬ и поимённо — независимо от
+`HEALTH_EFFECT`. В этом весь смысл: тест ниже сверяет два списка, составленных
+порознь, и потому краснеет от переворота ЛЮБОЙ клетки столбца «ответил», а не
+только тех семи, что названы в фиксированных утверждениях выше."""
+
+
+def test_every_cell_of_the_responded_column_is_named_by_the_rule():
+    """Правило Р6 про «ответил» выведено здесь заново, а не пересказано из
+    таблицы: группы «материал взят», «материал оказался не тем» и «извлечь не
+    удалось» входят в `RESPONDED` ЦЕЛИКОМ (ответ был всегда, иначе извлекать
+    было бы не из чего), группа «взять не удалось» — с тремя поимённо
+    названными исключениями.
+
+    Зачем ещё один сторож рядом с `test_a_response_is_not_the_same_thing_as_a_success`.
+    Тот проверяет пять клеток из двадцати четырёх; переворот бита у любого из
+    остальных семнадцати — включая `unknown_failure`, вокруг которого шёл
+    отдельный спор, — не ловился ничем. Здесь несущими становятся все двадцать
+    четыре, и это НЕ тавтология: расхождение двух независимо составленных
+    списков означает, что неверен один из них, и разбираться придётся, какой.
+    """
+    expected = frozenset(
+        outcome
+        for outcome in Outcome
+        if group_of(outcome) is not OutcomeGroup.FETCH_FAILED
+        or outcome not in _NO_RESPONSE_IN_FETCH_FAILED
+    )
+    assert RESPONDED == expected
+
+
+async def test_a_successful_crawl_through_the_pipeline_moves_the_health_of_the_source(
+    pipeline, session, source, seeded_crawl, db_probe
+):
+    """СЦЕНА ПРОД-ПУТИ, и без неё вся задача воспроизводима молча.
+
+    Три теста здоровья, идущие через конвейер, утверждали ОТСУТСТВИЕ записи
+    (`is None`, `count == 0`), а остальные звали `SourceHealth` напрямую из
+    теста. Такой набор зелен и при полностью снятой врезке: измерено — три
+    мутации по одной строке каждая (`after_crawl` в `_record_crawl`,
+    `after_task` внутри `after_crawl`, `after_task` в `_process_fetch_page`)
+    порознь и вместе давали 624 passed при `last_response_at = None` после
+    десяти обходов и трёх принятых страниц. То есть состояние «поля здоровья не
+    пишет ни одна строка рабочего кода», ради выхода из которого написана вся
+    задача, возвращалось незаметно.
+
+    Проверяются обе половины: `last_response_at` двигает загрузка листинга,
+    `last_accepted_at` — принятая ПУБЛИКАЦИЯ, то есть страничная задача. Первое
+    без второго зелено при мёртвой врезке в `_process_fetch_page`.
+    """
+    await drain(pipeline, session)
+
+    await session.refresh(source)
+    assert source.last_response_at is not None
+    assert source.last_accepted_at is not None
+    assert source.consecutive_failures == 0
+    assert await db_probe.count_observations(source.id) == 1
+
+
+async def test_a_failing_page_task_through_the_pipeline_grows_the_failure_counter(
+    pipeline, session, source, missing_pages_crawl, db_probe
+):
+    """Вторая половина прод-пути: здоровье пишется по исходу КАЖДОЙ задачи, а
+    не только обхода. Листинг здесь цел и принят, а все три его страницы
+    отвечают 404 — то есть `last_response_at` двигается, а счётчик неудач
+    растёт СТРАНИЧНЫМИ задачами.
+
+    Заодно это та самая сцена, на которой видно расхождение двух счётчиков:
+    `consecutive_failures = 3` при `failure_ratio = 0.0`, потому что доля
+    считается по обходам, а обход был ровно один и он удался. Оба числа верны,
+    и порог, поставленный этапом 8 на оба сразу, будет судить о разном.
+    """
+    await drain(pipeline, session)
+
+    await session.refresh(source)
+    assert source.consecutive_failures == 3
+    assert source.last_response_at is not None
+    assert source.last_accepted_at is None
+    assert source.failure_ratio == pytest.approx(0.0)
+
+
+async def test_the_failure_ratio_counts_crawls_and_not_the_attempts_they_took(
+    session, source, health, make_crawls
+):
+    """Доля неудач считается по ОБХОДАМ, а не по строкам наблюдения.
+
+    Строка пишется на КАЖДУЮ ПОПЫТКУ, а неудачная задача обхода повторяется до
+    исчерпания попыток: один недоступный обход оставляет пять строк с одним и
+    тем же `crawl_id`. Девять удачных обходов плюс один недоступный дают 14
+    строк — и доля, посчитанная по строкам, выходит 0.357 вместо честной 0.100,
+    завышение в 3.6 раза. Порог этапа 8, поставленный на такое число,
+    срабатывал бы от НАСТОЙЧИВОСТИ ОЧЕРЕДИ, а не от поведения источника: один
+    сбойный обход съедал бы 10% окна калибровки, удачный — 2%.
+
+    Размер окна проверяется рядом и обязателен: доля 0.100 выходит и из «одна
+    неудача на десять обходов», и из «пять неудач на пятьдесят», а вошло в неё
+    ровно десять обходов.
+    """
+    await make_crawls(source, successes=9, failures=1, attempts_per_failure=5)
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(0.1)
+    assert source.failure_ratio_window_n == 10
+
+
+async def test_a_crawl_that_succeeded_on_a_retry_is_a_successful_crawl(
+    session, source, health, make_crawls
+):
+    """За обход отвечает ПОСЛЕДНЯЯ его попытка, а не любая. Обход, удавшийся с
+    третьего раза, — удачный обход; засчитав его в неудачи, мы объявили бы
+    провалом источника ровно тот случай, ради которого существует механизм
+    повторов, и доля неудач мерила бы качество нашей сети."""
+    await make_crawls(source, successes=0, failures=0, retried_successes=1)
+    await session.refresh(source)
+    assert source.failure_ratio == pytest.approx(0.0)
+    assert source.failure_ratio_window_n == 1
+
+
+async def test_the_penalty_moves_the_date_the_scheduler_itself_assigned(
+    session, source, health, schedule_crawl
+):
+    """Штраф проверяется от срока, назначенного ПЛАНИРОВЩИКОМ, а не
+    выставленного руками, — и только так он вообще проверяется.
+
+    Прежняя сцена ставила срок «сейчас + 1 с» — состояния, которого планировщик
+    после постановки обхода не создаёт никогда, — и потому была зелена при
+    штрафе, не двигающем срок ВООБЩЕ. Измерено на боевых настройках: абсолютный
+    штраф (потолок 21 600 с) против срока планировщика (`сейчас +
+    crawl_interval_s`, умолчание 86 400 с) давал сдвиг 0.0 с на всех десяти
+    неудачах подряд.
+
+    Первая неудача расписание не меняет намеренно: одна сетевая ошибка не повод
+    трогать график. Со второй штраф удваивается, и к третьей срок уезжает более
+    чем на сутки дальше назначенного.
+    """
+    await schedule_crawl()
+    await session.refresh(source)
+    planned = source.next_crawl_at
+
+    for _ in range(3):
+        await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await session.refresh(source)
+    assert source.next_crawl_at > planned + timedelta(days=1)
+
+
+async def test_the_penalty_stops_at_its_ceiling_instead_of_growing_forever(
+    session, source, health, schedule_crawl
+):
+    """Вторая половина штрафа: он ограничен сверху. Без потолка удвоение на
+    сотне неудач подряд уносит срок за пределы разумного (и за пределы
+    `timestamptz` — на тысяче), то есть источник, недоступный неделю, не
+    вернулся бы в обход никогда. С потолком он опрашивается раз в семь суток —
+    редко, но обход продолжается, а решение о его судьбе принимает этап 8, не
+    арифметика штрафа."""
+    await schedule_crawl()
+    for _ in range(30):
+        await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await session.refresh(source)
+    assert source.next_crawl_at < datetime.now(UTC) + timedelta(days=8)

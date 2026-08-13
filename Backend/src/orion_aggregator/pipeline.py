@@ -116,6 +116,43 @@ _MAX_ERROR_CHARS = 300
 нечитаемым, не добавляя к диагнозу ничего сверх типа исключения и первой
 строки сообщения."""
 
+_SKIP_JOURNAL_OUTCOME: Mapping[SkipReason, Outcome | None] = MappingProxyType(
+    {
+        # Ссылки нет или она не нормализуется — материал ПОТЕРЯН, идти по нему
+        # некуда, и записать это обязаны мы. Исход обобщённый, и это СОЗНАТЕЛЬНОЕ
+        # ИСКЛЮЧЕНИЕ из принципа «у пропуска есть имя — значит исход не
+        # обобщённый»: собственного исхода в словаре у этих двух состояний нет,
+        # а называть их `unknown_failure` — отдельное решение ревью этапа 0,
+        # закреплённое сторожем
+        # `test_links_that_did_not_normalize_are_journaled_as_our_own_failure`.
+        # НЕ «дочинять» это до именного исхода мимоходом: сначала исход в
+        # словаре, потом здесь.
+        SkipReason.NO_LINK: Outcome.UNKNOWN_FAILURE,
+        SkipReason.LINK_NOT_NORMALIZED: Outcome.UNKNOWN_FAILURE,
+        # Дата ЕСТЬ, и разобрать её мы не смогли — наш провал разбора, и у него
+        # есть собственное имя в словаре исходов. Обобщённым он быть не должен:
+        # доля обобщённых исходов заведена ровно для «не умеем назвать», а это
+        # мы назвать умеем.
+        SkipReason.DATE_NOT_PARSED: Outcome.DATE_NOT_PARSED,
+        # Даты нет вовсе — МОЛЧАНИЕ ИСТОЧНИКА, а не наш провал, и записать это
+        # исходом `date_not_parsed` значило бы приписать нам чужое поведение:
+        # лента, которая дат не публикует конструктивно, давала бы по записи о
+        # нашей поломке на каждый обход. Соответствия в словаре исходов у
+        # «источник дат не даёт» нет, и заводить его — не эта задача. Материал
+        # при этом не теряется (запись остаётся в `entries`), а сам факт не
+        # пропадает: он уже посчитан в `links_skipped` наблюдения.
+        SkipReason.NO_DATE: None,
+        # Потолок числа адресов ставит конвейер более поздней задачи; она же и
+        # решит, чем это журналировать. Здесь `None` — «эта задача такого
+        # пропуска не порождает», а не «журналировать не надо».
+        SkipReason.OVER_URL_CAP: None,
+    }
+)
+"""Чем журналируется каждая причина пропуска — и `None` там, где не
+журналируется ничем. Таблица ЛИТЕРАЛЬНАЯ и накрывает все причины поимённо;
+тотальность стережёт `test_every_skip_reason_says_what_it_is_journalled_as`,
+иначе новая причина молча не попадала бы в журнал вовсе."""
+
 _SKIP_REASON_LABELS: Mapping[SkipReason, str] = MappingProxyType(
     {
         SkipReason.NO_LINK: "ссылки нет вовсе",
@@ -790,37 +827,7 @@ class Pipeline:
         content = await self._blobs.get(result.blob.sha256)
         collected = collect_feed(content, result.final_url)
         counters.count_entries(collected)
-        if collected.skipped:
-            # Решение 4 задачи: вызывающий узнаёт, сколько ссылок не
-            # нормализовалось, и обязан это зажурналировать, а не молча
-            # потерять — ровно так терялись ошибки разбора у предшественника.
-            #
-            # Исход — `UNKNOWN_FAILURE` (группа 4, «извлечь не удалось»), а
-            # не `NOT_AN_ARTICLE` (группа 2, «материал оказался не тем»):
-            # ссылка, которую МЫ не сумели нормализовать, — это наш провал
-            # разбора, а не суждение о материале, и приёмка тот же самый
-            # случай уже называет так же (`classify.classify_body`: «тип не
-            # назван, не смогли определить» → `UNKNOWN_FAILURE`). Материал
-            # при этом не теряется (`url_normalized=None`, публикации нет),
-            # но группа решает, попадёт ли запись в `generic_outcome_share`
-            # — метрику, заведённую ровно чтобы ловить «мы систематически не
-            # умеем назвать, что произошло». Под группой 2 собственные
-            # провалы разбора не попадали в неё ни числителем, ни
-            # знаменателем: смысл групп расходился между двумя файлами.
-            await journal.record(
-                stage=PipelineStage.COLLECT,
-                outcome=Outcome.UNKNOWN_FAILURE,
-                # Причина собирается ИЗ СЛОВАРЯ — числом и перечислением
-                # причин: терять разбор по причинам ровно в том сообщении,
-                # ради которого он и заводится, было бы смешно. Ключи те же
-                # самые, что уезжают в наблюдение (`counters.skipped`), — один
-                # источник на двух потребителей, а не два похожих списка.
-                reason=_skipped_reason(collected),
-                source_id=task.source_id,
-                url_normalized=None,
-                url_raw=entry_point_url,
-                source_rules_version=_SOURCE_RULES_VERSION,
-            )
+        await self._journal_skipped_entries(journal, task, collected, entry_point_url)
 
         # Дедупликация ВНУТРИ одного прохода — по множеству в памяти (ответ 1,
         # пункт 3): одна лента может содержать две записи с одним
@@ -969,6 +976,56 @@ class Pipeline:
 
         return result.outcome, result
 
+    async def _journal_skipped_entries(
+        self,
+        journal: DecisionJournal,
+        task: ClaimedTask,
+        collected: CollectionResult,
+        entry_point_url: str,
+    ) -> None:
+        """Пропуски разбора — в журнал решений, КАЖДЫЙ под своим исходом.
+
+        Одной записью на всё было нельзя: пропуски разной природы попадают в
+        разные группы, а группа решает, попадёт ли запись в
+        `generic_outcome_share` — метрику с приёмочным порогом 1%. Померено:
+        лента, у которой дат нет конструктивно, при записи всех пропусков
+        обобщённым исходом даёт долю обобщённых 1.0000 на ровном месте, при
+        нынешнем распределении — 0.0000, а здоровье источника не шевелится ни
+        в том, ни в другом случае (пропуск — строка ЖУРНАЛА, а здоровье
+        пишется ИСХОДОМ ЗАДАЧИ, который остаётся `accepted`).
+
+        Причины, у которых в словаре исходов нет своего имени, объединяются в
+        ОДНУ запись под общим исходом (см. `_SKIP_JOURNAL_OUTCOME`): у них
+        общая природа — материал потерян, идти по нему некуда, — и разбивка по
+        ним живёт в тексте причины и в `links_skipped` наблюдения.
+
+        Причины, помеченные `None`, не журналируются вовсе. Это не молчание:
+        они целиком видны в наблюдении за источником, а запись о них в журнал
+        означала бы решение о материале, которого никто не принимал.
+        """
+        by_outcome: dict[Outcome, dict[str, int]] = {}
+        for reason in SkipReason:
+            count = collected.skipped.get(reason, 0)
+            outcome = _SKIP_JOURNAL_OUTCOME.get(reason)
+            if not count or outcome is None:
+                continue
+            by_outcome.setdefault(outcome, {})[reason] = count
+        for outcome, reasons in by_outcome.items():
+            await journal.record(
+                stage=PipelineStage.COLLECT,
+                outcome=outcome,
+                # Причина собирается ИЗ СЛОВАРЯ — числом и перечислением
+                # причин: терять разбор по причинам ровно в том сообщении, ради
+                # которого он и заводится, было бы смешно. Ключи те же самые,
+                # что уезжают в наблюдение (`counters.skipped`), — один
+                # источник на двух потребителей, а не два похожих списка.
+                reason=_skipped_reason(reasons),
+                source_id=task.source_id,
+                url_normalized=None,
+                url_raw=entry_point_url,
+                source_rules_version=_SOURCE_RULES_VERSION,
+            )
+
     async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
         """Разобран ли адрес окончательно — есть ли публикация с исходом,
         закрывающим адрес. Это и есть предикат ворот (см. вызов выше).
@@ -1053,9 +1110,12 @@ class Pipeline:
         # Здоровье источника — по исходу КАЖДОЙ задачи (Р6), а не только
         # обхода: страница, стабильно отвечающая 403, говорит о том, что нас
         # перестали пускать, ровно столько же, сколько молчащий листинг.
-        # Наблюдения здесь не пишется: базовая линия ведётся ПО ОБХОДАМ, а
-        # строка на каждую страницу завела бы второй слой загрузок рядом с
-        # `fetch`, где эти же данные уже лежат.
+        # Наблюдения здесь не пишется: базовая линия ведётся ПО ОБХОДАМ ТОЧКИ
+        # ВХОДА, а строка на каждую страницу завела бы второй слой загрузок
+        # рядом с `fetch`, где эти же данные уже лежат. Следствие названо
+        # прямо: `consecutive_failures` растёт и от страничных задач, а
+        # `failure_ratio` их не видит вовсе — два числа про разное (разбор в
+        # докстринге `health`).
         await SourceHealth(session, self._settings).after_task(
             source_id=task.source_id, outcome=result.outcome
         )
@@ -1298,8 +1358,8 @@ def _task_schedule_lag_s(task: ClaimedTask) -> float | None:
     return float(raw)
 
 
-def _skipped_reason(collected: CollectionResult) -> str:
-    """Текст причины для журнала: сколько записей ленты потеряно при разборе и
+def _skipped_reason(skipped: dict[str, int]) -> str:
+    """Текст причины для журнала: сколько записей ленты пропущено при разборе и
     ПО КАКИМ причинам.
 
     Число и разбивка вместе, а не одно из двух: числом меряют, разбивкой
@@ -1307,11 +1367,11 @@ def _skipped_reason(collected: CollectionResult) -> str:
     ключей словаря, — иначе одна и та же ситуация давала бы в журнале разный
     текст от прогона к прогону.
     """
-    total = sum(collected.skipped.values())
+    total = sum(skipped.values())
     parts = [
-        f"{_SKIP_REASON_LABELS.get(reason, reason.value)}: {collected.skipped[reason]}"
+        f"{_SKIP_REASON_LABELS.get(reason, reason.value)}: {skipped[reason]}"
         for reason in SkipReason
-        if reason in collected.skipped
+        if reason in skipped
     ]
     return f"записей ленты пропущено при разборе: {total}; по причинам: {', '.join(parts)}"
 

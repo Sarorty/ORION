@@ -88,6 +88,38 @@ _STALE_MONTHS = 19
 метки строк: два литерала разъехались бы молча, и строка не нашла бы себе
 партиции."""
 
+MISSING_PAGES_FEED_URL = "https://a.example/missing-pages-feed/"
+
+_MISSING_PAGES_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Листинг цел, страницы исчезли</title>
+  <id>https://a.example/missing-pages-feed/</id>
+  <updated>2026-08-01T12:00:00Z</updated>
+  <entry>
+    <title>Первая исчезнувшая</title>
+    <link href="https://a.example/blog/gone-one/" rel="alternate"/>
+    <id>tag:a.example,2026:gone-one</id>
+    <published>2026-08-01T09:00:00Z</published>
+  </entry>
+  <entry>
+    <title>Вторая исчезнувшая</title>
+    <link href="https://a.example/blog/gone-two/" rel="alternate"/>
+    <id>tag:a.example,2026:gone-two</id>
+    <published>2026-08-01T09:00:00Z</published>
+  </entry>
+  <entry>
+    <title>Третья исчезнувшая</title>
+    <link href="https://a.example/blog/gone-three/" rel="alternate"/>
+    <id>tag:a.example,2026:gone-three</id>
+    <published>2026-08-01T09:00:00Z</published>
+  </entry>
+</feed>
+""".encode()
+"""Лента, у которой всё в порядке, а все три её страницы отвечают 404 —
+маршрутов у них в фикстуре нет, и обработчик отдаёт 404 сам. Это состояние
+«источник жив, материал исчез»: обход удался, три СТРАНИЧНЫЕ задачи — нет, и
+здоровье обязано это увидеть."""
+
 _HALF_BROKEN_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Лента, которую мы понимаем наполовину</title>
@@ -140,7 +172,11 @@ def settings() -> Settings:
 
 @pytest.fixture
 def health_routes(http_routes: dict[str, _Route]) -> dict[str, _Route]:  # noqa: F811
-    return {**http_routes, HALF_BROKEN_FEED_URL: _Route(200, _ATOM, body=_HALF_BROKEN_FEED)}
+    return {
+        **http_routes,
+        HALF_BROKEN_FEED_URL: _Route(200, _ATOM, body=_HALF_BROKEN_FEED),
+        MISSING_PAGES_FEED_URL: _Route(200, _ATOM, body=_MISSING_PAGES_FEED),
+    }
 
 
 @pytest_asyncio.fixture
@@ -220,6 +256,62 @@ def make_observations(
     return make
 
 
+@pytest.fixture
+def make_crawls(health: SourceHealth) -> Callable[..., Awaitable[None]]:
+    """Наблюдения ОБХОДАМИ, а не строками: у каждого обхода свой `crawl_id`, и
+    неудачный обход оставляет столько строк, сколько было попыток.
+
+    Это и есть форма, которую даёт прод: задача обхода повторяется до
+    исчерпания попыток с ТЕМ ЖЕ payload, то есть с тем же `crawl_id`. Фикстура,
+    кладущая по строке на обход, проверяла бы данные, которых конвейер не
+    производит.
+    """
+
+    async def observe(observed: Source, crawl_id: uuid.UUID, outcome: Outcome) -> None:
+        await health.after_crawl(
+            CrawlObservation(
+                crawl_id=crawl_id,
+                source_id=observed.id,
+                task_id=None,
+                outcome=outcome,
+                status_code=None,
+                content_size=None,
+                content_sha256=None,
+                elapsed_ms=None,
+                links_found=None,
+                links_skipped=None,
+                links_passed_gate=None,
+                links_enqueued=None,
+                schedule_lag_s=None,
+                parse_rules_version=observed.parse_rules_version,
+            )
+        )
+
+    async def make(
+        observed: Source,
+        *,
+        successes: int = 0,
+        failures: int = 0,
+        attempts_per_failure: int = 1,
+        retried_successes: int = 0,
+    ) -> None:
+        for _ in range(successes):
+            await observe(observed, uuid.uuid4(), Outcome.ACCEPTED)
+        for _ in range(failures):
+            crawl_id = uuid.uuid4()
+            for _ in range(attempts_per_failure):
+                await observe(observed, crawl_id, Outcome.SOURCE_UNREACHABLE)
+        for _ in range(retried_successes):
+            # Обход, удавшийся с третьего раза: две неудачные попытки и одна
+            # удачная — все три под ОДНИМ `crawl_id`, как их пишет конвейер.
+            crawl_id = uuid.uuid4()
+            await observe(observed, crawl_id, Outcome.TIMEOUT)
+            await observe(observed, crawl_id, Outcome.TIMEOUT)
+            await observe(observed, crawl_id, Outcome.ACCEPTED)
+
+    return make
+
+
 # ---------------------------------------------------------------------------
 # Обход ставит планировщик — тот же, что в проде.
 # ---------------------------------------------------------------------------
@@ -269,6 +361,18 @@ async def half_broken_crawl(
 ) -> ScheduledCrawl:
     """Обход источника, чью ленту мы понимаем наполовину."""
     source.entry_point_url = HALF_BROKEN_FEED_URL
+    await session.flush()
+    return await schedule_crawl()
+
+
+@pytest_asyncio.fixture
+async def missing_pages_crawl(
+    session: AsyncSession,
+    source: Source,  # noqa: F811
+    schedule_crawl: Callable[..., Awaitable[ScheduledCrawl]],
+) -> ScheduledCrawl:
+    """Обход источника, чей листинг цел, а страницы отвечают 404."""
+    source.entry_point_url = MISSING_PAGES_FEED_URL
     await session.flush()
     return await schedule_crawl()
 

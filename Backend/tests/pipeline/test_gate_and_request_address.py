@@ -25,6 +25,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy import func, select
 
+from orion_aggregator.collectors.protocol import SkipReason
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
@@ -34,6 +35,7 @@ from orion_aggregator.models.publication import Publication, PublicationReposito
 from orion_aggregator.models.raw_item import RawItem
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
+from orion_aggregator.pipeline import _SKIP_JOURNAL_OUTCOME
 from orion_aggregator.queue.protocol import TaskKind
 
 from .conftest import _load_fixture, _Route, advance_clock_to, drain
@@ -67,6 +69,30 @@ def _atom_feed(*links: str) -> bytes:
         "<id>https://a.example/generated-feed/</id>"
         "<updated>2026-08-01T12:00:00Z</updated>"
         f"{entries}"
+        "</feed>"
+    ).encode()
+
+
+def _atom_feed_with_date(published: str | None) -> bytes:
+    """Лента из одной записи с ЗАДАННОЙ меткой даты — или вовсе без неё.
+
+    Отдельно от `_atom_feed` затем, что тот всегда ставит разбираемую
+    `<published>`: различить «даты нет» и «дату не разобрали» на нём нельзя, а
+    именно эта разница и решает, каким исходом пропуск попадёт в журнал.
+    """
+    date_tag = f"<published>{published}</published>" if published is not None else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>Лента, собранная тестом</title>"
+        "<id>https://a.example/dated-feed/</id>"
+        "<updated>2026-08-01T12:00:00Z</updated>"
+        "<entry>"
+        "<title>Запись с меткой даты</title>"
+        '<link href="https://a.example/blog/campaign-one/" rel="alternate"/>'
+        "<id>https://a.example/blog/campaign-one/#1</id>"
+        f"{date_tag}"
+        "</entry>"
         "</feed>"
     ).encode()
 
@@ -555,6 +581,68 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     assert [d.outcome for d in skipped] == [Outcome.UNKNOWN_FAILURE]
     assert [d.outcome_group for d in skipped] == [OutcomeGroup.EXTRACT_FAILED]
     assert "не нормализовались" in skipped[0].reason
+
+
+def test_every_skip_reason_says_what_it_is_journalled_as() -> None:
+    """Сторож тотальности таблицы `_SKIP_JOURNAL_OUTCOME`: новая причина
+    пропуска обязана получить строку ЗДЕСЬ — с исходом или с явным `None`.
+
+    Без него причина, добавленная более поздней задачей, молча не попадала бы в
+    журнал вовсе: чтение через `.get()` вернуло бы `None`, то есть «не
+    журналировать», и пропуск стал бы невидимым ровно тем способом, из-за
+    которого у предшественника полнота сбора ссылок была 21,4%. Тест не ходит в
+    базу намеренно: пропуск обязан называться одной строкой.
+    """
+    assert set(_SKIP_JOURNAL_OUTCOME) == set(SkipReason)
+
+
+async def test_an_unparsable_date_is_journalled_by_its_own_name_not_as_unknown(
+    session, pipeline, http_routes
+):
+    """Дата ЕСТЬ, разобрать её мы не смогли — у этого провала есть собственное
+    имя в словаре исходов, и обобщённым он быть не должен: доля обобщённых
+    исходов (порог 1%) заведена ровно для «не умеем назвать», а это мы назвать
+    умеем. Запись при этом остаётся в `entries` — материал не теряется,
+    страдало бы только имя причины."""
+    feed = "https://a.example/worded-date-feed/"
+    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed_with_date("вчера вечером"))
+    source = await _feed_source(session, "worded-date", feed)
+
+    await _crawl(pipeline, session, source)
+
+    rows = await session.execute(
+        select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
+    )
+    skipped = list(rows.scalars().all())
+    assert [d.outcome for d in skipped] == [Outcome.DATE_NOT_PARSED]
+    assert [d.outcome_group for d in skipped] == [OutcomeGroup.EXTRACT_FAILED]
+
+
+async def test_a_feed_that_never_publishes_dates_writes_no_decision_at_all(
+    session, pipeline, http_routes
+):
+    """Даты нет вовсе — МОЛЧАНИЕ ИСТОЧНИКА, а не наш провал разбора, и записать
+    это исходом `date_not_parsed` значило бы приписать нам чужое поведение.
+
+    Цена не гипотетическая, она измерена: пока такой пропуск журналировался
+    (любым исходом группы «извлечь не удалось»), лента без дат давала долю
+    обобщённых исходов 1.0000 на ровном месте — при приёмочном пороге 1%.
+    Сегодня таких лент в подмножестве нет (все 48 разобранных имеют долю дат
+    1.0), а на источниках с программным интерфейсом отсутствующая дата — норма.
+
+    Факт при этом не теряется: он посчитан в `links_skipped` наблюдения за
+    источником. Не пишется именно РЕШЕНИЕ — потому что решения о материале
+    здесь никто не принимал."""
+    feed = "https://a.example/dateless-feed/"
+    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed_with_date(None))
+    source = await _feed_source(session, "dateless", feed)
+
+    await _crawl(pipeline, session, source)
+
+    rows = await session.execute(
+        select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
+    )
+    assert list(rows.scalars().all()) == []
 
 
 # ---------------------------------------------------------------------------
