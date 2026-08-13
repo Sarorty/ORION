@@ -70,19 +70,28 @@ async def test_a_304_downloads_no_body_and_stores_no_blob(
     assert list(tmp_path.rglob("*.gz")) == []
 
 
-async def test_a_normal_200_does_store_a_blob_in_the_same_place(
-    downloader: Downloader, tmp_path
+async def test_a_normal_200_fills_the_very_directory_a_304_left_empty(
+    downloader_304: Downloader, downloader: Downloader, tmp_path
 ) -> None:
     """КОНТРОЛЬ НЕВАКУУМНОСТИ соседнего утверждения, а не отдельное свойство.
 
     «Файлов .gz нет» истинно и в том случае, когда класть их некому вовсе —
-    например, хранилище смотрит не в тот каталог или сцена вообще не доходит
-    до записи. Здесь тот же `tmp_path` получает файл на обычном 200, то есть
-    пустота из теста выше означает именно «тело не качалось».
+    например, хранилище смотрит не в тот каталог или сцена вообще не доходит до
+    записи. Поэтому обе половины проверяются в ОДНОМ И ТОМ ЖЕ каталоге и в
+    одном тесте: `tmp_path` — фикстура функционального объёма, у каждого теста
+    он свой, и «тот же каталог» между двумя разными тестами было бы неправдой.
     """
+    assert list(tmp_path.rglob("*.gz")) == []
+    assert (await downloader_304.fetch(_URL, Validators('"v1"', None))).blob is None
+    assert list(tmp_path.rglob("*.gz")) == [], "ответ 304 всё-таки положил тело в хранилище"
+
     result = await downloader.fetch(_URL)
+
     assert result.outcome is Outcome.ACCEPTED
-    assert len(list(tmp_path.rglob("*.gz"))) == 1
+    assert len(list(tmp_path.rglob("*.gz"))) == 1, (
+        "в этот каталог не кладётся ничто и при обычном 200 — проверка пустоты "
+        "выше ничего не значит"
+    )
 
 
 async def test_a_304_without_validators_we_sent_is_an_unknown_failure(
@@ -91,6 +100,23 @@ async def test_a_304_without_validators_we_sent_is_an_unknown_failure(
     """304 бывает только ответом на условный запрос. Закрывать задачу терминально
     по ответу, которого мы не просили, — принять мусор."""
     result = await downloader_304.fetch(_URL)
+    assert result.outcome is Outcome.UNKNOWN_FAILURE
+
+
+async def test_a_304_answering_a_pair_of_empty_validators_is_an_unknown_failure_too(
+    downloader_304: Downloader,
+) -> None:
+    """ВТОРАЯ ПОЛОВИНА того же предмета, и через репозиторий она недостижима.
+
+    Условие ветки 304 спрашивает про ФАКТИЧЕСКИ ОТПРАВЛЕННЫЕ заголовки, а не
+    про `validators is None`, и разница видна ровно здесь: `Validators(None,
+    None)` — объект есть, а запрос всё равно безусловный. Строку с двумя `NULL`
+    не пропустит ни CHECK схемы, ни `store()`, поэтому из хранилища такой
+    объект не приедет никогда — но `Downloader` принимает его от кого угодно, а
+    подмена условия на `validators is None` молча объявила бы мусорный 304
+    законным «нового нет» и закрыла бы задачу терминально.
+    """
+    result = await downloader_304.fetch(_URL, Validators(None, None))
     assert result.outcome is Outcome.UNKNOWN_FAILURE
 
 

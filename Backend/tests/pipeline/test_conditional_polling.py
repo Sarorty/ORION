@@ -74,11 +74,16 @@ class _ConditionalFeed:
     `honours_conditional=False` — сервер, который условный запрос ВИДИТ, но
     отвечает полным телом: так ведёт себя источник, крутящий `ETag` на
     неизменном содержимом (сцена `test_a_server_that_rotates_etags_...`).
+
+    `repeats_last_modified_in_304=False` — сервер, повторяющий в 304-ответе
+    ТОЛЬКО `ETag`. Это обычное поведение, а не экзотика, и именно на нём видна
+    разница между «304 замещает хранимые валидаторы» и «304 их дополняет».
     """
 
     etag: str | None = FIRST_ETAG
     last_modified: str | None = LAST_MODIFIED
     honours_conditional: bool = True
+    repeats_last_modified_in_304: bool = True
     body: bytes = field(default_factory=lambda: (_FIXTURES_DIR / "unit42_feed.xml").read_bytes())
 
     def respond(self, request: httpx.Request) -> httpx.Response:
@@ -88,12 +93,25 @@ class _ConditionalFeed:
         if self.last_modified is not None:
             headers["last-modified"] = self.last_modified
         if self.honours_conditional and self._matches(request):
+            if not self.repeats_last_modified_in_304:
+                headers.pop("last-modified", None)
             return httpx.Response(304, headers=headers)
         return httpx.Response(200, content=self.body, headers={"content-type": _ATOM, **headers})
 
     def _matches(self, request: httpx.Request) -> bool:
-        sent = request.headers.get("if-none-match")
-        return sent is not None and sent == self.etag
+        """Сверка идёт ПО ТОМУ ВАЛИДАТОРУ, КОТОРЫЙ У СЕРВЕРА ЕСТЬ.
+
+        `ETag` сильнее: RFC 9110 §13.1.3 предписывает получателю игнорировать
+        `If-Modified-Since` при наличии `If-None-Match`. Ветка по дате — не
+        симметричное украшение: `Last-Modified` отдают 35 источников
+        подмножества против 31 с `ETag`, то есть более РАСПРОСТРАНЁННЫЙ случай
+        — именно тот, где условный запрос держится на одной дате.
+        """
+        if self.etag is not None:
+            return request.headers.get("if-none-match") == self.etag
+        if self.last_modified is not None:
+            return request.headers.get("if-modified-since") == self.last_modified
+        return False
 
 
 @pytest.fixture
@@ -410,6 +428,71 @@ async def test_a_response_without_any_validators_stores_no_row(
         Outcome.ACCEPTED
     )
     assert await _validator_rows(session) == 0
+
+
+async def test_a_source_with_only_a_last_modified_revalidates_by_date(
+    session: AsyncSession,
+    poll: Callable[[], Awaitable[None]],
+    feed: _ConditionalFeed,
+    recorded_requests: list[httpx.Request],
+) -> None:
+    """САМЫЙ ЧАСТЫЙ СЛУЧАЙ ПОДМНОЖЕСТВА, а не краевой: `Last-Modified` отдают
+    35 источников из 60, `ETag` — 31. Источник без `ETag` обязан экономить
+    ровно так же — на одном `If-Modified-Since`.
+
+    Сцена существует потому, что все остальные держатся на `ETag`: путь «304 в
+    ответ на дату» не исполнялся бы ни разу, и обнаружилось бы это на
+    приёмочном прогоне задачи 12, где чинить дороже всего.
+    """
+    feed.etag = None
+
+    await poll()  # первый обход: 200 + Last-Modified
+    assert await _fetch_rows_with_body(session) == 1, "первый обход не скачал ленту вовсе"
+    stored = await _stored_validators(session, ENTRY_POINT_KEY)
+    assert stored is not None and (stored.etag, stored.last_modified) == (None, LAST_MODIFIED)
+
+    await poll()  # второй обход: 304 по дате
+
+    sent = recorded_requests[-1].headers
+    assert sent["if-modified-since"] == LAST_MODIFIED
+    assert "if-none-match" not in sent, "отправлен валидатор, которого у нас нет"
+    assert (await _decisions_at_stage(session, PipelineStage.COLLECT))[-1].outcome == (
+        Outcome.NOT_MODIFIED
+    )
+    assert await _fetch_rows_with_body(session) == 1
+
+
+async def test_a_304_that_repeats_only_the_etag_keeps_the_stored_last_modified(
+    session: AsyncSession, poll: Callable[[], Awaitable[None]], feed: _ConditionalFeed
+) -> None:
+    """Ответ 304 ДОПОЛНЯЕТ хранимые валидаторы, а не замещает их.
+
+    RFC 9111 §4.3.4 отсылает к §3.2: «add each header field … replacing field
+    values that are already present» — то есть пришедшие поля обновляют
+    одноимённые, а не выбрасывают остальные. Повторить в 304 только `ETag` —
+    обычное поведение сервера; замещение целиком стирало бы по нему рабочий
+    `Last-Modified`, то есть ответ, ПОДТВЕРДИВШИЙ неизменность, ослаблял бы
+    следующий условный запрос. Без этой сцены правило слияния не сторожилось
+    ничем: мутация «304 замещает целиком» проходила всей сюитой.
+    """
+    feed.repeats_last_modified_in_304 = False
+
+    await poll()
+    before = await _stored_validators(session, ENTRY_POINT_KEY)
+    assert before is not None and (before.etag, before.last_modified) == (
+        FIRST_ETAG,
+        LAST_MODIFIED,
+    ), "первый обход не сохранил обоих валидаторов — сливать будет нечего"
+
+    await poll()
+
+    after = await _stored_validators(session, ENTRY_POINT_KEY)
+    assert after is not None
+    assert after.etag == FIRST_ETAG
+    assert after.last_modified == LAST_MODIFIED, (
+        "304, повторивший только ETag, стёр хранимый Last-Modified: ответ, "
+        "подтвердивший неизменность, ослабил следующий условный запрос"
+    )
 
 
 async def test_changing_the_entry_point_url_starts_without_validators(
