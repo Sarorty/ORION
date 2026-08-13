@@ -41,6 +41,11 @@ class Outcome(StrEnum):
     SOURCE_UNREACHABLE = "source_unreachable"
     PAGE_NOT_FOUND = "page_not_found"
     REDIRECT_OFFSITE = "redirect_offsite"
+    # Редирект в пределах ТОГО ЖЕ хоста: тело пришло, но оно принадлежит
+    # ДРУГОМУ адресу. Отдельный исход от `redirect_offsite`, потому что ответ
+    # разный: чужой хост — подозрение и повтор, свой — «адрес переехал»,
+    # повторять бессмысленно, а конечный адрес надо взять под ним самим.
+    ADDRESS_MOVED = "address_moved"
     BOT_PROTECTION = "bot_protection"
     PAYWALL = "paywall"
     ROBOTS_DISALLOWED = "robots_disallowed"
@@ -71,6 +76,7 @@ _GROUPS: dict[Outcome, OutcomeGroup] = {
     Outcome.SOURCE_UNREACHABLE: OutcomeGroup.FETCH_FAILED,
     Outcome.PAGE_NOT_FOUND: OutcomeGroup.FETCH_FAILED,
     Outcome.REDIRECT_OFFSITE: OutcomeGroup.FETCH_FAILED,
+    Outcome.ADDRESS_MOVED: OutcomeGroup.FETCH_FAILED,
     Outcome.BOT_PROTECTION: OutcomeGroup.FETCH_FAILED,
     Outcome.PAYWALL: OutcomeGroup.FETCH_FAILED,
     Outcome.ROBOTS_DISALLOWED: OutcomeGroup.FETCH_FAILED,
@@ -118,11 +124,18 @@ class OutcomeRouting:
 
 
 TERMINAL_DESPITE_GROUP: frozenset[Outcome] = frozenset(
-    {Outcome.PAGE_NOT_FOUND, Outcome.ROBOTS_DISALLOWED}
+    {Outcome.PAGE_NOT_FOUND, Outcome.ROBOTS_DISALLOWED, Outcome.ADDRESS_MOVED}
 )
-"""Пара исходов ТРЕТЬЕЙ ГРУППЫ, закрывающих задачу вопреки своей группе:
-повторять их бессмысленно — страница не появится от повтора, а запрет не
-снимется.
+"""Исходы ТРЕТЬЕЙ ГРУППЫ, закрывающие задачу вопреки своей группе: повторять
+их бессмысленно — страница не появится от повтора, запрет не снимется, а
+редирект воспроизведётся тем же редиректом.
+
+ТРЕТЬИМ ЗДЕСЬ СТОИТ «АДРЕС ПЕРЕЕХАЛ», и его повтор стоил бы дороже прочих:
+пять попыток по одному переехавшему адресу — это пять походов к чужому хосту
+за одним и тем же редиректом, притом что материал уже взят другой задачей, по
+конечному адресу (`Pipeline._enqueue_moved_address`). Задача закрыта, АДРЕС не
+закрыт: вердикта о материале по запрошенному адресу нет — на полку класть
+нечего, и на следующем обходе он берётся снова.
 
 ЭТО НЕ ВСЁ РАСХОЖДЕНИЕ ДВУХ СТОЛБЦОВ, и путать эти два множества нельзя.
 Задача 9 добавила третий исход, у которого столбцы расходятся, — `not_modified`:
@@ -183,10 +196,18 @@ OUTCOME_ROUTING: Mapping[Outcome, OutcomeRouting] = MappingProxyType(
         Outcome.RATE_LIMITED: OutcomeRouting(False, False),
         Outcome.TIMEOUT: OutcomeRouting(False, False),
         Outcome.RESPONSE_TOO_LARGE: OutcomeRouting(False, False),
-        # …кроме двух: повторять их бессмысленно, но АДРЕС они не закрывают
-        # (`TERMINAL_DESPITE_GROUP` — ровно эта пара и ничего больше).
+        # …кроме трёх: повторять их бессмысленно, но АДРЕС они не закрывают
+        # (`TERMINAL_DESPITE_GROUP` — ровно эта тройка и ничего больше).
         Outcome.PAGE_NOT_FOUND: OutcomeRouting(True, False),
         Outcome.ROBOTS_DISALLOWED: OutcomeRouting(True, False),
+        # «Адрес переехал»: тело принадлежит ДРУГОМУ адресу, поэтому под
+        # запрошенным оно не принимается ни в каком виде — иначе повторяется
+        # ровно то, что случилось в приёмочном прогоне этапа 1, где 96 адресов
+        # получили один и тот же индекс блога и все стали публикациями.
+        # `closes_the_address=False` обязателен: вердикта о материале по
+        # ЗАПРОШЕННОМУ адресу мы не выносили и выносить не можем — тела этого
+        # адреса мы не видели.
+        Outcome.ADDRESS_MOVED: OutcomeRouting(True, False),
         # Группа 4 — извлечь не удалось (сломались мы): повтор
         Outcome.TEXT_NOT_EXTRACTED: OutcomeRouting(False, False),
         Outcome.DATE_NOT_PARSED: OutcomeRouting(False, False),

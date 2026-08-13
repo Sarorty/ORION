@@ -34,11 +34,18 @@ def test_external_world_and_our_breakage_are_distinct_groups():
     assert group_of(Outcome.BOT_PROTECTION) is not group_of(Outcome.TEXT_NOT_EXTRACTED)
 
 
-def test_the_dictionary_has_twenty_five_outcomes():
-    """Р8: добавляется «нового нет» — там же, где «дубль по адресу», и по той же
-    причине: система сработала правильно, материала не появилось."""
-    assert len(Outcome) == 25
+def test_the_dictionary_has_twenty_six_outcomes():
+    """Р8: «нового нет» — там же, где «дубль по адресу», и по той же причине:
+    система сработала правильно, материала не появилось.
+
+    ДВАДЦАТЬ ШЕСТОЙ ИСХОД — «адрес переехал», и он в третьей группе, а не во
+    второй: редирект в пределах хоста означает, что материала по запрошенному
+    адресу мы НЕ ПОЛУЧИЛИ, а не что он оказался не тем. Разбор приёмочного
+    прогона этапа 1: 148 адресов из 4300 получили тело чужого адреса и были
+    записаны принятыми статьями."""
+    assert len(Outcome) == 26
     assert group_of(Outcome.NOT_MODIFIED) is OutcomeGroup.NOT_MATERIAL
+    assert group_of(Outcome.ADDRESS_MOVED) is OutcomeGroup.FETCH_FAILED
 
 
 def test_only_one_generic_outcome_exists():
@@ -147,6 +154,15 @@ def test_closing_the_task_and_closing_the_address_are_two_different_columns():
     не может — адрес закрыт навсегда и молча. Именно это стоило потерянных
     статей в сверке 3.1.
 
+    ЧЕТВЁРТАЯ СТРОКА РАСХОЖДЕНИЯ — «адрес переехал» (разбор приёмочного прогона
+    этапа 1). Она вписана сюда руками и обязана быть здесь по обеим колонкам
+    сразу: задачу исход закрывает (повтор даст тот же редирект, а материал уже
+    берётся другой задачей по конечному адресу), а адрес — НЕТ, потому что тела
+    запрошенного адреса мы не видели вовсе и вердикта о нём не выносили.
+    Оставленный `closes_the_address=True` положил бы на полку тело ЧУЖОГО
+    адреса — ровно то, что случилось с 96 адресами Cato Networks, получившими
+    одну и ту же сумму sha256.
+
     ТРЕТЬЯ СТРОКА РАСХОЖДЕНИЯ ПОЯВИЛАСЬ В ЗАДАЧЕ 9, и её пришлось вписать сюда
     руками. Задачи 4 и 7 предсказывали обратное — что «нового нет» ляжет в
     группу «материал оказался не тем» и ПО ФОРМУЛЕ ГРУППЫ закроет адрес, а
@@ -165,6 +181,7 @@ def test_closing_the_task_and_closing_the_address_are_two_different_columns():
         Outcome.PAGE_NOT_FOUND,
         Outcome.ROBOTS_DISALLOWED,
         Outcome.NOT_MODIFIED,
+        Outcome.ADDRESS_MOVED,
     }
     assert not any(closes_the_address(o) and not closes_the_task(o) for o in Outcome)
     # `TERMINAL_DESPITE_GROUP` — ИМЯ для ПАРЫ ИСХОДОВ ТРЕТЬЕЙ ГРУППЫ, а не для

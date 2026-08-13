@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching.classify import BodyExpectation
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.storage.filesystem import FilesystemBlobStore
@@ -66,7 +67,13 @@ async def make_downloader(
 
 async def test_final_url_reflects_a_same_host_redirect(make_downloader) -> None:
     """`final_url` — адрес ПОСЛЕ редиректа, не адрес запроса. Это поле, ради
-    которого существует вся задача (см. докстринг downloader.py, п.3)."""
+    которого существует вся задача (см. докстринг downloader.py, п.3).
+
+    Исход при этом `ADDRESS_MOVED`, а не `ACCEPTED`, и это ровно та правка,
+    которую потребовал приёмочный прогон этапа 1: тело, полученное по другому
+    адресу, под запрошенным не принимается. Само поле `final_url` от этого
+    стало НУЖНЕЕ, а не декоративнее — по нему конвейер ставит задачу на
+    конечный адрес."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == "https://a.example/old-path":
@@ -83,7 +90,97 @@ async def test_final_url_reflects_a_same_host_redirect(make_downloader) -> None:
     downloader = make_downloader(handler)
     result = await downloader.fetch("https://a.example/old-path")
     assert result.final_url == "https://a.example/new-path"
+    assert result.outcome is Outcome.ADDRESS_MOVED
+
+
+async def test_a_redirect_to_another_address_of_the_same_host_is_not_the_page_we_asked_for(
+    make_downloader,
+) -> None:
+    """ГЛАВНАЯ ДЫРА ПРИЁМОЧНОГО ПРОГОНА ЭТАПА 1: 148 адресов из 4300.
+
+    Сравнивался только ХОСТ, поэтому редирект `/blog/<статья>` -> `/blog/`
+    проходил молча, а `classify_body` про адрес не знает вовсе: индекс блога —
+    валидный HTML без маркеров, значит `ACCEPTED`. 101 адрес Cato Networks
+    получил один и тот же пятимегабайтный индекс блога (одна сумма sha256 на
+    96 адресов), и все они записаны принятыми статьями НАВСЕГДА.
+
+    Тело здесь — настоящая статья (`_ARTICLE_BODY`), то есть проверка стоит
+    ДО приёмки по содержанию и цена ошибки максимальная: приёмка, отработав
+    первой, положила бы это тело на полку под ЧУЖИМ адресом."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/blog/an-article":
+            return httpx.Response(302, headers={"location": "https://a.example/blog/"})
+        return httpx.Response(
+            200, content=_ARTICLE_BODY, headers={"content-type": "text/html; charset=utf-8"}
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/blog/an-article")
+
+    assert result.outcome is Outcome.ADDRESS_MOVED
+    assert result.blob is None, "тело чужого адреса легло в хранилище"
+    assert result.final_url == "https://a.example/blog/", (
+        "конечный адрес потерян — по нему конвейеру ставить задачу"
+    )
+
+
+async def test_a_redirect_that_only_normalisation_undoes_is_the_same_address(
+    make_downloader,
+) -> None:
+    """ЛОЖНЫХ ОТКАЗОВ БЫТЬ НЕ ДОЛЖНО на том, что и так один адрес: `http` ->
+    `https`, `www.` <-> без него, хвостовой слэш, метка рассылки в параметрах.
+    Все четыре различия `normalize_url` сводит сама, и сравнение идёт по её
+    результату, а не по строке ответа."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://a.example/blog/an-article":
+            return httpx.Response(
+                301,
+                headers={"location": "https://www.a.example/blog/an-article/?utm_source=rss"},
+            )
+        return httpx.Response(
+            200, content=_ARTICLE_BODY, headers={"content-type": "text/html; charset=utf-8"}
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("http://a.example/blog/an-article")
+
+    assert result.outcome is Outcome.ACCEPTED, (
+        "тот же самый адрес в другой записи объявлен переехавшим — это ложный отказ "
+        "на каждой странице каждого источника, который отвечает редиректом на https"
+    )
+    assert result.blob is not None
+
+
+async def test_a_listing_that_redirects_within_its_host_is_still_collected(
+    make_downloader,
+) -> None:
+    """ВОПРОС ЗАДАЁТСЯ ТОЛЬКО СТРАНИЦЕ. У точки входа конечный адрес — это
+    БАЗА для достройки ссылок (`urljoin(result.final_url, ...)`), и редирект
+    `/sitemap.xml` -> `/sitemap_index.xml` для неё норма, а не подмена: чем
+    оказалось тело, решает сборщик разбором. Объяви переезд и здесь — и
+    источник, отвечающий редиректом на своей точке входа, не обошёлся бы ни
+    разу, а разбор ленты не начался бы вовсе."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/feed":
+            return httpx.Response(302, headers={"location": "https://a.example/feed/atom.xml"})
+        return httpx.Response(
+            200,
+            content=(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom"><title>Лента</title>'
+                "<id>https://a.example/feed/atom.xml</id></feed>"
+            ).encode(),
+            headers={"content-type": "application/atom+xml; charset=utf-8"},
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/feed", expecting=BodyExpectation.LISTING)
+
     assert result.outcome is Outcome.ACCEPTED
+    assert result.final_url == "https://a.example/feed/atom.xml"
 
 
 async def test_a_redirect_to_a_different_host_is_flagged_offsite(make_downloader) -> None:

@@ -155,6 +155,20 @@ _TASK_STAGES: dict[TaskKind, PipelineStage] = {
 исключение могло случиться на любом шаге обработки, — а стадия задачи
 известна всегда."""
 
+_MAX_REDIRECT_HOPS = 1
+"""Сколько раз подряд адрес имеет право переехать, породив задачу-наследника.
+
+Единица, а не «сколько угодно», и это потолок ЦЕПОЧКИ НАШИХ ЗАДАЧ, а не
+цепочки HTTP-редиректов: последнюю проходит сам httpx и отдаёт нам конечную
+точку (`FetchResult.final_url`), у которой редиректа уже нет. Значит второй
+переезд подряд бывает ровно в одном случае — сайт отвечает по-разному на
+одинаковые запросы. Cato Networks в приёмочном прогоне отвечал именно так:
+то интерстишиалом Incapsula, то редиректом на индекс блога. Распутывать такую
+цепочку нечем, и попытка её пройти означала бы очередь, растущую от чужой
+недетерминированности; поэтому она обрывается названным решением в журнале
+(см. `Pipeline._enqueue_moved_address`).
+"""
+
 _MAX_ERROR_CHARS = 300
 """Сообщение исключения в причине отказа обрезается: `Decision.reason` —
 `TEXT` без предела, но причина читается человеком в общем ряду с остальными,
@@ -523,7 +537,7 @@ class Pipeline:
                                 session, journal, queue, task
                             )
                         else:
-                            outcome = await self._process_fetch_page(session, journal, task)
+                            outcome = await self._process_fetch_page(session, journal, queue, task)
                         # Судьбу задачи решает ТАБЛИЦА исходов (Р5), а не
                         # ветвление по коду и не группа: до этой правки любой
                         # исход закрывал задачу через `complete()`, а `fail()`
@@ -1666,11 +1680,157 @@ class Pipeline:
         )
         return settled.scalar_one_or_none() is not None
 
+    async def _enqueue_moved_address(
+        self,
+        session: AsyncSession,
+        journal: DecisionJournal,
+        queue: TaskQueue,
+        task: ClaimedTask,
+        source: Source,
+        requested: str,
+        result: FetchResult,
+    ) -> None:
+        """Ставит задачу на КОНЕЧНЫЙ адрес переехавшей страницы.
+
+        ЗАЧЕМ ЭТО ВООБЩЕ ЕСТЬ. `Downloader` объявляет редирект в пределах хоста
+        переездом и тела под запрошенным адресом не принимает (см. его
+        докстринг): различить «статья переехала на новый slug» и «нас увели на
+        индекс блога» по одному лишь адресу нельзя, а правило этапа требует при
+        сомнении выбирать видимый отказ. Без этой постановки правило стоило бы
+        материала: 13 из 148 редиректов приёмочного прогона вели на настоящую
+        переехавшую статью, и отказ без продолжения потерял бы их все. С ней
+        обе половины сходятся — переехавшая статья берётся ПОД СВОИМ адресом, а
+        индекс блога, взятый под своим, будет ОДНИМ адресом вместо девяноста
+        шести (дедупликация очереди и ворота адреса схлопывают остальные).
+
+        ЧЕТЫРЕ ПРИЧИНЫ НЕ СТАВИТЬ, и все четыре — не «на всякий случай»:
+
+        1. конечный адрес совпал с запрошенным. Так приходит РАЗМЕТОЧНЫЙ
+           редирект (`classify_body`, тело из одного `<meta refresh>`): HTTP
+           никуда не уводил, ставить задачу значило бы поставить её на себя
+           саму — вечный цикл на одном адресе;
+        2. потолок цепочки переездов. Задача, САМА рождённая переездом, второго
+           наследника не порождает (`_MAX_REDIRECT_HOPS`). httpx проходит
+           цепочку редиректов сам и отдаёт конечную точку, поэтому второй
+           переезд подряд означает недетерминированный ответ сайта — ровно то,
+           чем отвечал Cato Networks, — и цепочку такой длины мы уже не
+           распутываем, а обрываем;
+        3. адрес уже разобран окончательно — те же ворота, что у ссылок
+           листинга (`_is_settled`);
+        4. ворота вежливости запрещают конечный адрес. Спрашиваются ДО
+           постановки, как и для ссылок листинга: запрещённый адрес не имеет
+           права занимать очередь.
+
+        Строку сырья (`raw_item`) эта постановка НЕ создаёт, и `raw_item_id`
+        наследуется от исходной задачи. Сырьё — свидетельство «мы видели вот
+        такую ссылку в листинге», а редирект мы не видели в листинге: это тот
+        же самый материал, у которого сменился адрес. Своя строка сырья на него
+        означала бы, что источник опубликовал две записи там, где опубликовал
+        одну.
+        """
+        moved_to = normalize_url(result.final_url)
+        if moved_to is None or moved_to.value == requested:
+            return
+
+        hops = _task_redirect_hops(task)
+        if hops >= _MAX_REDIRECT_HOPS:
+            await journal.record(
+                stage=PipelineStage.GATE,
+                # Исход НАЗВАННЫЙ, а не обобщённый, и это тот же выбор, что у
+                # потолка числа адресов листинга (`SkipReason.OVER_URL_CAP`):
+                # обрыв по НАШЕМУ потолку не имеет права расти в доле
+                # обобщённых исходов — метрике «мы не умеем назвать, что
+                # произошло», — потому что назвать мы умеем, вот прямо здесь.
+                outcome=Outcome.SOURCE_RULES_FAILED,
+                reason=(
+                    f"переезд второй раз подряд ({hops + 1} при потолке "
+                    f"{_MAX_REDIRECT_HOPS}): цепочка переездов оборвана"
+                ),
+                source_id=task.source_id,
+                url_normalized=moved_to.value,
+                url_raw=result.final_url,
+                source_rules_version=source.parse_rules_version,
+            )
+            return
+
+        if await self._is_settled(session, moved_to.value):
+            await journal.record(
+                stage=PipelineStage.GATE,
+                outcome=Outcome.DUPLICATE_BY_URL,
+                reason="адрес переезда уже разобран: на полке есть публикация с терминальным исходом",
+                source_id=task.source_id,
+                url_normalized=moved_to.value,
+                url_raw=result.final_url,
+                source_rules_version=source.parse_rules_version,
+            )
+            return
+
+        if (
+            await self._robots_allows(journal, task, source, moved_to.value, result.final_url)
+            is None
+        ):
+            return
+
+        queued = await queue.enqueue(
+            TaskSpec(
+                kind=TaskKind.FETCH_PAGE,
+                source_id=task.source_id,
+                url_normalized=moved_to.value,
+                host=moved_to.host,
+                payload={
+                    # Запрос уйдёт по адресу, который назвал сам httpx после
+                    # всех редиректов (`FetchResult.final_url`), а не по
+                    # нормализованной форме: нормализация — функция сравнения и
+                    # сознательно теряет информацию (сверка 3.2, ответ 2).
+                    "url_raw": result.final_url,
+                    "redirect_hops": hops + 1,
+                    **(
+                        {"raw_item_id": str(raw_item_id)}
+                        if (raw_item_id := _task_raw_item_id(task)) is not None
+                        else {}
+                    ),
+                    **(
+                        {"crawl_id": str(crawl_id)}
+                        if (crawl_id := _task_crawl_id(task)) is not None
+                        else {}
+                    ),
+                },
+                url_raw=result.final_url,
+            )
+        )
+        if queued is None:
+            # Живая задача на конечный адрес уже стоит — и это НЕ редкий край,
+            # а самый частый случай: девяносто шесть адресов Cato Networks
+            # переезжают на один и тот же индекс блога, то есть девяносто пять
+            # постановок из девяноста шести отсеиваются здесь. Молчать об этом
+            # нельзя по той же причине, что и у ссылок листинга: журнал ведётся
+            # по УВИДЕННЫМ адресам, а не по поставленным задачам.
+            await journal.record(
+                stage=PipelineStage.GATE,
+                outcome=Outcome.DUPLICATE_BY_URL,
+                reason="живая задача на адрес переезда уже стоит",
+                source_id=task.source_id,
+                url_normalized=moved_to.value,
+                url_raw=result.final_url,
+                source_rules_version=source.parse_rules_version,
+            )
+
     async def _process_fetch_page(
-        self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
+        self,
+        session: AsyncSession,
+        journal: DecisionJournal,
+        queue: TaskQueue,
+        task: ClaimedTask,
     ) -> Outcome:
         """Скачивает одну страницу и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
         (`run_once` спрашивает у него `closes_the_task`).
+
+        ОЧЕРЕДЬ ЗДЕСЬ ПОЯВИЛАСЬ РАДИ ОДНОЙ ВЕТКИ — переехавшего адреса (см.
+        `_enqueue_moved_address`): страница, ответившая редиректом внутри
+        своего хоста, порождает задачу на конечный адрес, как обход листинга
+        порождает задачи на его ссылки. Тем же аргументом и от того же
+        вызывающего, что у `_process_collect_list`, — очередь строится из
+        сессии круга, а не создаётся здесь.
 
         Здесь же — и единственный на весь конвейер вопрос об АДРЕСЕ
         (`closes_the_address`): полка получает строку только тогда, когда
@@ -1764,6 +1924,14 @@ class Pipeline:
             source_rules_version=source.parse_rules_version,
             details=_robots_details(verdict),
         )
+
+        if result.outcome is Outcome.ADDRESS_MOVED:
+            # Адрес переехал: материал берётся ПО КОНЕЧНОМУ АДРЕСУ, отдельной
+            # задачей. Стоит ДО ветки «исход адрес не закрывает» — не потому,
+            # что порядок обязателен (ветка ниже всё равно вернёт исход без
+            # публикации), а потому, что читается это как одно решение:
+            # «под запрошенным адресом не принимаем, за конечным идём».
+            await self._enqueue_moved_address(session, journal, queue, task, source, url, result)
 
         if not closes_the_address(result.outcome):
             # Неудачная загрузка НЕ создаёт строку на полке (ответ 1, пункт 2):
@@ -2061,6 +2229,25 @@ def _task_crawl_id(task: ClaimedTask) -> uuid.UUID | None:
         return None
 
 
+def _task_redirect_hops(task: ClaimedTask) -> int:
+    """Сколько переездов уже прошёл этот адрес — из payload задачи, ЗАЩИТНО,
+    тем же приёмом и по той же причине, что `_task_sitemap_depth`.
+
+    Ноль — не «не смогли прочесть», а «задача поставлена не переездом»: так
+    приходят все задачи от листинга и все, поставленные до появления этой
+    ветки (очередь переживает выкатку). Мусор в payload тоже даёт ноль, и это
+    сознательно: потолок обязан работать от любого значения, а не отключаться
+    им. Направление ошибки при этом дешёвое — лишний ноль означает лишнюю
+    ОДНУ постановку, а не бесконечную цепочку: наследник этой задачи прочтёт
+    свой собственный ключ и упрётся в потолок.
+    """
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("redirect_hops")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return raw
+
+
 def _task_sitemap_depth(task: ClaimedTask) -> int:
     """Глубина вложенности карты сайта из payload задачи — читается ЗАЩИТНО,
     тем же приёмом и по той же причине, что `_task_crawl_id`.
@@ -2312,4 +2499,9 @@ def _fetch_reason(result: FetchResult, *, subject: str) -> str:
     именно было загружено (`subject`: «точка входа источника» / «страница»)."""
     if result.outcome is Outcome.ACCEPTED:
         return f"{subject} получен(а) и принят(а) по содержанию"
+    if result.outcome is Outcome.ADDRESS_MOVED:
+        # Адрес назначения — В САМОЙ причине, а не только в `fetch.final_url`:
+        # журнал читают, когда разбираются, куда делся материал, и «исход:
+        # address_moved» без адреса заставляло бы искать вторую таблицу.
+        return f"{subject} не принят(а): адрес переехал на {result.final_url}"
     return f"{subject} не принят(а), исход: {result.outcome.value}"

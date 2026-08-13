@@ -131,6 +131,13 @@ HEALTH_EFFECT: Mapping[Outcome, HealthEffect] = MappingProxyType(
         Outcome.SOURCE_UNREACHABLE: HealthEffect(False, False, True),
         Outcome.PAGE_NOT_FOUND: HealthEffect(True, False, True),
         Outcome.REDIRECT_OFFSITE: HealthEffect(True, False, True),
+        # «Адрес переехал» — ОТВЕТ источника (он прислал редирект) и при этом
+        # неудача: материала по запрошенному адресу мы не получили. Счётчик
+        # растёт намеренно, и это не придирка к источнику: сайт, отправляющий
+        # сто сорок статейных адресов на индекс своего блога, — ровно то
+        # состояние, ради видимости которого счётчик и заведён. В приёмочном
+        # прогоне такой источник выглядел лучшим из шестидесяти.
+        Outcome.ADDRESS_MOVED: HealthEffect(True, False, True),
         Outcome.BOT_PROTECTION: HealthEffect(True, False, True),
         Outcome.PAYWALL: HealthEffect(True, False, True),
         # Мы туда не ходили вовсе (Р7): запрет читается ДО запроса, поэтому
