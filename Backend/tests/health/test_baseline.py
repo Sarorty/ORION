@@ -128,3 +128,21 @@ async def test_the_baseline_outlives_journal_retention(
 
     assert await db_probe.count_decisions(source.id) < decisions_before
     assert await db_probe.count_observations(source.id) == observations_before
+
+
+async def test_the_observation_is_signed_with_the_current_parse_rules_version(
+    pipeline, session, source, seeded_crawl, db_probe
+):
+    """Версия правил разбора берётся по СВЕЖЕЙ строке реестра
+    (`Pipeline._source_for_task`), а не из слепка в payload задачи.
+
+    Сцена ставится именно так, как это происходит в жизни: обход уже поставлен,
+    и ТОЛЬКО ПОСЛЕ этого куратор правит правила. Слепок payload'а такой правки
+    не видит вовсе, и наблюдение, подписанное вчерашней версией, приписало бы
+    падение полноты не той причине — предыдущей версии правил, которая на самом
+    деле уже не работала."""
+    source.parse_rules_version = 7
+    await session.flush()
+    await pipeline.run_once("w1")
+    observation = await db_probe.single_observation(source.id)
+    assert observation.parse_rules_version == 7
