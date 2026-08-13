@@ -267,8 +267,15 @@ async def test_a_body_that_is_only_a_markup_redirect_never_enqueues_itself(
 
     Тело — настоящая фикстура Arctic Wolf с полки прогона (122 байта, один
     `<meta http-equiv="refresh">`). Задача на конечный адрес здесь означала бы
-    задачу на себя саму, то есть вечный круг по одному адресу; сцена проверяет,
-    что второй задачи не появляется, а обработка сходится."""
+    задачу на себя саму.
+
+    ЖУРНАЛ ПРОВЕРЯЕТСЯ НЕ ДЛЯ ПОЛНОТЫ, а потому, что второй задачи не будет и
+    без этой защиты: постановку отвергла бы уникальность живой задачи на адрес
+    (Р4) — задача в этот момент ещё жива. Отвергла бы МОЛЧА и с ложной записью
+    «живая задача на адрес переезда уже стоит», то есть объявила бы задачу
+    дублем самой себя. Проверено мутацией: без строки `moved_to.value ==
+    requested` утверждение о числе задач остаётся зелёным, а утверждение о
+    журнале — нет."""
     http_routes[_ENTRY_POINT] = _Route(200, _ATOM, body=_feed_pointing_at(_MOVED_FROM))
     http_routes[_MOVED_FROM] = _Route(
         200, _HTML, body=_load_fixture("arctic_wolf_meta_refresh.html")
@@ -284,6 +291,9 @@ async def test_a_body_that_is_only_a_markup_redirect_never_enqueues_itself(
     )
     assert tasks[0].status is TaskStatus.DONE
     assert await _publications(session) == [], "заглушка-редирект легла на полку как статья"
+    assert await _gate_decisions(session) == [], (
+        "адрес объявлен дублем самого себя: решение ворот о собственном адресе задачи"
+    )
     fetched = await session.execute(
         select(Fetch).where(Fetch.url_normalized == "https://a.example/blog/an-article")
     )
