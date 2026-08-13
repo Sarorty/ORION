@@ -1097,7 +1097,22 @@ def parse_args(argv: Sequence[str] | None = None) -> Arguments:
     return Arguments(label=label, report=report, document=document, verify_only=verify_only)
 
 
-def _print_verification(result: CarrierVerification) -> None:
+def print_carrier_verification(result: CarrierVerification) -> None:
+    """Печать итога сверки носителей — ОДНА на всех, кто её печатает.
+
+    Печатают двое: этот скрипт (после записи снимка и в режиме `--verify-only`)
+    и приёмочный прогон (перед постановкой задач). Двух форматов у одного факта
+    быть не должно: разошедшуюся сверку разбирают по выводу, и разбор пришлось
+    бы вести по двум образцам — «Сверка носителей подмножества «…»» против
+    «сверка носителей: снимок '…' и …». Хуже того, копии разъезжались и по
+    потоку: одна писала расхождения в stderr, другая в stdout, то есть
+    `2>/dev/null` у одного вызывающего прятал ровно то, ради чего сверка
+    существует.
+
+    Расхождения идут в stderr намеренно: сверка, которая не сошлась,
+    останавливает и импорт, и прогон, и её причина обязана попасть в тот же
+    поток, куда смотрят при разборе падения.
+    """
     if result.agrees:
         print(
             f"сверка носителей: снимок {result.label!r} и {result.document_path} "
@@ -1137,7 +1152,7 @@ async def _run(args: Arguments) -> int:
                 await session.rollback()
                 print(f"ОТКАЗ: {exc}", file=sys.stderr)
                 return 1
-            _print_verification(result)
+            print_carrier_verification(result)
             if not result.agrees:
                 await session.rollback()
                 if not args.verify_only:

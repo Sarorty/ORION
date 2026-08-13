@@ -69,7 +69,11 @@ from pathlib import Path
 from typing import Any
 
 import sqlalchemy as sa
-from import_reachable_subset import CarrierVerification, SubsetImportError, verify_carriers
+from import_reachable_subset import (
+    SubsetImportError,
+    print_carrier_verification,
+    verify_carriers,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.config import Settings, get_settings
@@ -795,19 +799,6 @@ async def measure(
     outcome.refetch = await refetch_ratio(session, since=since, until=until)
 
 
-def _print_verification(verification: CarrierVerification) -> None:
-    print(f"Сверка носителей подмножества «{verification.label}»:")
-    print(f"    документ: {verification.document_path}")
-    if verification.agrees:
-        print("    снимок в базе и документ совпадают.")
-        return
-    print("    РАСХОЖДЕНИЕ — прогон не начат:")
-    for mismatch in verification.mismatches:
-        print(
-            f"        {mismatch.what}: в базе {mismatch.in_database}, в документе {mismatch.in_document}"
-        )
-
-
 async def main(argv: Sequence[str] | None = None) -> int:
     """Порядок шагов жёсткий: сверка носителей → постановка задач → обход →
     окно из данных → метрика. Снимок, сверенный после прогона, ничем не
@@ -828,7 +819,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             except (OSError, SubsetImportError) as error:
                 print(f"Сверка носителей не состоялась: {error}", file=sys.stderr)
                 return EXIT_SETUP_FAILED
-            _print_verification(verification)
+            print_carrier_verification(verification)
             if not verification.agrees:
                 return EXIT_SETUP_FAILED
             sources = await reachable_sources(session, args.subset)
