@@ -291,6 +291,11 @@ class RunOutcome:
     refetch: float | None = None
     memory_limit_bytes: int | None = None
     rss_samples: list[tuple[float, int]] = field(default_factory=list)
+    memory_watchdog_available: bool = True
+    """Умел ли прогон вообще мерить RSS. Отдельно от пустого списка
+    замеров: пустой список означает и «мерить нечем», и «прогон короче
+    периода замера», а это два разных сообщения читателю отчёта — во
+    втором случае защита работала."""
 
 
 async def reachable_sources(session: AsyncSession, label: str) -> list[Source]:
@@ -469,6 +474,7 @@ def install_time_bomb(seconds: float) -> None:
         os._exit(EXIT_NOT_ACCEPTANCE)
 
     signal.signal(signal.SIGALRM, detonate)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
 
 
 def _percent(value: float | None) -> str:
@@ -508,6 +514,15 @@ def format_report(outcome: RunOutcome) -> str:
         add(
             f"Пик RSS за прогон:         {peak / 1048576:.1f} МиБ ({len(outcome.rss_samples)} замеров)"
         )
+    elif not outcome.memory_watchdog_available:
+        # ОТСУТСТВИЕ СТОРОЖА НАЗЫВАЕТСЯ ВСЛУХ. `/proc/self/statm` есть только в
+        # Linux; вне его сторож памяти молча ничего не делает, и в отчёте это
+        # выглядит просто как пропавшая строка «Пик RSS» — то есть как мелочь
+        # оформления, а не как выключённая защита. Строка ниже превращает
+        # молчание в заявление.
+        add("Сторож памяти:             НЕ РАБОТАЛ — RSS на этой системе не читается")
+    else:
+        add("Пик RSS за прогон:         замеров не набралось (прогон короче периода замера)")
     add("")
     add(
         f"Кругов: {outcome.drain.rounds}, взято задач: {outcome.drain.claimed}, "
@@ -532,7 +547,13 @@ def format_report(outcome: RunOutcome) -> str:
 
     rate = outcome.rate
     add("-" * 78)
-    add("ЧИСЛО 1. ДОЛЯ УСПЕШНЫХ СКАЧИВАНИЙ (порог ≥ 0,9)")
+    # Порог в заголовке — ИЗ КОНСТАНТЫ, а не литералом. Литерал был бы третьей
+    # копией одного числа (первая — здесь, вторая — в `api/app.py`), и её не
+    # сторожил бы никто: вердикт строкой ниже считается по константе, так что
+    # разъехавшийся заголовок печатал бы «порог ≥ 0,9 — взят: False» при
+    # фактическом пороге 0,8, и читалось бы это как ошибка счёта.
+    threshold_text = f"{DOWNLOAD_SUCCESS_THRESHOLD:.2f}".replace(".", ",")
+    add(f"ЧИСЛО 1. ДОЛЯ УСПЕШНЫХ СКАЧИВАНИЙ (порог ≥ {threshold_text})")
     add("-" * 78)
     add(f"    download_success_rate = {_percent(rate.value)}")
     add(
@@ -620,8 +641,16 @@ def format_report(outcome: RunOutcome) -> str:
 
 def report_as_json(outcome: RunOutcome) -> dict[str, Any]:
     """Тот же отчёт машинно-читаемо: сравнивать два прогона глазами по
-    восьмидесяти строкам текста — это способ не заметить разницу."""
-    rate = outcome.rate
+    восьмидесяти строкам текста — это способ не заметить разницу.
+
+    ПРАВИЛО «ОБОРВАННЫЙ ПРОГОН ЧИСЕЛ НЕ ПРЕДЪЯВЛЯЕТ» ДЕЙСТВУЕТ И ЗДЕСЬ, своим
+    ветвлением, а не порядком вызовов у вызывающего. `main` сегодня считает
+    метрику только при несработавшем потолке, то есть `rate` при обрыве и так
+    `None`, — но это свойство ОДНОГО вызывающего, а не представления. Второй
+    вызывающий (сравнение двух прогонов из шага 6 методики) получил бы JSON с
+    числами по оборванному прогону, и они выглядели бы обычными.
+    """
+    rate = None if outcome.drain.ceiling is not None else outcome.rate
     payload: dict[str, Any] = {
         "subset": outcome.label,
         "started_at": outcome.started_at.isoformat(),
@@ -629,9 +658,14 @@ def report_as_json(outcome: RunOutcome) -> dict[str, Any]:
         "duration_s": (outcome.finished_at - outcome.started_at).total_seconds(),
         "memory_limit_bytes": outcome.memory_limit_bytes,
         "rss_samples": [{"elapsed_s": e, "rss_bytes": v} for e, v in outcome.rss_samples],
+        "memory_watchdog_available": outcome.memory_watchdog_available,
         "rounds": outcome.drain.rounds,
         "claimed": outcome.drain.claimed,
         "settled": outcome.drain.settled,
+        # Число тихих кругов печатает текстовый отчёт, и машинному оно нужнее:
+        # именно оно отвечает на вопрос «прогон досидел или у него кончились
+        # круги», а сравнение двух прогонов делается по JSON.
+        "quiet_rounds": outcome.drain.quiet_rounds,
         "converged": outcome.drain.converged,
         "ceiling": outcome.drain.ceiling,
         "window": {
@@ -896,6 +930,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             drain=drain,
             memory_limit_bytes=container_memory_limit_bytes(),
             rss_samples=watchdog.samples,
+            memory_watchdog_available=watchdog.available,
         )
 
         if drain.ceiling is None:
