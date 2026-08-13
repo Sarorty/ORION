@@ -265,15 +265,19 @@ async def test_a_source_whose_type_has_no_collector_says_so_in_the_queue(
     session, pipeline, http_routes
 ):
     """Отказ, у которого ответа сервера нет и быть не может: к источнику не
-    ходили вовсе. Ветка не единственная такая (`_record_missing_source`,
-    `_record_barren_listing`, запрет `robots.txt` — той же природы), и сторож
-    здесь на неё одну потому, что она ЕДИНСТВЕННАЯ ИЗ НИХ ДОСТИЖИМА СЦЕНОЙ:
-    удалить источник у живой задачи не даёт внешний ключ (`ondelete=RESTRICT`), а
-    запрет `robots.txt` закрывает задачу через `complete()` и в `fail()` не
-    попадает вовсе.
+    ходили вовсе — сборщика для его типа нет, и тело мы всё равно выбросили бы.
 
     Проверяется, что причина называет ТИП источника: по нему видно, какого
     сборщика не хватает, без похода в реестр.
+
+    Соседние ветки той же природы разошлись по трём разным судьбам, и это
+    названо здесь, чтобы список сторожей не выглядел произвольным:
+    `_record_barren_listing` сторожится следующим тестом; запрет `robots.txt`
+    не сторожится ничем и не может — он закрывает задачу через `complete()` и
+    в `fail()` не попадает вовсе; `_record_missing_source` сценой недостижим —
+    удалить источник, пока его задача жива, не даёт внешний ключ
+    (`ondelete=RESTRICT`), поэтому его причина держится только типом
+    `_TaskOutcome`, требующим `str`.
     """
     listing = Source(
         name="Источник без сборщика",
@@ -293,6 +297,45 @@ async def test_a_source_whose_type_has_no_collector_says_so_in_the_queue(
     assert task.last_outcome == Outcome.SOURCE_RULES_FAILED
     assert task.last_error == (
         "сборщика для типа источника listing нет: разбирать листинг нечем, к источнику не ходили"
+    )
+
+
+async def test_a_listing_that_yielded_nothing_says_what_it_lost_and_why(
+    session, pipeline, source, http_routes
+):
+    """Отказ, у которого ответ сервера был и был ПРИНЯТ: лента пришла целой, а
+    записей из неё не извлеклось ни одной. Факты ответа («HTTP 200, тело столько
+    -то») здесь ничего не объясняют — они верны и у всех успешных обходов, —
+    поэтому причиной идут СЛОВА РАЗБОРА: сколько записей потеряно и по каким
+    причинам. Тот же разбор уезжает в журнал ОДНИМ выражением, разъехаться им
+    нечем.
+
+    Отличие от «сегодня не публиковали» — то самое, из-за которого у
+    предшественника полнота сбора была 21,4%: пустая лента остаётся законным
+    `accepted`, а непустая, из которой ничего не извлеклось, это сломанные
+    правила разбора.
+    """
+    entry_without_link = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>Лента без ссылок</title>"
+        f"<id>{_ENTRY_POINT}</id>"
+        "<updated>2026-08-01T12:00:00Z</updated>"
+        "<entry><title>Запись без ссылки</title>"
+        "<published>2026-08-01T09:00:00Z</published></entry>"
+        "</feed>"
+    ).encode()
+    http_routes[_ENTRY_POINT] = _Route(200, _ATOM, body=entry_without_link)
+    await pipeline.enqueue_source(source)
+
+    await drain(pipeline, session)
+
+    task = await _task_of_kind(session, TaskKind.COLLECT_LIST)
+    assert task.status == TaskStatus.DEAD
+    assert task.last_outcome == Outcome.SOURCE_RULES_FAILED
+    assert task.last_error == (
+        "листинг непуст, но не дал ни одной записи: записей ленты пропущено при разборе: 1; "
+        "по причинам: ссылки нет вовсе: 1"
     )
 
 
