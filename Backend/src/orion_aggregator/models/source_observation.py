@@ -58,6 +58,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from orion_aggregator.db.base import Base
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
+from orion_aggregator.models.robots_txt import UNAVAILABLE_KIND_CHECK
 
 _ENUM_LENGTH = 32
 """Тот же запас, что в models/source.py, models/fetch.py, models/decision.py."""
@@ -106,6 +107,10 @@ class SourceObservation(Base):
         # Горячий запрос доли неудач: последние N наблюдений одного источника.
         sa.Index("ix_source_observation_source_id_observed_at", "source_id", "observed_at"),
         sa.Index("ix_source_observation_crawl_id", "crawl_id"),
+        # Горячий запрос покрытия подмножества (`metrics.download_success_rate`):
+        # последнее наблюдение каждого источника за окно.
+        sa.Index("ix_source_observation_observed_at", "observed_at"),
+        sa.CheckConstraint(UNAVAILABLE_KIND_CHECK, name="unavailable_kind"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True, autoincrement=True)
@@ -136,6 +141,32 @@ class SourceObservation(Base):
     outcome: Mapped[Outcome] = mapped_column(_enum_column(Outcome), nullable=False)
     outcome_group: Mapped[OutcomeGroup] = mapped_column(_enum_column(OutcomeGroup), nullable=False)
     counts_as_failure: Mapped[bool] = mapped_column(nullable=False)
+    unavailable_kind: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
+    """ВИД НЕДОСТУПНОСТИ `robots.txt` на момент обхода — та же колонка и тот же
+    словарь значений, что в `models/robots_txt.py` (`UNAVAILABLE_KINDS`), а не
+    второй список рядом с первым.
+
+    ЗАЧЕМ ОНА ЗДЕСЬ, ЕСЛИ ОНА УЖЕ ЕСТЬ В КЭШЕ `robots.txt`. Кэш отвечает на
+    вопрос «как хост ведёт себя СЕЙЧАС» и перезаписывается следующим замером;
+    наблюдение отвечает «что было в ТОМ обходе» и не переписывается никогда. Без
+    своей копии вид недоступности прошлого обхода восстановить нечем — ровно как
+    и остальные поля базовой линии.
+
+    ЧТО НА НЕЙ ДЕРЖИТСЯ. Покрытие подмножества
+    (`metrics.download_success_rate`) обязано отличить «владелец сайта запретил»
+    от «хост не отвечал». Оба состояния приходят ОДНИМ исходом
+    (`robots_disallowed`): по RFC 9309 §2.3.1.4 недостижимый `robots.txt` значит
+    полный запрет. До этой колонки различие лежало только в `details` решения,
+    то есть в свободном JSON, — и покрытие пришлось бы считать разбором текста.
+    Разница не косметическая: первое — законное исключение из знаменателя,
+    второе — потерянный материал, от потери которого метрика УЛУЧШАЕТСЯ.
+
+    NULL значит «недоступности не было»: либо обход состоялся, либо запрет
+    пришёл от НАСТОЯЩЕГО ПРАВИЛА в прочитанном файле. Двусмысленности при этом
+    нет — её снимает исход: разрешающие виды (`absent_4xx`, `unparsable_body`) с
+    `robots_disallowed` не встречаются, а запрещающие (`undefined_5xx`,
+    `unreachable`) без него не встречаются тоже.
+    """
 
     # --- Ответ источника: по этим полям различаются «не понимаем» и «не пускают» ---
     status_code: Mapped[int | None] = mapped_column(nullable=True)

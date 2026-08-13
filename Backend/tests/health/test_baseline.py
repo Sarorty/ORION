@@ -2,7 +2,7 @@
 состояния деградации. Задним числом не восстанавливается (Р6)."""
 
 import pytest
-from pipeline.conftest import drain
+from pipeline.conftest import _Route, drain
 
 from orion_aggregator.collectors.protocol import SkipReason
 from orion_aggregator.domain.outcomes import Outcome
@@ -146,3 +146,82 @@ async def test_the_observation_is_signed_with_the_current_parse_rules_version(
     await pipeline.run_once("w1")
     observation = await db_probe.single_observation(source.id)
     assert observation.parse_rules_version == 7
+
+
+# ---------------------------------------------------------------------------
+# Вид недоступности `robots.txt` в наблюдении — прод-путём, а не своей вставкой.
+#
+# ЗАЧЕМ КОЛОНКА. Покрытие подмножества (`metrics.download_success_rate`) обязано
+# отличить «владелец сайта запретил» от «хост не отвечал»: первое — законное
+# исключение из знаменателя, второе — потерянный материал, ОТ ПОТЕРИ КОТОРОГО
+# ДОЛЯ УСПЕШНЫХ СКАЧИВАНИЙ РАСТЁТ. Оба состояния приходят ОДНИМ исходом
+# `robots_disallowed` (RFC 9309 §2.3.1.4: правил не знаем — значит нельзя), и
+# различает их только вид недоступности.
+#
+# ПОЧЕМУ ЗДЕСЬ, А НЕ В ТЕСТАХ МЕТРИКИ. Метрика читает колонку; заполняет её
+# конвейер. Сцены, кладущие наблюдение своей вставкой, зеленели бы и при
+# конвейере, который не проставляет вид вовсе, — а именно этого и достаточно,
+# чтобы покрытие молча записало упавший хост в «запрещённые правилом».
+# ---------------------------------------------------------------------------
+
+_ROBOTS_TXT = "https://a.example/robots.txt"
+_ROBOTS_FORBIDS_THE_FEED = b"User-agent: *\nDisallow: /feed\n"
+
+
+async def test_a_refusal_by_a_robots_rule_leaves_no_unavailability_kind(
+    pipeline, source, health_routes, seeded_crawl, db_probe
+):
+    """Правило владельца сайта: файл прочитан, запрет объявлен явно. Вид
+    недоступности пуст — недоступности не было, был ЗАПРЕТ."""
+    health_routes[_ROBOTS_TXT] = _Route(200, "text/plain", body=_ROBOTS_FORBIDS_THE_FEED)
+
+    await pipeline.run_once("w1")
+
+    observation = await db_probe.single_observation(source.id)
+    assert observation.outcome == Outcome.ROBOTS_DISALLOWED
+    assert observation.unavailable_kind is None
+
+
+async def test_a_robots_txt_answering_5xx_names_the_unavailability_in_the_observation(
+    pipeline, source, health_routes, seeded_crawl, db_probe
+):
+    """Случай ThreatPost: `/robots.txt` ответил 503 — правил мы не знаем, и по
+    RFC 9309 §2.3.1.4 это полный запрет. ИСХОД ТОТ ЖЕ, что у запрета правилом, и
+    без вида недоступности эти два состояния в базовой линии неразличимы."""
+    health_routes[_ROBOTS_TXT] = _Route(503, "text/plain", body=b"unavailable")
+
+    await pipeline.run_once("w1")
+
+    observation = await db_probe.single_observation(source.id)
+    assert observation.outcome == Outcome.ROBOTS_DISALLOWED
+    assert observation.unavailable_kind == "undefined_5xx"
+
+
+async def test_a_host_that_answers_nothing_names_the_unavailability_in_the_observation(
+    pipeline, source, health_routes, seeded_crawl, db_probe
+):
+    """Хост, лежащий целиком: до `/robots.txt` не доходит даже соединение. Это
+    ровно тот случай, на котором доля успешных скачиваний УЛУЧШАЕТСЯ — решение
+    уходит на стадию ворот, и знаменатель теряет все страницы источника разом."""
+    health_routes[_ROBOTS_TXT] = _Route(0, "text/plain", unreachable=True)
+
+    await pipeline.run_once("w1")
+
+    observation = await db_probe.single_observation(source.id)
+    assert observation.outcome == Outcome.ROBOTS_DISALLOWED
+    assert observation.unavailable_kind == "unreachable"
+
+
+async def test_a_successful_crawl_records_the_kind_the_gate_actually_saw(
+    pipeline, source, seeded_crawl, db_probe
+):
+    """Вид пишется ПО ВЕРДИКТУ, а не по исходу обхода: маршрутов `/robots.txt`
+    у фикстуры нет, хост отвечает 404 — «файла нет, ограничений нет» (RFC 9309
+    §2.3.1.3), ходить можно. Разрешающий вид в наблюдении остаётся, и это не
+    противоречие: колонка отвечает на вопрос «что было с `robots.txt`», а
+    запрет или разрешение читается из исхода."""
+    await pipeline.run_once("w1")
+
+    observation = await db_probe.single_observation(source.id)
+    assert observation.outcome == Outcome.ACCEPTED
+    assert observation.unavailable_kind == "absent_4xx"

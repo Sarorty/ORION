@@ -397,8 +397,8 @@ class DrainResult:
 
 
 _OBSERVATION_COLUMNS = (
-    "crawl_id, task_id, outcome, outcome_group, counts_as_failure, status_code, "
-    "content_size, content_sha256, elapsed_ms, links_found, links_skipped, "
+    "crawl_id, task_id, outcome, outcome_group, counts_as_failure, unavailable_kind, "
+    "status_code, content_size, content_sha256, elapsed_ms, links_found, links_skipped, "
     "links_passed_gate, links_enqueued, schedule_lag_s, parse_rules_version, observed_at"
 )
 

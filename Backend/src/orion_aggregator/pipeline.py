@@ -66,7 +66,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType, TracebackType
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from urllib.parse import urljoin
 
 from sqlalchemy import select
@@ -85,7 +85,12 @@ from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.domain.url import NormalizedUrl, normalize_url
 from orion_aggregator.fetching.classify import BodyExpectation
 from orion_aggregator.fetching.downloader import Downloader, FetchResult, Validators
-from orion_aggregator.fetching.robots import RobotsGate, RobotsVerdict, override_is_signed
+from orion_aggregator.fetching.robots import (
+    RobotsGate,
+    RobotsVerdict,
+    UnavailableKind,
+    override_is_signed,
+)
 from orion_aggregator.health import CrawlObservation, SourceHealth
 from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.fetch import Fetch
@@ -733,19 +738,16 @@ class Pipeline:
         # правил разбора), и три отдельных чтения означали бы три ответа на один
         # вопрос — с окном между ними, в которое куратор правит переопределение.
         source = await self._source_for_task(session, task)
-        outcome, result = await self._collect_from_entry_point(
-            session, journal, queue, task, source, counters
-        )
-        await self._record_crawl(session, task, source, outcome, result, counters)
-        return outcome
+        run = await self._collect_from_entry_point(session, journal, queue, task, source, counters)
+        await self._record_crawl(session, task, source, run, counters)
+        return run.outcome
 
     async def _record_crawl(
         self,
         session: AsyncSession,
         task: ClaimedTask,
         source: Source | None,
-        outcome: Outcome,
-        result: FetchResult | None,
+        run: _EntryPointRun,
         counters: _CrawlCounters,
     ) -> None:
         """Наблюдение за источником и его здоровье — В ТОЙ ЖЕ транзакции, что и
@@ -776,15 +778,16 @@ class Pipeline:
         health = SourceHealth(session, self._settings)
         crawl_id = _task_crawl_id(task)
         if crawl_id is None or source is None:
-            await health.after_task(source_id=task.source_id, outcome=outcome)
+            await health.after_task(source_id=task.source_id, outcome=run.outcome)
             return
+        result = run.result
         blob = result.blob if result is not None else None
         await health.after_crawl(
             CrawlObservation(
                 crawl_id=crawl_id,
                 source_id=source.id,
                 task_id=task.id,
-                outcome=outcome,
+                outcome=run.outcome,
                 status_code=result.status_code if result is not None else None,
                 content_size=blob.size if blob is not None else None,
                 content_sha256=blob.sha256 if blob is not None else None,
@@ -795,6 +798,7 @@ class Pipeline:
                 links_enqueued=counters.links_enqueued,
                 schedule_lag_s=_task_schedule_lag_s(task),
                 parse_rules_version=source.parse_rules_version,
+                unavailable_kind=run.robots_unavailable_kind,
             )
         )
 
@@ -856,10 +860,33 @@ class Pipeline:
         url_normalized: str | None,
         url_raw: str,
     ) -> RobotsVerdict | None:
+        """Вердикт ворот в форме «идти можно / нельзя»: вердикт либо `None`.
+
+        Тонкая обёртка над `_robots_verdict` — тем единственным местом, где
+        вердикт спрашивается и где пишется отказ. Две формы одного вопроса
+        существуют потому, что вызывающих два рода: большинству нужен ровно
+        ответ «пускают ли», а обходу точки входа нужен ещё и ВИД
+        НЕДОСТУПНОСТИ отказа — он уезжает в наблюдение за источником и там
+        отличает «владелец сайта запретил» от «хост не отвечал». Читать вид из
+        кэша вторым запросом нельзя (см. `_robots_verdict`), а обнулять форму
+        `None` для всех — значит заставить каждого вызывающего писать
+        `verdict.allowed` там, где вопрос у него ровно бинарный.
+        """
+        verdict = await self._robots_verdict(journal, task, source, url_normalized, url_raw)
+        return verdict if verdict.allowed else None
+
+    async def _robots_verdict(
+        self,
+        journal: DecisionJournal,
+        task: ClaimedTask,
+        source: Source,
+        url_normalized: str | None,
+        url_raw: str,
+    ) -> RobotsVerdict:
         """ЕДИНСТВЕННОЕ место, где спрашивается вердикт ворот и пишется отказ.
 
-        Возвращает вердикт, если идти можно, и `None`, если нельзя, — отказ к
-        этому моменту уже записан решением стадии GATE. Стадия существенна:
+        Возвращает вердикт ВСЕГДА — в том числе запрещающий, уже записанный
+        решением стадии GATE к моменту возврата. Стадия существенна:
         `robots_disallowed` — решение ВОРОТ, а не загрузки, и посчитав его
         решением стадии загрузки, мы получили бы приёмочную метрику, которая
         падает ровно оттого, что мы стали вежливее, — то есть метрику,
@@ -894,7 +921,7 @@ class Pipeline:
                 ),
             },
         )
-        return None
+        return verdict
 
     async def _record_missing_source(
         self, journal: DecisionJournal, task: ClaimedTask, url_raw: str
@@ -1094,7 +1121,7 @@ class Pipeline:
         task: ClaimedTask,
         source: Source | None,
         counters: _CrawlCounters,
-    ) -> tuple[Outcome, FetchResult | None]:
+    ) -> _EntryPointRun:
         """Обходит листинг источника и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
         обхода (`run_once` спрашивает у него `closes_the_task`), вместе с
         итогом загрузки самой точки входа — из него наблюдение берёт код
@@ -1123,14 +1150,16 @@ class Pipeline:
         crawl_id = _task_crawl_id(task)
         entry_point_normalized = normalize_url(entry_point_url)
         if source is None:
-            return await self._record_missing_source(journal, task, entry_point_url), None
+            return _EntryPointRun(
+                await self._record_missing_source(journal, task, entry_point_url), None
+            )
 
         # ЧЕМ ЧИТАТЬ — СПРАШИВАЕТСЯ ДО ЗАПРОСА, и это не порядок строк.
         # Источник, разбирать который нечем, не стоит чужому хосту ни одного
         # запроса: тело мы всё равно выбросим, а отказ будет тот же самый.
         collector = collector_for(source.type, self._settings)
         if collector is None:
-            return (
+            return _EntryPointRun(
                 await self._record_missing_collector(
                     journal,
                     task,
@@ -1144,17 +1173,22 @@ class Pipeline:
         # ВОРОТА ВЕЖЛИВОСТИ ДО ЗАПРОСА, а не после ответа. Иначе запрет
         # узнавался бы постфактум — ровно та болезнь предшественника, из-за
         # которой пятнадцать доменов отвечали отказом в каждом из 127 циклов.
-        verdict = await self._robots_allows(
+        # Спрашивается ПОЛНЫЙ вердикт, а не «пускают ли»: вид недоступности
+        # отказа уезжает в наблюдение за источником и там отличает «владелец
+        # сайта запретил» от «хост не отвечал». Оба состояния приходят одним
+        # исходом (RFC 9309 §2.3.1.4), и без вида покрытие подмножества считало
+        # бы потерянный материал законным исключением.
+        verdict = await self._robots_verdict(
             journal,
             task,
             source,
             entry_point_normalized.value if entry_point_normalized is not None else None,
             entry_point_url,
         )
-        if verdict is None:
+        if not verdict.allowed:
             # Отказ уже записан решением стадии GATE. Строки слоя загрузок нет и
             # быть не должно: она означала бы попытку, которой не было.
-            return Outcome.ROBOTS_DISALLOWED, None
+            return _EntryPointRun(Outcome.ROBOTS_DISALLOWED, None, verdict.unavailable_kind)
 
         # `url_normalized` в схеме NOT NULL, а нормализация может не состояться
         # (точка входа с неподдерживаемой схемой, битый адрес в реестре). Тогда
@@ -1208,6 +1242,7 @@ class Pipeline:
             source_id=task.source_id,
             url_normalized=entry_point_key,
             result=result,
+            stage=PipelineStage.COLLECT,
         )
         session.add(fetch_row)
         await session.flush()
@@ -1236,12 +1271,12 @@ class Pipeline:
                 validators, entry_point_key, result, task, fetch_row, previous=stored
             )
             # Счётчики ссылок остаются `None` — до подсчёта не дошли (см. ниже).
-            return result.outcome, result
+            return _EntryPointRun(result.outcome, result, verdict.unavailable_kind)
         if result.outcome is not Outcome.ACCEPTED or result.blob is None:
             # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
             # означал бы «листинг не дал ни одной ссылки» — совсем другое
             # состояние источника, и различить их потом будет нечем.
-            return result.outcome, result
+            return _EntryPointRun(result.outcome, result, verdict.unavailable_kind)
 
         content = await self._blobs.get(result.blob.sha256)
         try:
@@ -1274,7 +1309,7 @@ class Pipeline:
             )
             # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
             # означал бы «листинг не дал ни одной ссылки», а мы его не прочли.
-            return failure.outcome, result
+            return _EntryPointRun(failure.outcome, result, verdict.unavailable_kind)
 
         # ПОТОЛОК ЧИСЛА АДРЕСОВ — ЗДЕСЬ, У КОНВЕЙЕРА, а не у сборщика: сборщик
         # чистая функция разбора, а сколько адресов брать за проход — вопрос о
@@ -1302,11 +1337,12 @@ class Pipeline:
             # оба состояния выглядели одинаково («сегодня новостей нет»), и
             # полнота сбора была 21,4%. Пустой листинг (`entries` и `skipped`
             # оба пусты) остаётся законным исходом `accepted`.
-            return (
+            return _EntryPointRun(
                 await self._record_barren_listing(
                     journal, task, source, by_reason, entry_point_normalized, entry_point_url
                 ),
                 result,
+                verdict.unavailable_kind,
             )
 
         # Дедупликация ВНУТРИ одного прохода — по множеству в памяти (ответ 1,
@@ -1498,7 +1534,7 @@ class Pipeline:
         await _store_validators(
             validators, entry_point_key, result, task, fetch_row, previous=stored
         )
-        return result.outcome, result
+        return _EntryPointRun(result.outcome, result, verdict.unavailable_kind)
 
     async def _journal_skipped_entries(
         self,
@@ -1663,6 +1699,7 @@ class Pipeline:
             source_id=task.source_id,
             url_normalized=url,
             result=result,
+            stage=PipelineStage.FETCH,
             # Обход, чьей страницей является эта загрузка, — из payload задачи,
             # читаемого защитно: задачи, поставленные до появления обходов,
             # законно приходят без него (очередь переживает выкатку), и `None`
@@ -1882,6 +1919,7 @@ def _fetch_row(
     source_id: uuid.UUID | None,
     url_normalized: str,
     result: FetchResult,
+    stage: PipelineStage,
     crawl_id: uuid.UUID | None = None,
 ) -> Fetch:
     """Строка слоя загрузок по итогу одной попытки — ОДНА на обе стадии.
@@ -1905,10 +1943,19 @@ def _fetch_row(
     длительность), и пометив её ещё и здесь, мы удвоили бы знаменатель величины
     «доля принятых публикаций от числа скачанных за обход» — она про СТРАНИЦЫ,
     а листинг публикацией не становится никогда.
+
+    `stage` — ИМЕНОВАННЫЙ И ОБЯЗАТЕЛЬНЫЙ, и умолчания у него нет намеренно.
+    Значение по умолчанию здесь означало бы, что третья точка записи,
+    добавленная через полгода, молча припишется к странице, — а именно на этом
+    и стояла ложная метрика повторных скачиваний: обе существующие точки зовут
+    ЭТУ функцию, и опрос точки входа считался страницей (`models/fetch.py`,
+    докстринг колонки). Забывший вызывающий обязан получить отказ, а не
+    умолчание.
     """
     return Fetch(
         source_id=source_id,
         crawl_id=crawl_id,
+        stage=stage,
         url_normalized=url_normalized,
         final_url=result.final_url,
         status_code=result.status_code,
@@ -2079,6 +2126,29 @@ def _skipped_reason(skipped: dict[str, int]) -> str:
         if reason in skipped
     ]
     return f"записей ленты пропущено при разборе: {total}; по причинам: {', '.join(parts)}"
+
+
+class _EntryPointRun(NamedTuple):
+    """Итог обхода точки входа: три ответа, а не два.
+
+    Третий появился вместе с покрытием подмножества (`metrics`): наблюдение за
+    источником обязано отличить «владелец сайта запретил» от «хост не отвечал»,
+    а оба состояния приходят ОДНИМ исходом `robots_disallowed` — по RFC 9309
+    §2.3.1.4 недостижимый `robots.txt` значит полный запрет. Различает их
+    только вид недоступности из вердикта ворот, и взять его можно ровно здесь:
+    перечитать кэш `robots.txt` вторым запросом нельзя (другой воркер успевает
+    переписать строку повторным замером того же хоста — см. `_robots_verdict`).
+
+    `None` в третьем поле значит «недоступности не было»: либо обход состоялся,
+    либо запрет пришёл от НАСТОЯЩЕГО правила в прочитанном файле. Умолчание
+    оставлено только у него и только для двух ранних возвратов, где вердикта
+    ещё не спрашивали вовсе (источника нет в реестре, сборщика для его типа
+    нет).
+    """
+
+    outcome: Outcome
+    result: FetchResult | None
+    robots_unavailable_kind: UnavailableKind | None = None
 
 
 @dataclass

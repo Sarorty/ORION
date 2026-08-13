@@ -265,6 +265,10 @@ def make_observations(
                         links_enqueued=None,
                         schedule_lag_s=None,
                         parse_rules_version=observed.parse_rules_version,
+                        # Вида недоступности `robots.txt` у наблюдений этой фикстуры нет:
+                        # обход либо удался, либо до ворот не дошёл. Поле обязательное и
+                        # без умолчания намеренно — см. `health.CrawlObservation`.
+                        unavailable_kind=None,
                     )
                 )
 
@@ -299,6 +303,10 @@ def make_crawls(health: SourceHealth) -> Callable[..., Awaitable[None]]:
                 links_enqueued=None,
                 schedule_lag_s=None,
                 parse_rules_version=observed.parse_rules_version,
+                # Вида недоступности `robots.txt` у наблюдений этой фикстуры нет:
+                # обход либо удался, либо до ворот не дошёл. Поле обязательное и
+                # без умолчания намеренно — см. `health.CrawlObservation`.
+                unavailable_kind=None,
             )
         )
 
@@ -450,6 +458,10 @@ async def aged_observations_and_decisions(
                 links_enqueued=3,
                 schedule_lag_s=0.0,
                 parse_rules_version=source.parse_rules_version,
+                # Вида недоступности `robots.txt` у наблюдений этой фикстуры нет:
+                # обход либо удался, либо до ворот не дошёл. Поле обязательное и
+                # без умолчания намеренно — см. `health.CrawlObservation`.
+                unavailable_kind=None,
             )
         )
         await journal.record(

@@ -77,6 +77,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, group_of
+from orion_aggregator.fetching.robots import UnavailableKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +208,19 @@ class CrawlObservation:
     links_enqueued: int | None
     schedule_lag_s: float | None
     parse_rules_version: int
+    unavailable_kind: UnavailableKind | None
+    """Вид недоступности `robots.txt` в ЭТОМ обходе — из вердикта ворот, и
+    ниоткуда больше (перечитывание кэша дало бы вид от чужого, более позднего
+    замера того же хоста).
+
+    ПОЛЕ БЕЗ УМОЛЧАНИЯ, И ЭТО РЕШЕНИЕ. Умолчание `None` означало бы, что новая
+    точка записи наблюдений, добавленная через полгода, молча назовёт лежащий
+    хост «запрещённым правилом владельца» — то есть запишет нашу потерю
+    материала в законное исключение. Направление ошибки ровно то, ради которого
+    покрытие подмножества и заведено, поэтому забывший вызывающий обязан
+    получить отказ, а не умолчание (тот же приём, что у обязательного `stage`
+    в `pipeline._fetch_row`).
+    """
 
 
 # ОДИН `UPDATE` БЕЗ ЧТЕНИЯ СТРОКИ. Два воркера, обрабатывающие задачи одного
@@ -456,6 +470,7 @@ class SourceHealth:
                 links_enqueued=observation.links_enqueued,
                 schedule_lag_s=observation.schedule_lag_s,
                 parse_rules_version=observation.parse_rules_version,
+                unavailable_kind=observation.unavailable_kind,
             )
         )
         await self._session.flush()

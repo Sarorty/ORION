@@ -41,6 +41,7 @@ import sqlalchemy.exc
 
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.journal import PipelineStage
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import (
     Publication,
@@ -192,6 +193,7 @@ async def test_deleting_a_source_keeps_fetch_rows_and_only_clears_the_link(sessi
         final_url="https://cascade.example/four",
         status_code=200,
         outcome=Outcome.ACCEPTED,
+        stage=PipelineStage.FETCH,
     )
     session.add(fetch)
     await session.flush()
