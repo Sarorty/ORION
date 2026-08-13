@@ -424,6 +424,27 @@ Cloudflare` (30), `Just a moment — почему проверки Cloudflare л
 не середина: при сомнении правило смещено к видимому отказу, поэтому
 порог поднят настолько, насколько позволяют известные статьи."""
 
+_REFRESH_TARGET_PATTERN = re.compile(r"\burl\s*=", re.IGNORECASE)
+"""Есть ли в `content` тега обновления АДРЕС, на который он уводит
+(`content="0;URL='https://…'"`). Без адреса тег означает перезагрузку той же
+страницы (`content="30"`), а это не переезд: назвать его переездом значило бы
+назвать адрес, которого нет, — и конвейер поставил бы задачу на себя саму."""
+
+_MARKUP_REDIRECT_MAX_TEXT_CHARS = 200
+"""Сколько видимого текста разрешено телу, чтобы всё ещё считаться редиректом
+разметкой, а не страницей.
+
+Настоящие тела приёмочного прогона (Arctic Wolf, 122-209 байт) содержат НОЛЬ
+символов текста: тело состоит из одного тега. Запас до 200 символов взят на
+единственную фразу, которую такая заглушка себе позволяет («если переход не
+произошёл автоматически, нажмите на ссылку»), и не дотягивается до самого
+короткого абзаца настоящей статьи.
+
+Проверено на корпусе прогона: тег обновления с адресом несут РОВНО 4 тела из
+4300, и у всех четырёх видимого текста ноль. Ни одна принятая страница не
+теряется при любом пороге в этом диапазоне — то есть порог отделяет заглушку не
+от статьи, а от собственного будущего края."""
+
 _NOT_FOUND_TEXT_LEAD_BYTES = 200
 """Сколько байт первой строки `text/plain` вообще участвует в сравнении.
 У простого текста нет `<title>`, чтобы сузить область поиска структурно,
@@ -603,7 +624,65 @@ def _element_captions(tree: lxml.etree._Element, path: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(joiner.join(parts).lower() for joiner in ("", " ")))
 
 
-def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
+_NON_TEXT_TAGS = frozenset({"script", "style"})
+"""Узлы, чей текст ВИДИМЫМ не является: скрипт и таблица стилей. Заглушка
+защиты от роботов состоит почти целиком из них (у Cyble — 12 КиБ скрипта и
+стилей при 80 символах текста), поэтому мерить «есть ли что читать» без их
+вычитания бессмысленно."""
+
+
+def _visible_text_length(tree: lxml.etree._Element) -> int:
+    """Сколько на странице ВИДИМОГО текста — длина текста узлов за вычетом
+    скриптов и стилей, с схлопнутыми пробелами.
+
+    Считается по уже разобранному дереву и только там, где ответ на это влияет
+    (см. `_is_a_markup_redirect`): у пятимегабайтного индекса блога обход всех
+    узлов не бесплатен.
+
+    `.tail` берётся у всех узлов, включая вычитаемые: текст ПОСЛЕ `</script>`
+    принадлежит родителю, а не скрипту. `element.tag` бывает не строкой
+    (комментарий, инструкция обработки) — отсюда проверка типа, а не голое
+    сравнение имени."""
+    chunks: list[str] = []
+    for element in tree.iter():
+        tag = element.tag
+        visible = not (isinstance(tag, str) and tag.lower() in _NON_TEXT_TAGS)
+        if visible and element.text:
+            chunks.append(element.text)
+        if element.tail:
+            chunks.append(element.tail)
+    return len(" ".join("".join(chunks).split()))
+
+
+def _is_a_markup_redirect(tree: lxml.etree._Element | None) -> bool:
+    """Тело, которое ЯВЛЯЕТСЯ редиректом, а не страницей: тег обновления с
+    адресом и нечего читать.
+
+    ЧЕТЫРЕ ЛОЖНЫЕ ПРИЁМКИ ПРИЁМОЧНОГО ПРОГОНА ЭТАПА 1 (Arctic Wolf) — это ровно
+    оно: 122 байта, одна строка `<meta http-equiv="refresh" content="0;URL=…">`
+    и ни одного символа текста. `Downloader` идёт за HTTP-редиректами, но
+    редирект РАЗМЕТКОЙ HTTP-редиректом не является, и его не видел никто.
+
+    ДВА УСЛОВИЯ, И ОБА ОБЯЗАТЕЛЬНЫ. Тег без адреса — перезагрузка той же
+    страницы, а не переезд. Тег на странице С ТЕКСТОМ — деталь шаблона
+    (автообновление сводки, редирект в шапке): страница при этом читается, и
+    отказывать ей не за что.
+
+    Порядок проверок — от дешёвой к дорогой: тегов обновления на странице почти
+    никогда нет, а длина видимого текста стоит обхода всего дерева."""
+    if tree is None:
+        return False
+    refreshes = [
+        str(element.get("content") or "")
+        for element in tree.iter("meta")
+        if (element.get("http-equiv") or "").strip().lower() == "refresh"
+    ]
+    if not any(_REFRESH_TARGET_PATTERN.search(content) for content in refreshes):
+        return False
+    return _visible_text_length(tree) <= _MARKUP_REDIRECT_MAX_TEXT_CHARS
+
+
+def _html_captions(tree: lxml.etree._Element | None) -> tuple[str, ...]:
     """Подписи страницы — `<title>` и первый `<h1>`, каждая отдельной
     строкой. ОДНА область поиска для ОБОИХ семейств маркеров: раньше
     защита от роботов искалась строго в `<title>`, а «не найдено» — в
@@ -621,8 +700,12 @@ def _html_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
     из них равным длине другой.
 
     Каждая подпись может дать ДВЕ строки — две формы склейки кусков текста,
-    см. `_element_captions`."""
-    tree = _parse_html(body, _body_encoding(headers, body))
+    см. `_element_captions`.
+
+    ДЕРЕВО ПРИХОДИТ ГОТОВЫМ, а не разбирается здесь: тело разбирается ОДИН РАЗ
+    на вызов (`classify_body`), потому что потребителей у разбора стало два —
+    подписи и редирект разметкой (`_is_a_markup_redirect`). Второй разбор
+    пятимегабайтного тела стоил бы ровно столько же, сколько первый."""
     if tree is None:
         return ()
     captions = _element_captions(tree, ".//title") + _element_captions(tree, ".//h1")
@@ -649,7 +732,12 @@ def _plain_text_captions(body: bytes, headers: Mapping[str, str]) -> tuple[str, 
     return (prefix.decode(_body_encoding(headers, body), errors="replace").lower(),)
 
 
-def _captions(kind: _ContentKind, body: bytes, headers: Mapping[str, str]) -> tuple[str, ...]:
+def _captions(
+    kind: _ContentKind,
+    tree: lxml.etree._Element | None,
+    body: bytes,
+    headers: Mapping[str, str],
+) -> tuple[str, ...]:
     """Подписи ответа — ОДНА область поиска для ОБОИХ семейств маркеров, у
     каждого типа содержимого своя: у разметки это `<title>` и `<h1>`
     (`_html_captions`), у простого текста — открывающая строка
@@ -666,7 +754,7 @@ def _captions(kind: _ContentKind, body: bytes, headers: Mapping[str, str]) -> tu
     возвращаемым исходом и одним свойством самих формулировок (см.
     `_MarkerFamily`), но не тем, ГДЕ ищется подпись."""
     if kind in ("html", "feed"):
-        return _html_captions(body, headers)
+        return _html_captions(tree)
     if kind == "text":
         return _plain_text_captions(body, headers)
     return ()
@@ -935,7 +1023,13 @@ def classify_body(
     # `content-type: application/xml`, падала прямо в терминальный
     # `ACCEPTED` — адрес закрыт навсегда, на полке лежит интерстишиал.
     # Настоящей ленте это ничем не грозит: её `<title>` — название ленты.
-    captions = _captions(kind, body, headers)
+    #
+    # РАЗБОР ОДИН НА ВЫЗОВ. Потребителей у дерева два — подписи и проверка на
+    # редирект разметкой, — и разбирать пятимегабайтное тело дважды незачем.
+    # Вызов остаётся здесь, а не переезжает в `_captions`, чтобы условие «у
+    # каких типов вообще есть разметка» стояло в одном месте.
+    tree = _parse_html(body, _body_encoding(headers, body)) if kind in ("html", "feed") else None
+    captions = _captions(kind, tree, body, headers)
     if _looks_like_bot_protection(headers, captions):
         return Outcome.BOT_PROTECTION
     if status_code in (401, 402, 403):
@@ -968,6 +1062,21 @@ def classify_body(
         # подписи непусты ровно у тех типов, у которых подпись вообще есть,
         # и `text/plain` среди них (см. `_captions`).
         return Outcome.PAGE_NOT_FOUND
+    if _is_a_markup_redirect(tree):
+        # Тело ЯВЛЯЕТСЯ редиректом, а не страницей: тег обновления с адресом и
+        # ни одного символа видимого текста (Arctic Wolf, 4 ложные приёмки
+        # прогона). Исход тот же, что у редиректа в пределах хоста, и по той же
+        # причине: материала по запрошенному адресу мы не получили, вердикта о
+        # нём вынести не можем, адрес не закрываем.
+        #
+        # ВЕТКА СТОИТ ПОСЛЕ «не найдено» и ПЕРЕД «почти пустым телом». После —
+        # потому что страница ошибки, которая вдобавок сама себя уводит,
+        # остаётся страницей ошибки: `page_not_found` — более точное имя того
+        # же события. Перед — потому что заглушка-редирект бывает короче
+        # `_MIN_BODY_BYTES` (настоящие тела прогона: 122 байта), и обобщённый
+        # `unknown_failure` вместо названного исхода тратил бы бюджет метрики
+        # «мы не умеем назвать, что произошло» на то, что мы назвали.
+        return Outcome.ADDRESS_MOVED
     if _is_empty_or_near_empty(body):
         # Признаков не нашлось, и смотреть больше не на что: пустая
         # загрузка при коде 200 — не суждение о материале, а временный

@@ -852,6 +852,67 @@ def test_bodies_without_markup_are_never_handed_to_the_parser(
     assert classify_body(200, cf_headers, text_body) is Outcome.BOT_PROTECTION
 
 
+# --- Редирект разметкой (`<meta http-equiv="refresh">`) ---
+
+
+def test_the_real_arctic_wolf_meta_refresh_body_is_a_moved_address() -> None:
+    """ЧЕТЫРЕ ЛОЖНЫЕ ПРИЁМКИ ПРИЁМОЧНОГО ПРОГОНА ЭТАПА 1, Arctic Wolf.
+
+    Фикстура — настоящее тело с полки, целиком: 122 байта, одна строка
+    `<meta http-equiv="refresh" content="0;URL='...'">` и ни одного символа
+    видимого текста. `Downloader` идёт за HTTP-редиректами, но редирект
+    РАЗМЕТКОЙ — не HTTP-редирект, и его не видит никто.
+
+    Исход тот же, что у редиректа в пределах хоста, и по той же причине:
+    материала по запрошенному адресу мы не получили, а вердикта о нём вынести
+    не можем. Сайт отвечает так же и сегодня — это устойчивое поведение
+    источника, а не сбой, и читаем его неправильно мы."""
+    body = _load_fixture("arctic_wolf_meta_refresh.html")
+    assert classify_body(200, _HTML, body) is Outcome.ADDRESS_MOVED
+
+
+def test_an_article_that_carries_a_refresh_tag_is_still_accepted() -> None:
+    """ЛОЖНЫХ ОТКАЗОВ БЫТЬ НЕ ДОЛЖНО. Тег обновления встречается и на живых
+    страницах (автообновление сводки, редирект в шапке шаблона), и правило
+    смотрит не на его наличие, а на то, ЕСТЬ ЛИ НА СТРАНИЦЕ ЧТО ЧИТАТЬ:
+    заглушка-редирект видимого текста не содержит вовсе."""
+    body = _html(
+        "<html><head><title>Сводка инцидентов</title>"
+        '<meta http-equiv="refresh" content="600;URL=/dashboard">'
+        "</head><body><h1>Сводка инцидентов</h1>"
+        "<p>Разбор инцидента: как операторы вредоносного программного "
+        "обеспечения маскируют управляющий трафик под обычные ответы "
+        "веб-сервера и уходят от обнаружения на периметре сети.</p>"
+        "</body></html>"
+    )
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_a_page_that_only_refreshes_itself_is_not_a_moved_address() -> None:
+    """Тег обновления БЕЗ адреса (`content="30"`) — это перезагрузка той же
+    страницы, а не переезд: называть её переездом значило бы называть адрес,
+    которого нет, и постановка задачи по нему пришлась бы на себя саму.
+
+    Исход остаётся `ACCEPTED`, и это НЕ одобрение такого тела, а честная
+    граница правки: страница без видимого текста — отдельный класс, который
+    разбор прогона отдельно и рассматривал (порог `_MIN_BODY_BYTES` отвечает за
+    9 случаев из 154 и работает как написан). Этой починке принадлежит ровно
+    редирект разметкой."""
+    body = _html('<html><head><meta http-equiv="refresh" content="30"></head><body></body></html>')
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_a_stub_that_apologises_before_redirecting_is_still_a_moved_address() -> None:
+    """Заглушка-редирект часто добавляет одну фразу «если вас не перенаправило,
+    нажмите сюда». Порог видимого текста берётся с запасом ровно на неё."""
+    body = _html(
+        '<html><head><meta http-equiv="refresh" content="0;url=/new-place">'
+        "</head><body><p>Если переход не произошёл автоматически, "
+        "нажмите на ссылку.</p></body></html>"
+    )
+    assert classify_body(200, _HTML, body) is Outcome.ADDRESS_MOVED
+
+
 # --- Граница `_MIN_BODY_BYTES` ---
 
 

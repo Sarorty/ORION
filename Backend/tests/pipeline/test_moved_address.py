@@ -26,7 +26,7 @@ from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
 
-from .conftest import _Route, advance_clock_to, drain
+from .conftest import _load_fixture, _Route, advance_clock_to, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -257,6 +257,37 @@ async def test_an_address_that_moves_a_second_time_does_not_grow_the_queue(
     ]
     assert len(capped) == 1, "обрыв цепочки не назван в журнале"
     assert "потолке" in capped[0].reason or "потолок" in capped[0].reason.lower()
+
+
+async def test_a_body_that_is_only_a_markup_redirect_never_enqueues_itself(
+    session, pipeline, source, http_routes
+):
+    """РЕДИРЕКТ РАЗМЕТКОЙ приходит тем же исходом, но конечный адрес у него
+    равен запрошенному: HTTP никуда не уводил, увести пытается тело.
+
+    Тело — настоящая фикстура Arctic Wolf с полки прогона (122 байта, один
+    `<meta http-equiv="refresh">`). Задача на конечный адрес здесь означала бы
+    задачу на себя саму, то есть вечный круг по одному адресу; сцена проверяет,
+    что второй задачи не появляется, а обработка сходится."""
+    http_routes[_ENTRY_POINT] = _Route(200, _ATOM, body=_feed_pointing_at(_MOVED_FROM))
+    http_routes[_MOVED_FROM] = _Route(
+        200, _HTML, body=_load_fixture("arctic_wolf_meta_refresh.html")
+    )
+    await pipeline.enqueue_source(source)
+    await _crawl_the_feed(session, pipeline)
+
+    await drain(pipeline, session)
+
+    tasks = await _fetch_tasks(session)
+    assert [task.url_normalized for task in tasks] == ["https://a.example/blog/an-article"], (
+        "разметочный редирект поставил задачу на самого себя"
+    )
+    assert tasks[0].status is TaskStatus.DONE
+    assert await _publications(session) == [], "заглушка-редирект легла на полку как статья"
+    fetched = await session.execute(
+        select(Fetch).where(Fetch.url_normalized == "https://a.example/blog/an-article")
+    )
+    assert [row.outcome for row in fetched.scalars().all()] == [Outcome.ADDRESS_MOVED]
 
 
 async def test_an_address_that_is_already_settled_is_not_fetched_again(
