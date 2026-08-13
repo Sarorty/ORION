@@ -225,7 +225,7 @@ async def test_a_failure_refused_because_the_task_was_already_buried_is_not_sett
 
     real_fail = queue.fail
 
-    async def bury_then_fail(task_id, worker_id, outcome, retry_after, error=None):
+    async def bury_then_fail(task_id, worker_id, outcome, retry_after, *, error):
         await session.execute(
             sa.update(Task)
             .where(Task.id == task_id)
@@ -239,7 +239,7 @@ async def test_a_failure_refused_because_the_task_was_already_buried_is_not_sett
             "сцена не построена: такт обслуживания задачу не похоронил, и "
             "отвергать `fail()` очереди не за что"
         )
-        return await real_fail(task_id, worker_id, outcome, retry_after, error)
+        return await real_fail(task_id, worker_id, outcome, retry_after, error=error)
 
     monkeypatch.setattr(queue, "fail", bury_then_fail)
 

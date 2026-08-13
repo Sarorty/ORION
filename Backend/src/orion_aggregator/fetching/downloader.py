@@ -101,6 +101,28 @@ class FetchResult:
     назвал» — и это НЕ пустая строка: пустой строкой условный запрос отправить
     можно, отсутствием — нельзя."""
     last_modified: str | None = None
+    body_size: int | None = None
+    """СКОЛЬКО БАЙТ ТЕЛА МЫ РЕАЛЬНО ПРОЧИТАЛИ — и это не то же, что `blob.size`
+    и не то же, что заголовок `content-length`.
+
+    `blob` есть только у принятого содержимого, поэтому размер тела, которое
+    приёмка ОТКЛОНИЛА, до этой правки не сохранялся нигде: ни в `FetchResult`,
+    ни в строке `fetch` (её `content_size` — размер СОХРАНЁННОГО тела и таким
+    остаётся). Между тем именно он различает два совершенно разных отказа под
+    одним исходом `unknown_failure`: «тело пришло, а мы не смогли его назвать»
+    и «тела не было вовсе». В приёмочном прогоне этапа 1 семь мёртвых задач
+    Check Point — второй случай (интерстишиал AWS WAF: код 202, тип `text/html`,
+    `content-length: 0`), и по одному лишь исходу он неотличим от первого.
+
+    Число НАШЕ, а не серверное: `content-length` из `headers` — обещание
+    сервера, которое он вправе не сдержать, а на превышении потолка размера
+    чтение обрывается посреди потока и заголовок разошёлся бы с
+    действительностью на порядок.
+
+    `None` — ответа не было вовсе (сетевая ошибка, таймаут): ноль означал бы
+    пустое тело, то есть состоявшийся ответ, а его не было. Единственный
+    потребитель сегодня — текст отказа в `task.last_error`
+    (`pipeline._fetch_failure_reason`)."""
 
 
 def _elapsed_ms(started: float) -> int:
@@ -220,6 +242,7 @@ class Downloader:
                         cascade_step=_PLAIN_CASCADE_STEP,
                         etag=etag,
                         last_modified=last_modified,
+                        body_size=len(body),
                     )
 
                 final_normalized = normalize_url(final_url)
@@ -249,6 +272,7 @@ class Downloader:
                         cascade_step=_PLAIN_CASCADE_STEP,
                         etag=etag,
                         last_modified=last_modified,
+                        body_size=len(body),
                     )
 
                 if moved and expecting is BodyExpectation.ARTICLE:
@@ -303,6 +327,7 @@ class Downloader:
                         cascade_step=_PLAIN_CASCADE_STEP,
                         etag=etag,
                         last_modified=last_modified,
+                        body_size=len(body),
                     )
 
                 if response.status_code == 304:
@@ -343,6 +368,7 @@ class Downloader:
                         cascade_step=_PLAIN_CASCADE_STEP,
                         etag=etag,
                         last_modified=last_modified,
+                        body_size=len(body),
                     )
 
                 content = bytes(body)
@@ -360,6 +386,7 @@ class Downloader:
                     cascade_step=_PLAIN_CASCADE_STEP,
                     etag=etag,
                     last_modified=last_modified,
+                    body_size=len(body),
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # `ConnectTimeout` — подкласс `TimeoutException` (httpx._exceptions:

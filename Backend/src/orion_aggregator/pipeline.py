@@ -238,6 +238,42 @@ _ADDRESS_CLOSING_OUTCOMES: tuple[Outcome, ...] = tuple(
 именно поэтому."""
 
 
+class _TaskOutcome(NamedTuple):
+    """Исход обработки задачи ВМЕСТЕ С ПРИЧИНОЙ, по которой он назначен.
+
+    Заведён починкой дефекта, найденного приёмочным прогоном этапа 1:
+    `task.last_error` был пуст во всех 4495 задачах прогона при 132 мёртвых
+    четырёх разных исходов. Текст отказа доезжал до `queue.fail` только с пути
+    перехвата исключения; главный путь — маршрутизация по таблице исходов —
+    звал `fail(task.id, worker_id, outcome, None)`, где четвёртый ПОЗИЦИОННЫЙ
+    аргумент это `retry_after`. Но и назвать это опечаткой нельзя: оба
+    обработчика задач возвращали наверх ГОЛЫЙ `Outcome`, то есть причина до
+    `fail()` не доезжала физически — передавать было нечего.
+
+    ПРИЧИНА ЕСТЬ У КАЖДОГО ИСХОДА, включая успешный, и поле не необязательное:
+    `str`, а не `str | None`. Это единственное, что мешает новой ветке молча
+    вернуть исход без причины, — mypy отказывается собрать `_TaskOutcome` из
+    одного значения. Цена — причина у `accepted`, которую никто не читает;
+    альтернатива — ровно тот дефект, который здесь чинится.
+
+    В `task.last_error` причина уезжает НЕ ВСЕГДА, а только там, где
+    маршрутизация исходов зовёт `fail()` (`closes_the_task(outcome) is False`).
+    Исход, закрывающий задачу, идёт через `complete()`, у которого текста
+    отказа нет и быть не должно: отказа не было.
+
+    ЭТО НЕ ТА ЖЕ СТРОКА, ЧТО `reason` В ЖУРНАЛЕ РЕШЕНИЙ, хотя часть веток и
+    отдаёт сюда ровно свой журнальный текст (там, где он уже отвечает на вопрос
+    «почему»). У журнальной причины рядом лежат исход, стадия и `details`, а у
+    `last_error` — только `status` и `last_outcome` в той же строке очереди,
+    поэтому фактам ответа (`_response_facts`) место именно здесь: журнальное
+    «страница не принят(а), исход: unknown_failure» в колонке, заведённой ради
+    отличения одной мёртвой задачи от другой, не различает ничего.
+    """
+
+    outcome: Outcome
+    reason: str
+
+
 @dataclass(frozen=True, slots=True)
 class RoundResult:
     """Исход одного круга обработчика (Р1).
@@ -492,6 +528,13 @@ class Pipeline:
         отказ очередь отвергла (задача уже не наша — Р2). Полное определение
         со всеми оговорками — у поля `RoundResult.settled`, и при любом
         расхождении управляет оно.
+
+        Оба обработчика возвращают `_TaskOutcome` — исход И ПРИЧИНУ, — и
+        причина уезжает в `task.last_error` ровно в той ветке, где исход
+        отправляет задачу в `fail()`. Голого `Outcome` здесь больше нет
+        намеренно: пока он был голым, причина отказа физически не доезжала до
+        очереди, и колонка `last_error` оставалась пустой на всех отказах,
+        кроме упавших исключением.
         """
         settled = 0
         async with self._session_factory() as session:
@@ -519,18 +562,18 @@ class Pipeline:
                 async with self._lease_keeper.hold(task.id):
                     try:
                         if task.kind is TaskKind.COLLECT_LIST:
-                            outcome = await self._process_collect_list(
+                            processed = await self._process_collect_list(
                                 session, journal, queue, task
                             )
                         else:
-                            outcome = await self._process_fetch_page(session, journal, task)
+                            processed = await self._process_fetch_page(session, journal, task)
                         # Судьбу задачи решает ТАБЛИЦА исходов (Р5), а не
                         # ветвление по коду и не группа: до этой правки любой
                         # исход закрывал задачу через `complete()`, а `fail()`
                         # вызывался единственный раз — из перехвата исключения
                         # ниже, то есть механизм повторов был мёртв и одна
                         # временная сетевая ошибка стоила адреса навсегда.
-                        if closes_the_task(outcome):
+                        if closes_the_task(processed.outcome):
                             completed = await queue.complete(task.id, worker_id)
                             # complete() — В ТОЙ ЖЕ транзакции, что и записи
                             # этой задачи (см. докстринг модуля, п.2): один
@@ -549,6 +592,29 @@ class Pipeline:
                             if completed:
                                 settled += 1
                         else:
+                            # ЗДЕСЬ И ТОЛЬКО ЗДЕСЬ ТЕКСТ ОТКАЗА ПОПАДАЕТ В
+                            # `task.last_error` НА ГЛАВНОМ ПУТИ. Через эту
+                            # ветку идут все двенадцать исходов с
+                            # `closes_the_task = False`, то есть КАЖДЫЙ отказ,
+                            # не бывший исключением Python; вторая ветка
+                            # (`_record_task_failure`) видит только
+                            # исключения. Пока `error` сюда не передавался,
+                            # колонка была пуста во всём приёмочном прогоне
+                            # этапа 1 — 0 строк из 4495 при 132 мёртвых
+                            # задачах, — и мёртвая задача была неотличима от
+                            # соседней мёртвой с тем же исходом, ровно то
+                            # состояние, ради выхода из которого колонку
+                            # заводила находка 6.1 аудита.
+                            #
+                            # `retry_after` и `error` названы ИМЕНАМИ, а не
+                            # позицией, и это прямая профилактика того же
+                            # дефекта: он и состоял в том, что четвёртый
+                            # позиционный `None` читался как `retry_after`, а
+                            # `error` молча оставался умолчанием. Умолчания у
+                            # `error` больше нет (см. `TaskQueue.fail`), так
+                            # что забыть его теперь не даёт mypy, — но и
+                            # читаться вызов обязан однозначно.
+                            #
                             # `retry_after=None` — «взять растущую задержку из
                             # очереди». Отдельный срок из заголовка
                             # `Retry-After` появится вместе с исходом
@@ -556,7 +622,13 @@ class Pipeline:
                             # которое некому заполнить, — та же «заведено
                             # впрок, значит не проверено», от которой этап 0
                             # уже отбивался.
-                            failed = await queue.fail(task.id, worker_id, outcome, None)
+                            failed = await queue.fail(
+                                task.id,
+                                worker_id,
+                                processed.outcome,
+                                retry_after=None,
+                                error=processed.reason,
+                            )
                             died = failed.recorded and failed.status is TaskStatus.DEAD
                             if died:
                                 # Запись о смерти коммитится ВМЕСТЕ с самим
@@ -565,7 +637,7 @@ class Pipeline:
                                 await record_task_death(
                                     session,
                                     journal,
-                                    _dead_task_of(task, outcome),
+                                    _dead_task_of(task, processed.outcome),
                                     max_attempts=self._settings.task_max_attempts,
                                 )
                             await session.commit()
@@ -684,7 +756,7 @@ class Pipeline:
             task.id,
             worker_id,
             Outcome.UNKNOWN_FAILURE,
-            None,
+            retry_after=None,
             error=f"{type(error).__name__}: {_short_error(error)}",
         )
         journal = DecisionJournal(session, self._config_snapshot_id)
@@ -753,7 +825,7 @@ class Pipeline:
 
     async def _process_collect_list(
         self, session: AsyncSession, journal: DecisionJournal, queue: TaskQueue, task: ClaimedTask
-    ) -> Outcome:
+    ) -> _TaskOutcome:
         """Обход источника целиком: разбор ленты плюс наблюдение за источником.
 
         Разделение на два метода не косметическое. Наблюдение обязано быть
@@ -772,7 +844,7 @@ class Pipeline:
         source = await self._source_for_task(session, task)
         run = await self._collect_from_entry_point(session, journal, queue, task, source, counters)
         await self._record_crawl(session, task, source, run, counters)
-        return run.outcome
+        return _TaskOutcome(run.outcome, run.reason)
 
     async def _record_crawl(
         self,
@@ -896,13 +968,22 @@ class Pipeline:
 
         Тонкая обёртка над `_robots_verdict` — тем единственным местом, где
         вердикт спрашивается и где пишется отказ. Две формы одного вопроса
-        существуют потому, что вызывающих два рода: большинству нужен ровно
-        ответ «пускают ли», а обходу точки входа нужен ещё и ВИД
-        НЕДОСТУПНОСТИ отказа — он уезжает в наблюдение за источником и там
-        отличает «владелец сайта запретил» от «хост не отвечал». Читать вид из
-        кэша вторым запросом нельзя (см. `_robots_verdict`), а обнулять форму
-        `None` для всех — значит заставить каждого вызывающего писать
-        `verdict.allowed` там, где вопрос у него ровно бинарный.
+        существуют потому, что вызывающих два рода. ЭТУ форму спрашивают там,
+        где запрет не порождает исхода задачи и потому не о чем рассказывать:
+        отсев адресов при постановке (страницы листинга и вложенные карты
+        сайта) — запрещённый адрес просто не становится задачей, а отказ уже
+        записан решением стадии GATE внутри `_robots_verdict`.
+
+        ПОЛНУЮ форму спрашивают оба места, где запрет СТАНОВИТСЯ исходом
+        задачи, — обход точки входа и загрузка страницы, — и обоим мало
+        ответа «пускают ли». Обходу нужен ВИД НЕДОСТУПНОСТИ: он уезжает в
+        наблюдение за источником и там отличает «владелец сайта запретил» от
+        «хост не отвечал». Загрузке страницы нужен ТЕКСТ ОТКАЗА
+        (`_robots_refusal_reason`) для `_TaskOutcome`: он различает те же два
+        состояния под одним исходом словами. Читать вид из кэша вторым
+        запросом нельзя (см. `_robots_verdict`), а обнулять форму `None` для
+        всех — значит заставить вызывающего писать `verdict.allowed` там, где
+        вопрос у него ровно бинарный.
         """
         verdict = await self._robots_verdict(journal, task, source, url_normalized, url_raw)
         return verdict if verdict.allowed else None
@@ -957,7 +1038,7 @@ class Pipeline:
 
     async def _record_missing_source(
         self, journal: DecisionJournal, task: ClaimedTask, url_raw: str
-    ) -> Outcome:
+    ) -> _TaskOutcome:
         """Строки реестра нет, а задача есть. Молча пропустить нельзя: без неё
         неизвестно ни переопределение `robots.txt`, ни версия правил разбора, то
         есть решение принимать не из чего.
@@ -971,21 +1052,27 @@ class Pipeline:
 
         `source_id` записи — `NULL`, а не идентификатор из задачи: внешний ключ
         журнала указывает на реестр, которого в этот момент нет.
+
+        Причина составляется ОДНИМ выражением на двух потребителей — запись
+        журнала и `task.last_error` через `_TaskOutcome`. Две похожие строки
+        разъехались бы молча, и разъехались бы ровно в тех двух местах, куда
+        человек смотрит, разбираясь с одной и той же задачей.
         """
+        reason = (
+            f"источника {task.source_id} нет в реестре: решать по нему нечем — "
+            "ни переопределения robots.txt, ни правил разбора"
+        )
         await journal.record(
             stage=_TASK_STAGES[task.kind],
             outcome=Outcome.SOURCE_RULES_FAILED,
-            reason=(
-                f"источника {task.source_id} нет в реестре: решать по нему нечем — "
-                "ни переопределения robots.txt, ни правил разбора"
-            ),
+            reason=reason,
             source_id=None,
             url_normalized=task.url_normalized,
             url_raw=url_raw,
             source_rules_version=_RULES_VERSION_WITHOUT_SOURCE,
             details={"task_id": str(task.id), "task_kind": task.kind.value},
         )
-        return Outcome.SOURCE_RULES_FAILED
+        return _TaskOutcome(Outcome.SOURCE_RULES_FAILED, reason)
 
     async def _record_missing_collector(
         self,
@@ -994,7 +1081,7 @@ class Pipeline:
         source: Source,
         url_normalized: str | None,
         url_raw: str,
-    ) -> Outcome:
+    ) -> _TaskOutcome:
         """Тип источника есть, реализации сборщика для него нет.
 
         НАЗВАННЫЙ отказ, а не `KeyError` и не пустой разбор. Пустой разбор
@@ -1005,22 +1092,24 @@ class Pipeline:
         называем словами.
 
         Тип источника стоит В ТЕКСТЕ причины: по нему видно, какого сборщика не
-        хватает, без похода в реестр.
+        хватает, без похода в реестр. Причина — одно выражение на журнал и на
+        `task.last_error` (см. `_record_missing_source`).
         """
+        reason = (
+            f"сборщика для типа источника {source.type.value} нет: "
+            "разбирать листинг нечем, к источнику не ходили"
+        )
         await journal.record(
             stage=_TASK_STAGES[task.kind],
             outcome=Outcome.SOURCE_RULES_FAILED,
-            reason=(
-                f"сборщика для типа источника {source.type.value} нет: "
-                "разбирать листинг нечем, к источнику не ходили"
-            ),
+            reason=reason,
             source_id=task.source_id,
             url_normalized=url_normalized,
             url_raw=url_raw,
             source_rules_version=source.parse_rules_version,
             details={"task_id": str(task.id), "source_type": source.type.value},
         )
-        return Outcome.SOURCE_RULES_FAILED
+        return _TaskOutcome(Outcome.SOURCE_RULES_FAILED, reason)
 
     async def _record_barren_listing(
         self,
@@ -1030,25 +1119,31 @@ class Pipeline:
         skipped: dict[str, int],
         url_normalized: NormalizedUrl | None,
         url_raw: str,
-    ) -> Outcome:
+    ) -> _TaskOutcome:
         """Листинг НЕПУСТ, а записей из него не извлеклось ни одной.
 
         Пустой список и список, из которого ничего не извлеклось, разделены
         навсегда: первое — законное «сегодня не публиковали», второе —
         сломанные правила разбора. У предшественника оба выглядели одинаково,
         и полнота сбора была 21,4%.
+
+        Причина — одно выражение на журнал и на `task.last_error` (см.
+        `_record_missing_source`), и разбивка по причинам пропуска едет в обе:
+        она и есть диагноз, ради которого эта ветка отделена от «сегодня не
+        публиковали».
         """
+        reason = f"листинг непуст, но не дал ни одной записи: {_skipped_reason(skipped)}"
         await journal.record(
             stage=PipelineStage.COLLECT,
             outcome=Outcome.SOURCE_RULES_FAILED,
-            reason=(f"листинг непуст, но не дал ни одной записи: {_skipped_reason(skipped)}"),
+            reason=reason,
             source_id=task.source_id,
             url_normalized=url_normalized.value if url_normalized is not None else None,
             url_raw=url_raw,
             source_rules_version=source.parse_rules_version,
             details={"skipped_by_reason": skipped},
         )
-        return Outcome.SOURCE_RULES_FAILED
+        return _TaskOutcome(Outcome.SOURCE_RULES_FAILED, reason)
 
     async def _enqueue_nested_sitemap(
         self,
@@ -1182,25 +1277,22 @@ class Pipeline:
         crawl_id = _task_crawl_id(task)
         entry_point_normalized = normalize_url(entry_point_url)
         if source is None:
-            return _EntryPointRun(
-                await self._record_missing_source(journal, task, entry_point_url), None
-            )
+            missing_source = await self._record_missing_source(journal, task, entry_point_url)
+            return _EntryPointRun(missing_source.outcome, missing_source.reason, None)
 
         # ЧЕМ ЧИТАТЬ — СПРАШИВАЕТСЯ ДО ЗАПРОСА, и это не порядок строк.
         # Источник, разбирать который нечем, не стоит чужому хосту ни одного
         # запроса: тело мы всё равно выбросим, а отказ будет тот же самый.
         collector = collector_for(source.type, self._settings)
         if collector is None:
-            return _EntryPointRun(
-                await self._record_missing_collector(
-                    journal,
-                    task,
-                    source,
-                    entry_point_normalized.value if entry_point_normalized is not None else None,
-                    entry_point_url,
-                ),
-                None,
+            missing_collector = await self._record_missing_collector(
+                journal,
+                task,
+                source,
+                entry_point_normalized.value if entry_point_normalized is not None else None,
+                entry_point_url,
             )
+            return _EntryPointRun(missing_collector.outcome, missing_collector.reason, None)
 
         # ВОРОТА ВЕЖЛИВОСТИ ДО ЗАПРОСА, а не после ответа. Иначе запрет
         # узнавался бы постфактум — ровно та болезнь предшественника, из-за
@@ -1220,7 +1312,14 @@ class Pipeline:
         if not verdict.allowed:
             # Отказ уже записан решением стадии GATE. Строки слоя загрузок нет и
             # быть не должно: она означала бы попытку, которой не было.
-            return _EntryPointRun(Outcome.ROBOTS_DISALLOWED, None, verdict.unavailable_kind)
+            # Причина — та же формулировка, что уехала в журнал: одно выражение
+            # на двух потребителей.
+            return _EntryPointRun(
+                Outcome.ROBOTS_DISALLOWED,
+                _robots_refusal_reason(verdict),
+                None,
+                verdict.unavailable_kind,
+            )
 
         # `url_normalized` в схеме NOT NULL, а нормализация может не состояться
         # (точка входа с неподдерживаемой схемой, битый адрес в реестре). Тогда
@@ -1292,6 +1391,11 @@ class Pipeline:
                 **_content_unchanged_details(result, previous_sha256),
             },
         )
+        # ФАКТЫ ОТВЕТА — причина для всех веток, чей исход назначила загрузка
+        # точки входа. Считаются один раз: три ветки ниже (304, неудачная
+        # загрузка, успешный обход) отличаются судьбой задачи, а не тем, что
+        # именно ответил сервер.
+        response_facts = _response_facts(result, requested=entry_point_url)
         if result.outcome is Outcome.NOT_MODIFIED:
             # «Нового нет»: тело не скачивалось вовсе, разбирать нечего.
             # Валидаторы всё равно обновляются — RFC 9110 §15.4.5 разрешает
@@ -1303,12 +1407,12 @@ class Pipeline:
                 validators, entry_point_key, result, task, fetch_row, previous=stored
             )
             # Счётчики ссылок остаются `None` — до подсчёта не дошли (см. ниже).
-            return _EntryPointRun(result.outcome, result, verdict.unavailable_kind)
+            return _EntryPointRun(result.outcome, response_facts, result, verdict.unavailable_kind)
         if result.outcome is not Outcome.ACCEPTED or result.blob is None:
             # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
             # означал бы «листинг не дал ни одной ссылки» — совсем другое
             # состояние источника, и различить их потом будет нечем.
-            return _EntryPointRun(result.outcome, result, verdict.unavailable_kind)
+            return _EntryPointRun(result.outcome, response_facts, result, verdict.unavailable_kind)
 
         content = await self._blobs.get(result.blob.sha256)
         try:
@@ -1329,10 +1433,11 @@ class Pipeline:
             # `CollectionFailed` несёт с собой, и записанный обобщённым он
             # тратил бы бюджет метрики обобщённых исходов (порог 1%) на
             # состояние, которое сборщик только что назвал словами.
+            collection_reason = f"листинг не разобран: {failure.reason}"
             await journal.record(
                 stage=PipelineStage.COLLECT,
                 outcome=failure.outcome,
-                reason=f"листинг не разобран: {failure.reason}",
+                reason=collection_reason,
                 source_id=task.source_id,
                 url_normalized=entry_point_normalized.value if entry_point_normalized else None,
                 url_raw=entry_point_url,
@@ -1341,7 +1446,14 @@ class Pipeline:
             )
             # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
             # означал бы «листинг не дал ни одной ссылки», а мы его не прочли.
-            return _EntryPointRun(failure.outcome, result, verdict.unavailable_kind)
+            #
+            # Причина — СЛОВА СБОРЩИКА, а не факты ответа: ответ был принят
+            # приёмкой (сюда дошли только после `ACCEPTED`), и сломано ровно то,
+            # что сборщик назвал. Факты ответа рядом ничего не добавили бы —
+            # «HTTP 200, тело столько-то» верно и у всех успешных обходов.
+            return _EntryPointRun(
+                failure.outcome, collection_reason, result, verdict.unavailable_kind
+            )
 
         # ПОТОЛОК ЧИСЛА АДРЕСОВ — ЗДЕСЬ, У КОНВЕЙЕРА, а не у сборщика: сборщик
         # чистая функция разбора, а сколько адресов брать за проход — вопрос о
@@ -1369,13 +1481,10 @@ class Pipeline:
             # оба состояния выглядели одинаково («сегодня новостей нет»), и
             # полнота сбора была 21,4%. Пустой листинг (`entries` и `skipped`
             # оба пусты) остаётся законным исходом `accepted`.
-            return _EntryPointRun(
-                await self._record_barren_listing(
-                    journal, task, source, by_reason, entry_point_normalized, entry_point_url
-                ),
-                result,
-                verdict.unavailable_kind,
+            barren = await self._record_barren_listing(
+                journal, task, source, by_reason, entry_point_normalized, entry_point_url
             )
+            return _EntryPointRun(barren.outcome, barren.reason, result, verdict.unavailable_kind)
 
         # Дедупликация ВНУТРИ одного прохода — по множеству в памяти (ответ 1,
         # пункт 3): одна лента может содержать две записи с одним
@@ -1566,7 +1675,7 @@ class Pipeline:
         await _store_validators(
             validators, entry_point_key, result, task, fetch_row, previous=stored
         )
-        return _EntryPointRun(result.outcome, result, verdict.unavailable_kind)
+        return _EntryPointRun(result.outcome, response_facts, result, verdict.unavailable_kind)
 
     async def _journal_skipped_entries(
         self,
@@ -1668,9 +1777,10 @@ class Pipeline:
 
     async def _process_fetch_page(
         self, session: AsyncSession, journal: DecisionJournal, task: ClaimedTask
-    ) -> Outcome:
+    ) -> _TaskOutcome:
         """Скачивает одну страницу и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
-        (`run_once` спрашивает у него `closes_the_task`).
+        (`run_once` спрашивает у него `closes_the_task`), ВМЕСТЕ С ПРИЧИНОЙ,
+        которая на пути отказа уезжает в `task.last_error` (см. `_TaskOutcome`).
 
         ОЧЕРЕДЬ СЮДА НЕ ПЕРЕДАЁТСЯ, и это решение, снятое замером. Первая
         редакция починки переезда ставила задачу на КОНЕЧНЫЙ адрес — как обход
@@ -1706,15 +1816,20 @@ class Pipeline:
         # успевает и запретить раздел, и перестать отвечать. Отсев экономит
         # очередь, эта проверка держит инвариант «ни один запрос в чужую сеть не
         # уходит без вердикта ворот».
-        verdict = await self._robots_allows(journal, task, source, url, url_raw)
-        if verdict is None:
+        #
+        # Спрашивается ПОЛНЫЙ вердикт, а не «пускают ли»: у запрета есть текст
+        # причины (`_robots_refusal_reason`), различающий запрет по правилу и
+        # запрет по недоступности файла, и он нужен `_TaskOutcome`. Форма
+        # `None`-или-вердикт этот текст теряет — ей нечего вернуть.
+        verdict = await self._robots_verdict(journal, task, source, url, url_raw)
+        if not verdict.allowed:
             # Здоровье пишется и здесь: Р6 требует его по исходу КАЖДОЙ задачи,
             # а `robots_disallowed` в таблице влияния помечен «источник не
             # отвечал» (мы туда не ходили) и растит счётчик неудач.
             await SourceHealth(session, self._settings).after_task(
                 source_id=task.source_id, outcome=Outcome.ROBOTS_DISALLOWED
             )
-            return Outcome.ROBOTS_DISALLOWED
+            return _TaskOutcome(Outcome.ROBOTS_DISALLOWED, _robots_refusal_reason(verdict))
 
         # В сеть уходит ИСХОДНЫЙ адрес, не нормализованный (сверка 3.2,
         # ответ 2). §4 плана требует нормализовать «до любых сравнений» —
@@ -1779,6 +1894,13 @@ class Pipeline:
         # статья (индекс блога, главная, рубрика, продуктовые страницы), причём
         # каждая уходила бы в приёмку без единого маркера и закрывала бы СВОЙ
         # адрес навсегда. Полное обоснование — у `Outcome.ADDRESS_MOVED`.
+        # ФАКТЫ ОТВЕТА — причина для обеих веток ниже: исход обеим назначила
+        # одна и та же загрузка, а расходятся они в вопросе об АДРЕСЕ, а не в
+        # том, что ответил сервер. На пути отказа эта строка и есть то, что
+        # оператор увидит в `task.last_error` вместо пустоты: код ответа, размер
+        # тела, тип содержимого, шаг каскада и — если редирект увёл — конечный
+        # адрес.
+        response_facts = _response_facts(result, requested=url_raw)
         if not closes_the_address(result.outcome):
             # Неудачная загрузка НЕ создаёт строку на полке (ответ 1, пункт 2):
             # исходы групп «взять не удалось» и «извлечь не удалось» — не
@@ -1792,7 +1914,7 @@ class Pipeline:
             # `upsert`: строки-пустышки с чужим исходом и пустым
             # `content_sha256`, которую нельзя переписать и которая навсегда
             # закрывала бы адрес для ворот, больше не возникает.
-            return result.outcome
+            return _TaskOutcome(result.outcome, response_facts)
 
         repo = PublicationRepository(session)
         await repo.upsert(
@@ -1804,7 +1926,7 @@ class Pipeline:
             fetch_id=fetch_row.id,
             content_sha256=result.blob.sha256 if result.blob is not None else None,
         )
-        return result.outcome
+        return _TaskOutcome(result.outcome, response_facts)
 
 
 async def record_task_death(
@@ -2175,9 +2297,17 @@ def _skipped_reason(skipped: dict[str, int]) -> str:
 
 
 class _EntryPointRun(NamedTuple):
-    """Итог обхода точки входа: три ответа, а не два.
+    """Итог обхода точки входа: четыре ответа, а не два.
 
-    Третий появился вместе с покрытием подмножества (`metrics`): наблюдение за
+    Второй — ПРИЧИНА исхода, и вместе с первым они образуют ровно тот
+    `_TaskOutcome`, который `_process_collect_list` отдаёт наверх (порознь они
+    лежат здесь только потому, что у NamedTuple не бывает половины поля).
+    Появился починкой пустого `task.last_error`: пока обходчик возвращал голый
+    исход, отказ обхода источника — «источника нет в реестре», «сборщика нет»,
+    «листинг не разобран», «HTTP 503» — доезжал до очереди без единого слова о
+    том, что именно случилось.
+
+    Четвёртый появился вместе с покрытием подмножества (`metrics`): наблюдение за
     источником обязано отличить «владелец сайта запретил» от «хост не отвечал»,
     а оба состояния приходят ОДНИМ исходом `robots_disallowed` — по RFC 9309
     §2.3.1.4 недостижимый `robots.txt` значит полный запрет. Различает их
@@ -2185,14 +2315,16 @@ class _EntryPointRun(NamedTuple):
     перечитать кэш `robots.txt` вторым запросом нельзя (другой воркер успевает
     переписать строку повторным замером того же хоста — см. `_robots_verdict`).
 
-    `None` в третьем поле значит «недоступности не было»: либо обход состоялся,
-    либо запрет пришёл от НАСТОЯЩЕГО правила в прочитанном файле. Умолчание
-    оставлено только у него и только для двух ранних возвратов, где вердикта
-    ещё не спрашивали вовсе (источника нет в реестре, сборщика для его типа
-    нет).
+    `None` в ЧЕТВЁРТОМ поле значит «недоступности не было»: либо обход
+    состоялся, либо запрет пришёл от НАСТОЯЩЕГО правила в прочитанном файле.
+    Умолчание оставлено только у него и только для двух ранних возвратов, где
+    вердикта ещё не спрашивали вовсе (источника нет в реестре, сборщика для его
+    типа нет). У причины умолчания нет и быть не должно — по той же причине, по
+    которой его нет у `_TaskOutcome.reason`.
     """
 
     outcome: Outcome
+    reason: str
     result: FetchResult | None
     robots_unavailable_kind: UnavailableKind | None = None
 
@@ -2318,6 +2450,55 @@ def _robots_refusal_reason(verdict: RobotsVerdict) -> str:
         "это полный запрет; снять его может ответ сервера или подписанное "
         "переопределение куратора"
     )
+
+
+def _response_facts(result: FetchResult, *, requested: str) -> str:
+    """ЧТО ИМЕННО ОТВЕТИЛ СЕРВЕР — одной строкой, для `task.last_error`.
+
+    Отвечает на единственный вопрос, который задают мёртвой задаче: чем она
+    отличается от соседней мёртвой задачи с тем же исходом. Имени исхода здесь
+    поэтому НЕТ: оно уже стоит в соседней колонке `task.last_outcome`, и
+    повторить его значило бы занять всю строку тем, что и так известно, — ровно
+    то, чем бесполезна journal-формулировка «страница не принят(а), исход:
+    unknown_failure». По приёмочному прогону этапа 1 проверено, что разделяет
+    на самом деле: семь мёртвых задач Check Point — «HTTP 202, тело 0 байт»
+    (интерстишиал AWS WAF), 120 мёртвых SecurityLab.ru — «HTTP 401», четыре
+    мёртвых редиректа — конечный адрес на ЧУЖОМ сайте (`secureworks.com/feed`
+    -> `sophos.com/en-us`), которого в строке очереди не было видно вовсе.
+
+    КОНЕЧНЫЙ АДРЕС ПОЯВЛЯЕТСЯ ТОЛЬКО ТОГДА, КОГДА ОН ДРУГОЙ, и «другой»
+    считается по нормализованным формам, а не по строкам: у семи мёртвых задач
+    прогона конечный адрес отличался от запрошенного ровно завершающим слэшем,
+    и дословное сравнение приписало бы каждой из них переезд, которого не было.
+    Тот же вопрос и тем же способом решает `Downloader` (ветка `moved`), и
+    ответы обязаны совпадать.
+
+    Адрес, не поддающийся нормализации ни с одной стороны, считается ДРУГИМ:
+    сравнить нечем, а промолчать здесь дороже, чем показать лишнюю строку, —
+    речь о единственном месте, где виден увод на чужой сайт.
+
+    Ответа могло не быть вовсе (сетевая ошибка, таймаут — `status_code is
+    None`): тогда единственные факты это длительность и шаг каскада, а ноль
+    в размере тела означал бы состоявшийся пустой ответ.
+    """
+    if result.status_code is None:
+        return f"ответа не было вовсе: {result.elapsed_ms} мс, шаг каскада {result.cascade_step}"
+    facts = [f"HTTP {result.status_code}"]
+    if result.body_size is not None:
+        facts.append(f"тело {result.body_size} байт")
+    content_type = result.headers.get("content-type")
+    if content_type:
+        facts.append(f"тип {content_type}")
+    facts.append(f"шаг каскада {result.cascade_step}")
+    requested_normalized = normalize_url(requested)
+    final_normalized = normalize_url(result.final_url)
+    if (
+        requested_normalized is None
+        or final_normalized is None
+        or requested_normalized.value != final_normalized.value
+    ):
+        facts.append(f"конечный адрес {result.final_url}")
+    return ", ".join(facts)
 
 
 def _fetch_reason(result: FetchResult, *, subject: str) -> str:

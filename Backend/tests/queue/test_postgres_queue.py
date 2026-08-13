@@ -378,7 +378,9 @@ async def test_attempts_are_capped_and_the_task_dies(session, source):
         assert claimed[0].id == task_id
         # retry_after=0, а не None: дефолтный экспоненциальный бэкофф увёл бы
         # run_after в будущее и следующая итерация не нашла бы задачу готовой.
-        await q.fail(claimed[0].id, "w1", Outcome.TIMEOUT, retry_after=timedelta(seconds=0))
+        await q.fail(
+            claimed[0].id, "w1", Outcome.TIMEOUT, retry_after=timedelta(seconds=0), error=None
+        )
 
     task = await session.get(Task, task_id, populate_existing=True)
     assert task is not None
@@ -721,7 +723,7 @@ async def test_fail_does_not_resurrect_a_finished_task(session, source):
     assert await q.complete(task_id, "w1") is True
     await session.flush()
 
-    returned = await q.fail(task_id, "w1", Outcome.TIMEOUT, retry_after=None)
+    returned = await q.fail(task_id, "w1", Outcome.TIMEOUT, retry_after=None, error=None)
 
     assert returned.recorded is False
     assert returned.status is TaskStatus.DONE
@@ -1469,9 +1471,10 @@ async def test_finishing_a_task_releases_its_lease(session, source):
         assert running.worker_id == "w1"
 
     assert await q.complete(done_id, "w1") is True
-    assert (
-        await q.fail(failed_id, "w1", Outcome.TIMEOUT, retry_after=timedelta(seconds=0))
-    ).recorded
+    failed = await q.fail(
+        failed_id, "w1", Outcome.TIMEOUT, retry_after=timedelta(seconds=0), error=None
+    )
+    assert failed.recorded
 
     for task_id, expected in ((done_id, TaskStatus.DONE), (failed_id, TaskStatus.READY)):
         finished = await session.get(Task, task_id, populate_existing=True)
@@ -1958,7 +1961,7 @@ async def test_a_stale_owner_cannot_fail_the_task_of_its_new_owner(session, sour
     q = PostgresTaskQueue(session)
     task_id = await _hand_the_task_over_to_a_new_owner(session, q, source)
 
-    result = await q.fail(task_id, "A", Outcome.TIMEOUT, retry_after=None)
+    result = await q.fail(task_id, "A", Outcome.TIMEOUT, retry_after=None, error=None)
 
     assert result.recorded is False
     assert result.status is TaskStatus.RUNNING
@@ -1989,7 +1992,7 @@ async def test_a_refused_fail_still_reports_the_status_it_found(session, source)
     await q.claim("A", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
     assert await q.complete(task_id, "A") is True
 
-    result = await q.fail(task_id, "A", Outcome.TIMEOUT, retry_after=None)
+    result = await q.fail(task_id, "A", Outcome.TIMEOUT, retry_after=None, error=None)
 
     assert result.recorded is False
     assert result.status is TaskStatus.DONE, (
@@ -2335,7 +2338,9 @@ async def test_fail_reads_the_owner_under_a_lock_not_from_its_snapshot(session_f
         await rival.execute(sa.update(Task).where(Task.id == task_id).values(worker_id="B"))
 
         fail_task = asyncio.create_task(
-            PostgresTaskQueue(worker).fail(task_id, "A", Outcome.TIMEOUT, retry_after=None)
+            PostgresTaskQueue(worker).fail(
+                task_id, "A", Outcome.TIMEOUT, retry_after=None, error=None
+            )
         )
         await asyncio.sleep(0.3)
         assert not fail_task.done(), (
@@ -2651,7 +2656,7 @@ async def test_a_dead_task_does_not_block_a_new_one_for_the_same_address(session
         await q.claim("w1", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
     ).tasks
     assert [c.id for c in claimed] == [first]
-    failed = await q.fail(first, "w1", Outcome.TIMEOUT, retry_after=None)
+    failed = await q.fail(first, "w1", Outcome.TIMEOUT, retry_after=None, error=None)
     assert failed.status is TaskStatus.DEAD
 
     second = await q.enqueue(_page_spec(source.id, url))

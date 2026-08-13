@@ -333,9 +333,9 @@ async def test_a_failure_recorded_after_the_task_changed_hands_says_so(
     # `fail()` — сверка владельца исполняется по-настоящему, а не имитируется.
     real_fail = queue.fail
 
-    async def hand_over_then_fail(task_id, worker_id, outcome, retry_after, error=None):
+    async def hand_over_then_fail(task_id, worker_id, outcome, retry_after, *, error):
         await session.execute(update(Task).where(Task.id == task_id).values(worker_id="w2"))
-        return await real_fail(task_id, worker_id, outcome, retry_after, error)
+        return await real_fail(task_id, worker_id, outcome, retry_after, error=error)
 
     monkeypatch.setattr(queue, "fail", hand_over_then_fail)
 
