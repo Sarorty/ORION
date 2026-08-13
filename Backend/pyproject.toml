@@ -36,6 +36,12 @@ dev = [
 # Сбор ограничен каталогом тестов: в scripts/ лежит нагрузочный прогон
 # очереди, который в обычный прогон входить не должен.
 testpaths = ["tests"]
+# scripts/ на пути импорта, но НЕ в сборе тестов. Инструменты задачи 12
+# (импорт реестра, импорт снимка подмножества, приёмочный прогон) — прод-путь
+# приёмки: их правила отбора и сверки обязаны сторожиться сюитой, а не
+# проверяться глазами на боевом прогоне. Импорт их модулей из тестов — то же
+# самое, чем `tests/db_provisioning.py` импортируется из `conftest.py`.
+pythonpath = ["scripts"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
@@ -75,7 +81,15 @@ extend-exclude = ["migrations/versions", "docs"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-packages = ["orion_aggregator"]
+# Было `packages = ["orion_aggregator"]`. Заменено на явный список путей,
+# потому что mypy принимает ЛИБО packages, ЛИБО files, но не оба сразу
+# ("May only specify one of: module/package, files, or command"), а scripts/
+# обязан проверяться наравне с пакетом: инструменты приёмки (импорт реестра,
+# импорт снимка, приёмочный прогон) живут там, и "mypy --strict без
+# исключений" — это про весь исполняемый код, а не про тот, что удобно
+# проверить. Каталог уже был чист на двух прежних скриптах, так что включение
+# ничего не прощает задним числом.
+files = ["src/orion_aggregator", "scripts"]
 mypy_path = "src"
 
 # feedparser не публикует ни py.typed, ни отдельный пакет с заглушками
