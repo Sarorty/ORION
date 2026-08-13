@@ -28,6 +28,13 @@
 настоящей базе — своей, эфемерной (`run_database`), потому что `main` коммитит
 по-настоящему и savepoint-изоляция обычной тестовой сессии его не удержит.
 
+СЦЕНЫ `main` НЕ ИМЕЮТ ПРАВА СНИМАТЬ ПОТОЛОК ВРЕМЕНИ САМОЙ СЮИТЫ. `main` в
+своём `finally` обнуляет `ITIMER_REAL` — в бою это верно, а внутри pytest тем
+же таймером сторожится потолок теста (`timeout_method = "signal"`), и каждый
+вызов `main` снимал его на остаток теста вместе с teardown. Раздел 0 снимает и
+возвращает оба состояния сигнала вокруг вызова, и возврат сам сторожится
+сценой: молча снятая защита видна иначе только по времени ЧУЖОГО теста.
+
 В СЕТЬ НЕ ХОДИТ НИ ОДИН ТЕСТ. Прод-путь `main` собирает клиент сам через
 `make_http_client(settings)`; сцены подменяют по имени модуля ЭТУ ФАБРИКУ, а не
 правят прод-путь ради теста, и отдают ей `httpx.MockTransport` поверх
@@ -40,11 +47,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import datetime as dt
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -53,6 +62,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC
 from pathlib import Path
+from typing import Any
 
 import acceptance_data
 import acceptance_run
@@ -65,6 +75,7 @@ from acceptance_run import (
     EXIT_NOT_ACCEPTANCE,
     EXIT_OK,
     EXIT_SETUP_FAILED,
+    EXIT_THRESHOLD_MISSED,
     TIME_BOMB_GRACE_S,
     DrainResult,
     MemoryWatchdog,
@@ -99,12 +110,114 @@ from orion_aggregator.metrics import (
     SubsetCoverage,
     UnknownSubsetError,
 )
+from orion_aggregator.models.source import Source
 from orion_aggregator.pipeline import RoundResult
 
 MIB = 1048576
 
 NOW = dt.datetime(2026, 8, 12, 10, 0, tzinfo=UTC)
 SOON = NOW + dt.timedelta(seconds=2)
+
+
+# --------------------------------------------------------------------------
+# 0. Потолок времени САМОЙ СЮИТЫ переживает вызов `main`
+# --------------------------------------------------------------------------
+#
+# ЧЕМ ЭТОТ РАЗДЕЛ ВЫЗВАН. `pyproject.toml` задаёт `timeout = 30` с
+# `timeout_method = "signal"`: pytest-timeout на каждый тест ставит свой
+# обработчик `SIGALRM` и взводит `ITIMER_REAL`. А `acceptance_run.main` в своём
+# `finally` делает `signal.setitimer(signal.ITIMER_REAL, 0.0)` — и правильно
+# делает: в бою `main` верхний уровень процесса, и уходить, оставив за собой
+# взведённую бомбу, ему незачем. Но ВНУТРИ pytest тот же вызов снимает потолок
+# сюиты: на остаток текущего теста и на весь его teardown (pytest-timeout
+# взводит таймер один раз на всю тройку setup/call/teardown и заново — только
+# на следующем тесте).
+#
+# Цена ровно та, ради которой потолок и заведён: 12.08.2026 повисший под
+# мутацией pytest дорос до 122 ГиБ на машине с 32 ГБ и уронил её в kernel
+# panic. Правило ветки — «вечный цикл падает, а не вешает прогон» (коммит
+# ea1bc78). Молча снятый потолок возвращает ту самую дыру, и увидеть её можно
+# только по времени ЧУЖОГО теста.
+#
+# ПОЧЕМУ ЧИНИТСЯ ВЫЗЫВАЮЩАЯ СТОРОНА, А НЕ `main`. Обнуление таймера на выходе —
+# верное поведение прод-пути; тест, ради своего удобства правящий прод-путь,
+# проверял бы после этого не тот код, который поедет в приёмку. Поэтому
+# сохранение и возврат делает сюита.
+
+_ALARM_ALREADY_DUE_S = 0.001
+"""Чем взводится таймер, чей срок истёк, пока шёл вызов `main`.
+
+Ноль означал бы «снять таймер», то есть ровно то, что этот код и чинит.
+Миллисекунда — это «потолок уже просрочен, сработай немедленно»: pytest-timeout
+уронит тест по своему сторожу, как уронил бы и без вызова `main`.
+"""
+
+
+@contextlib.contextmanager
+def _keeping_the_suite_alarm() -> Iterator[None]:
+    """Снимает и возвращает ОБА состояния `SIGALRM` вокруг чужого кода.
+
+    Состояний два, и одного мало: `install_time_bomb` ставит свой обработчик
+    (`detonate`, выходящий из процесса через `os._exit`), а `main` в `finally`
+    обнуляет таймер. Вернув таймер, но не обработчик, сюита продолжила бы
+    прогон с чужим обработчиком на своём сигнале — и первый же потолок вместо
+    красного теста дал бы `os._exit(2)` посреди сюиты, без отчёта и без
+    teardown.
+
+    Возврат — в `finally`: сцена, упавшая утверждением, не имеет права уносить
+    потолок с собой, иначе дыра появляется ровно там, где что-то уже сломано.
+
+    Из остатка вычитается время самого вызова, чтобы возврат не ПРОДЛЕВАЛ
+    потолок: сюите обещаны тридцать секунд на тест, а не тридцать секунд после
+    каждого `main`.
+    """
+    handler = signal.getsignal(signal.SIGALRM)
+    remaining, interval = signal.getitimer(signal.ITIMER_REAL)
+    entered = time.monotonic()
+    try:
+        yield
+    finally:
+        if handler is not None:
+            signal.signal(signal.SIGALRM, handler)
+        if remaining > 0.0:
+            left = remaining - (time.monotonic() - entered)
+            signal.setitimer(signal.ITIMER_REAL, max(left, _ALARM_ALREADY_DUE_S), interval)
+
+
+@pytest.fixture(autouse=True)
+def the_suite_alarm_outlives_every_scene() -> Iterator[None]:
+    """Сеть под ВСЕМИ сценами файла, а не под перечисленными.
+
+    `autouse` здесь не удобство: сцен, зовущих `main`, в файле десяток, и
+    защита, которую надо не забыть вписать в сигнатуру одиннадцатой, — это не
+    защита, а договорённость. Стоит она два системных вызова на тест.
+
+    Возврат внутри `_run_main` (вокруг самого вызова `main`) этой фикстурой не
+    заменяется, а дополняется: там потолок обязан ожить СРАЗУ после `main` —
+    остаток сцены и её утверждения тоже идут под ним, — а здесь подобрано то,
+    что могло бы утечь мимо `_run_main`.
+
+    Сцена жёсткого потолка (`install_time_bomb` в отдельном процессе) этой
+    фикстуры не касается вовсе: там сигнал ставится и срабатывает в ДРУГОМ
+    процессе, и обязан срабатывать по-настоящему.
+    """
+    with _keeping_the_suite_alarm():
+        yield
+
+
+def _sentinel_alarm(_signum: int, _frame: object) -> None:
+    """Обработчик-метка: по нему сцены узнают СВОЙ `SIGALRM` среди чужих.
+
+    Сработать не должен ни разу — сцены взводят его на минуты вперёд и снимают
+    в `finally`, — а сработав, обязан сказать об этом громко, а не молча
+    вернуться."""
+    raise AssertionError("сторожевой таймер сцены сработал: сцена шла дольше, чем задумано")
+
+
+SENTINEL_ALARM_S = 120.0
+"""Остаток сторожевого таймера сцен раздела 8: заведомо больше их длительности
+(самая долгая сцена файла — 1,6 с) и заведомо отличим от нуля, который остаётся
+после `main` без возврата."""
 
 
 # --------------------------------------------------------------------------
@@ -431,6 +544,38 @@ def test_the_limit_is_read_by_the_default_paths_when_none_are_given(
     monkeypatch.setattr(acceptance_run, "CGROUP_LIMIT_PATHS", (limit,))
 
     assert acceptance_run.container_memory_limit_bytes() == 1073741824
+
+
+def test_the_default_paths_ask_cgroup_v2_before_v1() -> None:
+    """Сами умолчания — то единственное, чего сцена выше не проверяет: она их
+    подменяет.
+
+    Проверяемо здесь ровно два утверждения, и оба — правила, а не буквы:
+    спрашиваются файлы cgroup (абсолютные пути внутри `/sys/fs/cgroup`, а не
+    что-нибудь по соседству), и v2 спрашивается ПЕРВЫМ — в системе с обоими
+    интерфейсами действует он, и порядок наоборот напечатал бы в отчёте
+    недействующий лимит v1.
+
+    Чего эта сцена не ловит и не может: опечатки в имени файла. Разработка идёт
+    на macOS, где `/sys/fs/cgroup` нет вовсе, и отличить правильное имя от
+    правдоподобного можно только на Linux — прогоном в контейнере, а не
+    сюитой. Утверждение вида «путь равен такой-то строке» этого не заменяет:
+    оно было бы второй копией той же строки и падало бы на всяком законном
+    изменении (вложенный срез cgroup, иной корень в другом рантайме), ничего
+    при этом не проверяя.
+    """
+    paths = acceptance_run.CGROUP_LIMIT_PATHS
+
+    assert len(paths) == 2
+    for path in paths:
+        assert path.is_absolute(), f"путь к лимиту cgroup не абсолютный: {path}"
+        assert str(path).startswith("/sys/fs/cgroup/"), f"это не файл cgroup: {path}"
+    assert paths[0].name == "memory.max", (
+        f"первым спрашивается {paths[0]}: в системе с обоими интерфейсами "
+        "действует лимит cgroup v2, и прочитанный первым v1 напечатал бы в "
+        "отчёте недействующее число"
+    )
+    assert paths[1].name == "memory.limit_in_bytes"
 
 
 # --------------------------------------------------------------------------
@@ -1186,6 +1331,10 @@ class _Run:
     bomb_seconds: list[float]
     out: str
     err: str
+    alarm_left_by_main: float
+    """Остаток `ITIMER_REAL`, ЗАМЕРЕННЫЙ СРАЗУ ПОСЛЕ возврата `main` и ДО того,
+    как сюита вернула себе свой потолок. Единственное окно, в котором видно
+    гигиену самого прод-пути: `main` обязан уходить, сняв свою бомбу."""
 
     @property
     def printed(self) -> str:
@@ -1199,30 +1348,48 @@ async def _run_main(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     *extra: str,
+    real_time_bomb: bool = False,
 ) -> _Run:
     """Зовёт настоящий `main(argv)` с подменёнными по имени модуля бомбой,
     настройками и фабрикой HTTP-клиента.
 
-    Бомба подменяется ВСЕГДА, а не только там, где её проверяют: она ставит
-    `SIGALRM`, а тем же сигналом pytest сторожит потолок времени на тест
-    (`timeout_method = signal` в `pyproject.toml`). Настоящая бомба внутри
-    сюиты сняла бы этот сторож и однажды убила бы весь прогон.
+    Бомба подменяется ПО УМОЛЧАНИЮ, а не только там, где её проверяют: она
+    ставит `SIGALRM`, а тем же сигналом pytest сторожит потолок времени на тест
+    (`timeout_method = signal` в `pyproject.toml`). Настоящий обработчик бомбы
+    выходит из процесса через `os._exit` — сработав внутри сюиты, он убил бы её
+    целиком, без отчёта и без teardown. `real_time_bomb=True` берут ровно те
+    сцены, чей предмет — сама работа с сигналом.
 
-    `main` в любом случае снимает таймер своим `finally`, то есть потолок
-    pytest на остаток теста снят. Поэтому каждая сцена ограничивает прогон
-    сама — `--max-rounds` и `--max-duration`: не сошедшийся обход обязан
-    упасть утверждением, а не повиснуть.
+    ВЫЗОВ ОБЁРНУТ `_keeping_the_suite_alarm`, и это не гигиена, а предмет
+    раздела 0: `main` в своём `finally` обнуляет `ITIMER_REAL`, то есть снимает
+    потолок сюиты на весь остаток теста вместе с его teardown. Обёртка
+    возвращает и таймер, и обработчик СРАЗУ после `main` — так что утверждения
+    сцены идут уже под потолком, — а остаток, замеренный внутри обёртки,
+    отдаётся сцене полем `alarm_left_by_main`.
+
+    Каждая сцена всё равно ограничивает прогон сама (`--max-rounds`,
+    `--max-duration`): не сошедшийся обход обязан упасть утверждением, а не
+    досидеть до потолка сюиты.
     """
     bomb_seconds: list[float] = []
-    monkeypatch.setattr(acceptance_run, "install_time_bomb", bomb_seconds.append)
+    if not real_time_bomb:
+        monkeypatch.setattr(acceptance_run, "install_time_bomb", bomb_seconds.append)
     monkeypatch.setattr(acceptance_run, "get_settings", lambda: scene.settings)
     monkeypatch.setattr(acceptance_run, "make_http_client", scene.network.client)
 
     argv = ["--subset", LABEL, "--document", str(scene.document), *extra]
-    code = await acceptance_run.main(argv)
+    with _keeping_the_suite_alarm():
+        code = await acceptance_run.main(argv)
+        alarm_left_by_main, _ = signal.getitimer(signal.ITIMER_REAL)
 
     captured = capsys.readouterr()
-    return _Run(code=code, bomb_seconds=bomb_seconds, out=captured.out, err=captured.err)
+    return _Run(
+        code=code,
+        bomb_seconds=bomb_seconds,
+        out=captured.out,
+        err=captured.err,
+        alarm_left_by_main=alarm_left_by_main,
+    )
 
 
 async def _enqueued(engine: AsyncEngine) -> list[dict[str, object]]:
@@ -1236,6 +1403,87 @@ async def _enqueued(engine: AsyncEngine) -> list[dict[str, object]]:
             )
         ).mappings()
         return [dict(row) for row in rows]
+
+
+async def test_a_scene_that_called_main_gives_the_suite_its_own_alarm_back(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """СТОРОЖ ВОЗВРАТА ПОТОЛКА (раздел 0), и без него возврат держался бы на
+    дисциплине. Сцена, проверяющая «main отработал», зелена и с возвратом, и
+    без него: снятый потолок виден только по времени ЧУЖОГО теста, то есть
+    через полсотни строк отчёта и через несколько минут прогона.
+
+    Приём. Сцена ставит на `SIGALRM` СВОЙ обработчик и взводит СВОЙ таймер с
+    заведомым остатком, зовёт `main` — и после возврата спрашивает оба
+    состояния. Уберите возврат из `_keeping_the_suite_alarm` — остаток станет
+    нулём (его обнулил `finally` самого `main`), а обработчиком окажется
+    `detonate`, то есть `os._exit(2)` на месте потолка сюиты.
+
+    Бомба здесь НАСТОЯЩАЯ (`real_time_bomb=True`) — иначе половина про
+    обработчик была бы пустой: подменённая бомба `SIGALRM` не трогает вовсе, и
+    сцена сторожила бы только таймер. Взводится она на четыре часа с запасом
+    (умолчание `--max-duration`), а прогон обрывается на нулевом круге, так что
+    сработать ей не на чем.
+    """
+    previous_handler = signal.signal(signal.SIGALRM, _sentinel_alarm)
+    signal.setitimer(signal.ITIMER_REAL, SENTINEL_ALARM_S)
+    try:
+        run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0", real_time_bomb=True)
+        left, _ = signal.getitimer(signal.ITIMER_REAL)
+        handler = signal.getsignal(signal.SIGALRM)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+    assert run.code == EXIT_NOT_ACCEPTANCE, f"сцена не дошла до конца main: {run.printed}"
+    assert left > 0.0, (
+        "после вызова main таймер снят: потолок времени сюиты выключен на "
+        "остаток теста и на весь его teardown — ровно та дыра, из-за которой "
+        "12.08.2026 зациклившийся pytest дорос до 122 ГиБ"
+    )
+    assert SENTINEL_ALARM_S - 30.0 < left <= SENTINEL_ALARM_S, (
+        f"таймер взведён не тем остатком: {left} с вместо примерно "
+        f"{SENTINEL_ALARM_S} с — потолок сюиты подменён чужим сроком"
+    )
+    assert handler is _sentinel_alarm, (
+        f"на SIGALRM остался чужой обработчик ({handler!r}): сработав, "
+        "detonate вышел бы из процесса через os._exit и унёс бы всю сюиту "
+        "вместо одного красного теста"
+    )
+
+
+async def test_main_disarms_its_own_hard_ceiling_before_it_returns(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ОБРАТНАЯ сторона раздела 0: возврат потолка сюитой не отменяет
+    обязанности `main` убирать за собой.
+
+    `main` взводит бомбу первым же действием и снимает её в `finally`. Не сними
+    он её — всякий, кто позвал `main` не из `__main__` (сюита, будущий
+    сравнительный прогон шага 6 методики), продолжил бы работу с чужим
+    `SIGALRM`, взведённым на четыре часа: `detonate` вышел бы из ЕГО процесса
+    кодом 2 в произвольный момент.
+
+    Проверяется в единственном окне, где это ещё видно, — остатком, замеренным
+    внутри `_keeping_the_suite_alarm` сразу после возврата `main` и до того,
+    как сюита вернула себе своё. Сторожевой таймер взводится намеренно: без
+    него сцена держалась бы на том, что потолок pytest вообще включён, и
+    молчаливо проходила бы при запуске без `--timeout`.
+    """
+    previous_handler = signal.signal(signal.SIGALRM, _sentinel_alarm)
+    signal.setitimer(signal.ITIMER_REAL, SENTINEL_ALARM_S)
+    try:
+        run = await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+    assert run.code == EXIT_NOT_ACCEPTANCE, f"сцена не дошла до конца main: {run.printed}"
+    assert run.alarm_left_by_main == 0.0, (
+        f"main вернулся, оставив взведённым таймер с остатком "
+        f"{run.alarm_left_by_main} с: жёсткий потолок пережил прогон, ради "
+        "которого он ставился, и достался вызывающему"
+    )
 
 
 async def test_main_arms_the_time_bomb_with_the_ceiling_plus_the_grace_period(
@@ -1259,6 +1507,175 @@ async def test_main_arms_the_time_bomb_with_the_ceiling_plus_the_grace_period(
         f"жёсткий потолок времени не взведён либо взведён не тем числом: {run.bomb_seconds}"
     )
     assert parse_duration("90m") == 5400.0
+
+
+# --------------------------------------------------------------------------
+# 8a. ПРОВОДКА аргументов командной строки в тех, кто их исполняет
+# --------------------------------------------------------------------------
+#
+# Сам `drain_queue` и сам `MemoryWatchdog` сторожатся разделами 3 и 4 в обе
+# половины. Проверено там, однако, ПРАВИЛО, а не то, с какими числами его
+# позвали, — и это ровно тот класс дефекта, который в этой задаче уже случился
+# с бомбой, только этажом ниже: функция исправна, её просто позвали не так.
+# Подмена `--quiet-rounds` единицей, `--max-duration` миллиардом секунд или
+# порога роста RSS чужим числом не роняет ни одной сцены правил: сторож
+# по-прежнему сторожит, обход по-прежнему сходится — просто не то и не тогда.
+#
+# Поэтому здесь подменяются оба потребителя запоминающими обёртками и
+# сверяются ЗНАЧЕНИЯ, а не факт вызова. Обёртка зовёт настоящую функцию: сцена
+# проверяет проводку, а не заменяет собой прогон.
+
+
+@dataclasses.dataclass
+class _Wiring:
+    """Что `main` передал обходу и сторожу памяти, и когда."""
+
+    drain: dict[str, Any] = dataclasses.field(default_factory=dict)
+    watchdog: dict[str, Any] = dataclasses.field(default_factory=dict)
+    drain_called_at: float = 0.0
+    """Момент вызова обхода по тем же часам (`time.monotonic`), которыми
+    считается его срок: дедлайн сравнивать с чем-то другим бессмысленно."""
+
+
+def _intercept_wiring(monkeypatch: pytest.MonkeyPatch) -> _Wiring:
+    wiring = _Wiring()
+    real_drain = acceptance_run.drain_queue
+    real_watchdog = acceptance_run.MemoryWatchdog
+
+    async def recording_drain(**kwargs: Any) -> DrainResult:
+        wiring.drain = dict(kwargs)
+        wiring.drain_called_at = time.monotonic()
+        return await real_drain(**kwargs)
+
+    def recording_watchdog(**kwargs: Any) -> MemoryWatchdog:
+        wiring.watchdog = dict(kwargs)
+        return real_watchdog(**kwargs)
+
+    monkeypatch.setattr(acceptance_run, "drain_queue", recording_drain)
+    monkeypatch.setattr(acceptance_run, "MemoryWatchdog", recording_watchdog)
+    return wiring
+
+
+async def test_the_drain_gets_the_ceilings_that_were_given_on_the_command_line(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Три числа обхода приходят из `argv`, и подмена каждого из них тиха.
+
+    `--quiet-rounds`, прочитанный как единица, объявляет очередь пустой по
+    ОДНОМУ тихому кругу — а именно от этого критерий и защищает: между двумя
+    кругами задача возвращается в очередь действием сторожа аренды, и одного
+    подтверждения мало. `--max-duration`, подменённый миллиардом секунд, снимает
+    мягкий потолок целиком: четырёхчасовой прогон превращается в бессрочный, и
+    узнают об этом на пятом часу. `--max-rounds` — та же история со счётом.
+
+    Числа берутся НЕумолчальные (7 кругов тишины, 90 минут), иначе сцена не
+    отличила бы проводку от литерала, случайно совпавшего с умолчанием.
+    """
+    wiring = _intercept_wiring(monkeypatch)
+
+    run = await _run_main(
+        scene,
+        monkeypatch,
+        capsys,
+        "--quiet-rounds",
+        "7",
+        "--max-rounds",
+        "0",
+        "--max-duration",
+        "90m",
+    )
+
+    assert wiring.drain, "main не позвал drain_queue вовсе"
+    assert wiring.drain["quiet_rounds_required"] == 7, (
+        f"обходу задано {wiring.drain['quiet_rounds_required']} тихих кругов "
+        "вместо семи из командной строки: прогон объявит очередь пустой не тогда"
+    )
+    assert wiring.drain["max_rounds"] == 0
+    left = wiring.drain["deadline_monotonic"] - wiring.drain_called_at
+    assert 5400.0 - 5.0 < left <= 5400.0, (
+        f"срок обхода отстоит от «сейчас» на {left:.1f} с вместо 5400 с из "
+        "--max-duration 90m: мягкий потолок времени собран не из аргумента"
+    )
+    assert wiring.drain["settings"] is scene.settings
+    assert run.code == EXIT_NOT_ACCEPTANCE, f"напечатано: {run.printed}"
+
+
+@pytest.mark.parametrize(
+    ("extra", "ceiling_bytes"),
+    [(("--max-rss-mb", "1500"), 1500 * MIB), ((), None)],
+    ids=["потолок задан", "потолка нет"],
+)
+async def test_the_memory_watchdog_is_built_from_the_command_line_not_from_defaults(
+    extra: tuple[str, ...],
+    ceiling_bytes: int | None,
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Сторож памяти, собранный с чужим порогом, — сторож, который не сработает
+    никогда, и молчит он ровно так же, как исправный на здоровом прогоне.
+    Мегабайты обязаны превратиться в байты (`--rss-growth-mb 7` — это не «7
+    байт» и не «7 гигабайт»), период — доехать без округления, а незаданный
+    потолок остаться `None`: прочитанный нулём, он объявил бы неприёмочным
+    любой прогон, потому что RSS процесса всегда больше нуля.
+
+    Обе половины разом: с `--max-rss-mb` и без него. Проводка, дающая `None`
+    всегда, проходит вторую половину и выключает первую.
+    """
+    wiring = _intercept_wiring(monkeypatch)
+
+    await _run_main(
+        scene,
+        monkeypatch,
+        capsys,
+        "--max-rounds",
+        "0",
+        "--rss-interval-s",
+        "30",
+        "--rss-growth-mb",
+        "7",
+        "--rss-growth-samples",
+        "9",
+        *extra,
+    )
+
+    assert wiring.watchdog, "main не собрал сторожа памяти вовсе"
+    assert wiring.watchdog["growth_limit_bytes"] == 7 * MIB, (
+        f"порог роста собран как {wiring.watchdog['growth_limit_bytes']} байт "
+        f"вместо {7 * MIB}: сторож памяти судит по чужому числу"
+    )
+    assert wiring.watchdog["growth_samples"] == 9
+    assert wiring.watchdog["interval_s"] == 30.0
+    assert wiring.watchdog["max_rss_bytes"] == ceiling_bytes
+
+
+async def test_the_run_ends_with_the_one_stop_event_raised(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Событие остановки у прогона ОДНО, и уходит прогон, подняв его.
+
+    Одно — потому что им сторож памяти останавливает обход: получи они разные
+    события, сторож объявлял бы течь в пустоту, а обход досиживал бы прогон до
+    конца. Ни одна сцена правил этого не видит — там событие передают руками.
+
+    Поднятое на выходе — потому что `main` останавливает сторожа двумя
+    независимыми способами (флаг и отмена задачи), и флаг из них первый: он
+    работает и тогда, когда отменять уже нечего, и не зависит от того, в каком
+    месте цикла событий сторож находится. Цена мутации, снимающей `stop.set()`,
+    невелика (следом идёт `watch.cancel()`), но и цена сцены — одна строка.
+    """
+    wiring = _intercept_wiring(monkeypatch)
+
+    await _run_main(scene, monkeypatch, capsys, "--max-rounds", "0")
+
+    assert wiring.drain["stop"] is wiring.watchdog["stop"], (
+        "обход и сторож памяти получили РАЗНЫЕ события остановки: сторож "
+        "объявил бы течь, а обход продолжил бы круги"
+    )
+    assert wiring.watchdog["stop"].is_set(), (
+        "прогон закончился, не подняв флаг остановки: сторож памяти остаётся "
+        "в неведении о том, что сторожить больше нечего"
+    )
 
 
 async def test_every_enqueued_crawl_task_carries_its_own_crawl_id(
@@ -1348,8 +1765,86 @@ async def test_a_document_that_disagrees_with_the_snapshot_stops_before_a_single
     )
 
 
+EMPTY_LABEL = "приёмка-сцены-без-достижимых"
+
+EMPTY_SUBSET_DOCUMENT = textwrap.dedent(
+    """\
+    # Достижимое подмножество: выписка сцены с пустым подмножеством
+
+    Из 3 записей реестра пригодны к машинному сбору **3 машинных источника**.
+
+    **Достижимое подмножество — 0 источников:** 0 лент и 0 программных
+    интерфейсов, на **0** различных хостах.
+
+    ## Кто не вошёл и почему
+
+    | Источник | Причина |
+    |---|---|
+    | https://alpha.example/ | точка входа ответила 403 — защита от роботов |
+    | https://beta.example/ | точка входа ответила 403 — защита от роботов |
+    | https://gamma.example/ | точка входа ответила 403 — защита от роботов |
+    """
+)
+"""Выписка, СОГЛАСОВАННАЯ с пустым подмножеством: замер отверг все три
+источника. Сцена ниже нарочно проходит сверку носителей целиком — предмет у
+неё следующий шаг, и подделать его отказом сверки значило бы проверить не то."""
+
+
+async def test_a_snapshot_without_a_single_reachable_source_refuses_to_run(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Пустое подмножество — это НЕ прогон с нулевым результатом.
+
+    Сняв отказ, прогон идёт дальше по нулю источников: ставит ноль задач,
+    сходится на первых же тихих кругах (очередь и правда пуста), доходит до
+    метрики — и печатает пустоту как результат приёмочного прогона. Отличить
+    такой отчёт от честного «источники молчали» по бумаге нельзя: числа в нём
+    отсутствуют одинаково.
+
+    Отказ обязан быть кодом 1: прогон не начался, задач не поставлено, база
+    осталась свежей — повторить можно на ней же, исправив снимок. Проверяется
+    и то, и другое: код и пустая очередь.
+
+    Обратная половина — `test_a_fresh_database_lets_the_run_start`: непустой
+    снимок задачи ставит. Порознь эти две сцены ничего не стоят, вместе они
+    описывают развилку целиком.
+    """
+    maker = async_sessionmaker(bind=scene.engine, expire_on_commit=False)
+    async with maker() as session:
+        sources = list((await session.execute(sa.select(Source).order_by(Source.name))).scalars())
+        assert len(sources) == 3, "сцена промахнулась мимо реестра фикстуры"
+        await acceptance_data.create_subset(session, EMPTY_LABEL, unreachable=sources)
+        await session.commit()
+    document = scene.document.parent / "выписка-пустого-подмножества.md"
+    document.write_text(EMPTY_SUBSET_DOCUMENT, encoding="utf-8")
+
+    run = await _run_main(
+        scene,
+        monkeypatch,
+        capsys,
+        "--subset",
+        EMPTY_LABEL,
+        "--document",
+        str(document),
+        "--max-rounds",
+        "0",
+    )
+
+    assert "сошлись, расхождений нет" in run.printed, (
+        f"сверка носителей не прошла — сцена отказала не тем шагом: {run.printed}"
+    )
+    assert run.code == EXIT_SETUP_FAILED, (
+        f"прогон по пустому подмножеству вышел кодом {run.code} вместо "
+        f"{EXIT_SETUP_FAILED}: он пошёл по нулю источников и напечатал "
+        f"пустоту как результат. Напечатано: {run.printed}"
+    )
+    assert "нет достижимых источников" in run.printed
+    assert EMPTY_LABEL in run.printed, "отказ не назвал снимок, в котором нечего обходить"
+    assert await _enqueued(scene.engine) == [], "отказ по пустому снимку успел поставить задачи"
+
+
 # --------------------------------------------------------------------------
-# 8a. Свежесть базы (§5 методики) — вопрос, а не пожелание в документе
+# 8b. Свежесть базы (§5 методики) — вопрос, а не пожелание в документе
 # --------------------------------------------------------------------------
 
 
@@ -1427,7 +1922,7 @@ async def test_the_dirty_database_flag_permits_the_run_but_says_so_out_loud(
 
 
 # --------------------------------------------------------------------------
-# 8b. Сквозной прогон: обход по замощённой сети и коды возврата ПОСЛЕ него
+# 8c. Сквозной прогон: обход по замощённой сети и коды возврата ПОСЛЕ него
 # --------------------------------------------------------------------------
 
 
@@ -1485,6 +1980,277 @@ async def test_a_label_that_vanished_after_the_crawl_is_not_a_run_that_never_sta
     ]
     assert outsiders == [], f"прогон постучался мимо вымышленных хостов: {outsiders}"
     assert f"https://{REACHABLE_HOSTS[0]}/robots.txt" in scene.network.requests
+
+
+CONVERGING = ("--quiet-rounds", "1", "--max-rounds", "32", "--max-duration", "20s")
+"""Аргументы прогона, который обязан сойтись сам и уложиться в сцену. Потолки
+здесь не предмет, а страховка: не сошедшийся обход обязан упасть утверждением
+на своём же потолке, а не досиживать до потолка сюиты."""
+
+
+def _measured_as(monkeypatch: pytest.MonkeyPatch, value: float | None) -> None:
+    """Заставляет прогон намерить ЗАДАННУЮ долю.
+
+    Настоящая доля сцены зависит от того, сколько страниц отдала замощённая
+    сеть, и подогнать её под порог 0,9 с обеих сторон значило бы писать данные
+    ради числа. Подменяется метрика — она сторожится своими сценами и своим
+    файлом; предмет здесь — что `main` делает С НЕЙ дальше.
+    """
+
+    async def measured(*args: object, **kwargs: object) -> DownloadSuccessRate:
+        return dataclasses.replace(RATE, value=value)
+
+    monkeypatch.setattr(acceptance_run, "download_success_rate", measured)
+
+
+@pytest.mark.parametrize(
+    ("value", "code", "verdict"),
+    [
+        (DOWNLOAD_SUCCESS_THRESHOLD - 0.05, EXIT_THRESHOLD_MISSED, "нет"),
+        (DOWNLOAD_SUCCESS_THRESHOLD, EXIT_OK, "да"),
+    ],
+    ids=["порог не взят", "порог взят ровно"],
+)
+async def test_a_converged_run_below_the_threshold_does_not_come_back_with_a_zero(
+    value: float,
+    code: int,
+    verdict: str,
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ХУДШАЯ из возможных подмен кода возврата: непройденный порог, вышедший
+    нулём. Всё правило приёмки этапа смещено в сторону видимого отказа — прогон
+    скорее назовёт себя неприёмочным, чем притворится успешным, — и код 0 на
+    непройденном пороге ломает именно это. Оператор, вызывающий скрипт из CI
+    или из следующего шага методики, прочитает «прошло» там, где не прошло, а
+    отчёт с честным «порог взят: нет» останется лежать в логе, который никто не
+    открывал.
+
+    Код 3 отдельный, а не 2, и это тоже предмет: 2 означает «числа предъявлять
+    нельзя», 3 — «числа предъявлены, порог не взят». Их слияние стёрло бы
+    разницу между сорванным прогоном и состоявшимся отрицательным результатом.
+
+    ОБЕ ПОЛОВИНЫ. Нижняя граница берётся РОВНО порогом: `<` вместо `<=` в
+    сравнении — правдоподобная мутация, и без этой половины она прошла бы
+    молча.
+    """
+    _measured_as(monkeypatch, value)
+
+    run = await _run_main(scene, monkeypatch, capsys, *CONVERGING)
+
+    assert f"порог взят:             {verdict}" in run.out, f"напечатано: {run.printed}"
+    assert run.code == code, (
+        f"прогон с долей {value} вышел кодом {run.code} вместо {code}. Напечатано: {run.printed}"
+    )
+    if code == EXIT_THRESHOLD_MISSED:
+        assert run.code != EXIT_OK, "непройденный порог прочитается вызывающим как «прошло»"
+        assert "Порог не взят" in run.printed
+        assert f"{DOWNLOAD_SUCCESS_THRESHOLD}" in run.printed, (
+            "отказ не назвал порога, по которому вынесен вердикт"
+        )
+
+
+@pytest.mark.parametrize(
+    "nothing_to_count",
+    ["решений в журнале нет", "доля без знаменателя"],
+)
+async def test_a_converged_run_that_measured_nothing_does_not_come_back_with_a_zero(
+    nothing_to_count: str,
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Считать было нечего — это не успех.
+
+    Прогон дошёл до конца, сошёлся, оборвавшего его потолка нет — и именно
+    поэтому подмена здесь особенно тиха: код 0 у такого прогона выглядит
+    совершенно обычным, а отчёт вместо чисел говорит «Решений в журнале нет».
+    Оператор увидит нулевой код, положит отчёт в документ приёмки и не станет
+    перечитывать восемьдесят строк.
+
+    Двумя путями, потому что пустота приходит с двух сторон: журнал без единого
+    решения (окна метрики не из чего вывести) и посчитанная доля с пустым
+    знаменателем (`value is None` — решение метрики, а не отсутствие данных о
+    ней). Ветка кода 3 закрывает оба, и обе половины `or` обязаны работать.
+
+    Обратная половина — соседняя сцена порога: прогон, которому БЫЛО что
+    считать, выходит нулём.
+    """
+    if nothing_to_count == "решений в журнале нет":
+
+        async def no_bounds(*args: object, **kwargs: object) -> None:
+            return None
+
+        monkeypatch.setattr(acceptance_run, "decision_bounds", no_bounds)
+    else:
+        _measured_as(monkeypatch, None)
+
+    run = await _run_main(scene, monkeypatch, capsys, *CONVERGING)
+
+    assert "РЕЗУЛЬТАТ НЕ ПРИЁМОЧНЫЙ" not in run.printed, (
+        f"прогон оборвался потолком — сцена проверяет не ту ветку: {run.printed}"
+    )
+    assert run.code == EXIT_THRESHOLD_MISSED, (
+        f"прогон, которому нечего было считать, вышел кодом {run.code} вместо "
+        f"{EXIT_THRESHOLD_MISSED}. Напечатано: {run.printed}"
+    )
+    assert "Метрика не посчитана" in run.printed
+
+
+@pytest.mark.parametrize(
+    ("extra", "measured"),
+    [
+        (("--max-rounds", "2", "--quiet-rounds", "1", "--max-duration", "20s"), False),
+        (CONVERGING, True),
+    ],
+    ids=["потолок сработал", "прогон сошёлся"],
+)
+async def test_a_run_stopped_by_a_ceiling_does_not_go_to_the_database_for_numbers(
+    extra: tuple[str, ...],
+    measured: bool,
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Оборванный прогон не только не ПЕЧАТАЕТ чисел — он их и не СНИМАЕТ.
+
+    Печать сторожат сцены отчёта, и они же делают мутацию тихой: сними метрику
+    после сработавшего потолка — отчёт всё равно оборвётся на строке про
+    потолок, JSON всё равно вычеркнет долю, код всё равно будет 2. Видимой
+    разницы нет вовсе, есть лишь несколько тяжёлых запросов к базе по данным,
+    которые предъявлять запрещено.
+
+    Цена мутации потому и невелика — но правило «оборванный прогон чисел не
+    предъявляет» дешевле сторожить целиком, чем объяснять, почему одна его
+    половина проверяется, а вторая нет.
+
+    Половина с потолком берёт `--max-rounds 2`, а не 0: нужен обрыв ПОСЛЕ того,
+    как решения появились. При нулевом потолке решений нет вовсе, окно не из
+    чего вывести, и метрику не сняли бы и без всякого правила — сцена
+    проходила бы, ничего не проверив. Поэтому наличие решений утверждается
+    отдельно.
+    """
+    asked: list[dt.datetime] = []
+    real_bounds = acceptance_run.decision_bounds
+
+    async def recording_bounds(
+        session: AsyncSession, *, not_before: dt.datetime
+    ) -> tuple[dt.datetime, dt.datetime] | None:
+        asked.append(not_before)
+        return await real_bounds(session, not_before=not_before)
+
+    monkeypatch.setattr(acceptance_run, "decision_bounds", recording_bounds)
+
+    run = await _run_main(scene, monkeypatch, capsys, *extra)
+
+    async with scene.engine.connect() as connection:
+        decisions = (
+            await connection.execute(sa.text("SELECT count(*) FROM decision"))
+        ).scalar_one()
+    assert decisions > 0, (
+        f"обход не оставил решений — сцене нечего было бы не считать: {run.printed}"
+    )
+    assert bool(asked) is measured, (
+        f"прогон {'спросил' if asked else 'не спросил'} базу о числах, а ожидалось "
+        f"обратное. Напечатано: {run.printed}"
+    )
+    if not measured:
+        assert run.code == EXIT_NOT_ACCEPTANCE
+        assert "СРАБОТАЛ ПОТОЛОК" in run.out
+
+
+async def test_the_decisions_of_the_run_are_signed_by_the_configuration_it_ran_under(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Слепок конфигурации — единственный ответ на вопрос «какой настройкой
+    получено это число».
+
+    Подменённый слепок не роняет ничего: прогон идёт, решения пишутся, отчёт
+    полон — и только подпись под всеми его решениями указывает на конфигурацию,
+    которой прогон не шёл. Обнаруживается это на шаге 6 методики, при сравнении
+    двух прогонов, то есть тогда, когда переснять первый уже нельзя (§5: база
+    больше не свежая).
+
+    Проверяются оба конца: что записано ТО, что собирает
+    `_config_snapshot_payload` из настроек прогона, и что решения журнала
+    ссылаются именно на эту строку, а не на чью-то ещё. Ключ `run` проверяется
+    отдельным утверждением: он и есть то единственное, чем слепок приёмочного
+    прогона отличается от воркерского, и слепки дедуплицируются по содержимому.
+    """
+    run = await _run_main(scene, monkeypatch, capsys, *CONVERGING)
+    assert run.code == EXIT_OK, f"прогон не дошёл до конца: {run.printed}"
+
+    async with scene.engine.connect() as connection:
+        snapshots = (
+            (await connection.execute(sa.text("SELECT id, payload FROM config_snapshot")))
+            .mappings()
+            .all()
+        )
+        signed_by = (
+            (await connection.execute(sa.text("SELECT DISTINCT config_snapshot_id FROM decision")))
+            .scalars()
+            .all()
+        )
+
+    assert len(snapshots) == 1, f"слепков конфигурации записано {len(snapshots)}, а не один"
+    assert snapshots[0]["payload"] == acceptance_run._config_snapshot_payload(scene.settings), (
+        "решения прогона подписаны не той конфигурацией, которой он шёл: "
+        f"в базе {snapshots[0]['payload']}"
+    )
+    assert snapshots[0]["payload"]["run"] == "acceptance", (
+        "слепок приёмочного прогона неотличим от воркерского: на вопрос «какой "
+        "конфигурацией получено число» он ответит «такой же, как у всего остального»"
+    )
+    assert snapshots[0]["payload"]["user_agent"] == scene.settings.user_agent
+    assert list(signed_by) == [snapshots[0]["id"]], (
+        f"решения журнала ссылаются на слепки {list(signed_by)}, а записан {snapshots[0]['id']}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("limit_bytes", "expected"),
+    [
+        (2 * 1024**3, "Лимит памяти контейнера:   2.00 ГиБ (прочитан из cgroup)"),
+        (None, "НЕ НАЛОЖЕН"),
+    ],
+    ids=["лимит наложен", "лимита нет"],
+)
+async def test_the_report_names_the_container_limit_the_run_actually_ran_under(
+    limit_bytes: int | None,
+    expected: str,
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Лимит контейнера читается ПРОГОНОМ, а не переписывается из
+    `docker-compose.yml`, и попадает в отчёт из того же чтения.
+
+    Разбор самого лимита сторожит раздел 3b — четырьмя способами напечатать в
+    этой строке неправду. Пятый способ живёт этажом выше и разбором не
+    ловится: не позвать чтение вовсе. Прогон в контейнере с наложенным лимитом
+    печатал бы тогда «НЕ НАЛОЖЕН» — то есть ровно ту строку, ради отличия от
+    которой функция и написана, — а на машине разработчика (macOS, cgroup нет)
+    подмена неотличима от правды по построению. Отсюда обе половины: чтение,
+    вернувшее число, и чтение, вернувшее `None`.
+
+    Проверяется и текст, и JSON: сравнение двух прогонов идёт по JSON, и лимит
+    памяти — первое, чем прогоны различаются, если их гоняли на разных машинах.
+    """
+    monkeypatch.setattr(acceptance_run, "container_memory_limit_bytes", lambda: limit_bytes)
+    report = tmp_path / "приёмка-лимит.json"
+
+    run = await _run_main(
+        scene, monkeypatch, capsys, "--max-rounds", "0", "--json-out", str(report)
+    )
+
+    assert expected in run.out, f"строка лимита памяти не та. Напечатано: {run.out}"
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["memory_limit_bytes"] == limit_bytes, (
+        "в JSON-отчёте лимит памяти не тот, под которым шёл прогон: сравнение "
+        "двух прогонов начнётся с ложного «машины одинаковые»"
+    )
 
 
 # --------------------------------------------------------------------------

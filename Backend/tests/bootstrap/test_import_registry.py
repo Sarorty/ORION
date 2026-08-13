@@ -14,18 +14,45 @@
   разбора сразу, ни битого адреса;
 * на НАСТОЯЩЕМ файле предшественника — счёт. Он лежит вне репозитория, в CI
   его нет, поэтому такой тест пропускается по отсутствию файла, а не падает.
+
+ТРЕТИЙ РОД — СЦЕНЫ НА `main(argv)` (раздел 9), И ОН НЕ ИЗБЫТОЧЕН. Оба сторожа
+(`--expect-machine` и дефекты реестра) записаны в скрипте ДВАЖДЫ: внутри
+`import_registry`, которую зовут тесты выше, и ещё раз в `main`, до соединения
+с базой. Вторая копия — та, что работает на боевом запуске, и сторожа функции
+её не видят вовсе: обе проверки можно было обезвредить в `main`, оставив сюиту
+целиком зелёной. Поэтому раздел 9 бьёт по проводке — что `main` спрашивает
+план, сверяет счёт, смотрит дефекты, и что коды возврата именно те, по которым
+приёмочный прогон решает, продолжать ли.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+# Модуль скрипта нужен ЦЕЛИКОМ — сцены раздела 9 подменяют в нём `get_settings`
+# по имени модуля, чтобы `main` открыл свою эфемерную базу. Псевдоним обязателен:
+# в модуле есть функция `import_registry`, и она уже занимает это имя ниже.
+import import_registry as registry_tool
 import pytest
+import pytest_asyncio
 import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+from db_provisioning import (
+    build_database_url,
+    create_database,
+    drop_database,
+    generate_database_name,
+    maintenance_url,
+)
 from import_registry import (
     DEFAULT_EXPECT_MACHINE,
     DROPPED_FIELD_REASONS,
@@ -42,11 +69,12 @@ from import_registry import (
     plan_import,
     source_type_of,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from orion_aggregator.collectors.protocol import CollectionFailed, Collector
 from orion_aggregator.collectors.registry import collector_for
 from orion_aggregator.config import get_settings
+from orion_aggregator.db.session import make_engine
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceState, SourceType
 from orion_aggregator.models.source import Source
@@ -822,3 +850,337 @@ async def test_the_real_registry_file_carries_the_shared_rules_into_the_column(
         }
     # Сырое поле предшественника лежит в той же строке и никем не читается.
     assert rows["The DFIR Report"].parse_rules["date_source"] == "date"
+
+
+# --- 9. `main(argv)` целиком: своя эфемерная база ----------------------------
+#
+# ПОЧЕМУ БАЗА СВОЯ, А НЕ ОБЩАЯ ФИКСТУРА `session`. Та сессия savepoint-
+# изолирована и откатывается в конце теста — то есть держит внутри себя всё,
+# что тест написал. `main` открывает СВОЙ движок по `settings.database_url` и
+# коммитит по-настоящему; его строки не откатились бы вместе с сессией и
+# достались бы соседним тестам сюиты. Поэтому у сцен этого раздела своя
+# эфемерная база, поднимаемая тем же провижинингом, что и общая
+# (`tests/db_provisioning.py`), и чистая перед каждой сценой.
+#
+# ЧТО ИМЕННО ЗДЕСЬ СТОРОЖИТСЯ. Не расчёт (он проверен разделами 1–8 на чистых
+# функциях), а РЕШЕНИЯ `main`: сверить счёт, посмотреть дефекты, вернуть тот
+# код, по которому приёмочный прогон решает, продолжать ли. Нулевой код на
+# несостоявшемся импорте означает «реестр залит», и следующим шагом пойдёт
+# импорт снимка на пустой базе — поэтому проверяется РОВНО код, а не «не ноль».
+#
+# У каждой сцены отказа есть обратная половина: сторож, отказывающий всегда,
+# прошёл бы проверку «отказал» и остановил бы каждый импорт.
+
+
+@pytest.fixture(scope="module")
+def import_database() -> Iterator[str]:
+    """Эфемерная база под сцены `main`, мигрированная на head и удаляемая после
+    раздела. Отдельная от общей `migrated_database` по причине, записанной над
+    этим разделом."""
+    base_url = str(get_settings().test_database_url)
+    admin_url = maintenance_url(base_url)
+    name = generate_database_name()
+
+    asyncio.run(create_database(admin_url, name))
+    url = build_database_url(base_url, name)
+    config = Config("alembic.ini")
+    config.set_main_option("sqlalchemy.url", url)
+    try:
+        command.upgrade(config, "head")
+        yield url
+    finally:
+        asyncio.run(drop_database(admin_url, name))
+
+
+async def _wipe(engine: AsyncEngine) -> None:
+    """Чистая база перед сценой — не гигиена, а предмет: половина сцен раздела
+    как раз про то, что в базе НЕ появилось ни одной строки."""
+    async with engine.begin() as connection:
+        names = (
+            (
+                await connection.execute(
+                    sa.text(
+                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                        "AND tablename <> 'alembic_version'"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if names:
+            listed = ", ".join(f'"{name}"' for name in names)
+            await connection.execute(sa.text(f"TRUNCATE {listed} RESTART IDENTITY CASCADE"))
+
+
+@pytest_asyncio.fixture
+async def import_engine(import_database: str) -> AsyncIterator[AsyncEngine]:
+    engine = make_engine(import_database)
+    await _wipe(engine)
+    yield engine
+    await engine.dispose()
+
+
+async def _source_names(engine: AsyncEngine) -> tuple[str, ...]:
+    """Что лежит в реестре — вопросом К БАЗЕ, а не по тексту протокола. Отказ,
+    напечатавший «в базу не записано ничего», и отказ, действительно ничего не
+    записавший, — разные события, и по печати их не различить."""
+    async with engine.connect() as connection:
+        rows = await connection.execute(sa.text("SELECT name FROM sources"))
+        return tuple(sorted(rows.scalars().all()))
+
+
+def _collapsed(text: str) -> str:
+    """Текст с схлопнутыми пробелами внутри строк: протокол выравнивает числа по
+    колонке, и сцена не вправе падать от смены ширины поля."""
+    return re.sub(r"[ \t]+", " ", text)
+
+
+@dataclass(frozen=True)
+class _MainRun:
+    code: int
+    printed: str
+    """Всё напечатанное разом: протокол идёт в stdout, отказы — в stderr, а
+    читателю прогона это один поток на экране."""
+    rows: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _MainScene:
+    """Всё, что нужно сцене, чтобы позвать настоящий `main(argv)`: своя база,
+    каталог под входной файл и перехват печати."""
+
+    engine: AsyncEngine
+    database_url: str
+    tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch
+    capsys: pytest.CaptureFixture[str]
+
+    async def run(self, records: list[dict[str, Any]], *extra: str) -> _MainRun:
+        """Пишет реестр на диск и зовёт `main(argv)` с подменёнными по имени
+        модуля настройками — то есть с адресом своей эфемерной базы.
+
+        Подменяются именно настройки, а не движок: `main` открывает соединение
+        сам, и сцена, подсовывающая ему готовый движок, проверяла бы не тот
+        путь, каким скрипт пойдёт на боевом запуске.
+        """
+        source_file = self.tmp_path / "реестр.json"
+        source_file.write_text(
+            json.dumps({"sources": records}, ensure_ascii=False), encoding="utf-8"
+        )
+        settings = get_settings().model_copy(update={"database_url": self.database_url})
+        self.monkeypatch.setattr(registry_tool, "get_settings", lambda: settings)
+
+        code = await registry_tool.main(["--input", str(source_file), *extra])
+
+        captured = self.capsys.readouterr()
+        return _MainRun(
+            code=code,
+            printed=captured.out + captured.err,
+            rows=await _source_names(self.engine),
+        )
+
+
+@pytest_asyncio.fixture
+async def main_scene(
+    import_engine: AsyncEngine,
+    import_database: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> _MainScene:
+    return _MainScene(
+        engine=import_engine,
+        database_url=import_database,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+
+
+def _two_good_records() -> list[dict[str, Any]]:
+    return [_feed_record(), _feed_record(name="вторая", url="https://second.example/blog")]
+
+
+async def test_main_refuses_the_whole_import_when_the_machine_count_disagrees(
+    main_scene: _MainScene,
+) -> None:
+    """`--expect-machine` — единственная защита от подменённых входных данных:
+    разойтись счёт может только от правки файла, а тогда снимок достижимого
+    подмножества перестаёт соответствовать реестру и знаменатель приёмочной
+    метрики меняется незаметно.
+
+    Проверяется не текст отказа, а два факта: код возврата 2 и пустая таблица —
+    вопросом к базе, потому что «в базу не записано ничего» скрипт печатает сам.
+    """
+    run = await main_scene.run(_two_good_records(), "--expect-machine", "72")
+
+    assert run.code == 2, (
+        f"расхождение счёта машинных не остановило импорт: код {run.code}. "
+        "Нулевой код здесь означает «реестр залит», и следующим шагом пойдёт "
+        "импорт снимка на пустой базе"
+    )
+    assert run.rows == (), f"после отказа по счёту в реестре есть строки: {run.rows}"
+
+
+async def test_main_imports_everything_when_the_machine_count_agrees(
+    main_scene: _MainScene,
+) -> None:
+    """Обратная половина предыдущей сцены. Без неё сторож, отказывающий ВСЕГДА,
+    прошёл бы проверку «отказал» и остановил бы каждый импорт."""
+    run = await main_scene.run(_two_good_records(), "--expect-machine", "2")
+
+    assert run.code == 0, f"верный счёт машинных не пропустил импорт: код {run.code}"
+    assert set(run.rows) == {"лента", "вторая"}
+
+
+def _records_with_one_broken_entry_point() -> list[dict[str, Any]]:
+    """Три машинных записи, у средней точка входа не нормализуется. Хорошие
+    записи стоят и ДО битой, и после — иначе «в базу не попало ничего» доказывало
+    бы только то, что до вставки дело не дошло по порядку."""
+    return [
+        _feed_record(name="хорошая, идёт первой"),
+        _feed_record(
+            name="битая", url="https://broken.example/blog", rss="ftp://broken.example/feed"
+        ),
+        _feed_record(name="хорошая, идёт последней", url="https://last.example/blog"),
+    ]
+
+
+async def test_main_refuses_the_whole_import_on_a_registry_defect(
+    main_scene: _MainScene,
+) -> None:
+    """Дефект реестра валит импорт ЦЕЛИКОМ, а не пропускает строку: частично
+    залитый реестр выглядит успешным и молча меняет состав подмножества.
+
+    `--expect-machine` здесь верный намеренно — иначе сцена уткнулась бы в
+    предыдущего сторожа и про дефекты не сказала бы ничего.
+    """
+    run = await main_scene.run(_records_with_one_broken_entry_point(), "--expect-machine", "3")
+
+    assert run.code == 3, f"дефект реестра не остановил импорт: код {run.code}"
+    assert run.rows == (), f"импорт остановился на битой записи, но что-то уже записано: {run.rows}"
+
+
+async def test_main_imports_the_same_input_once_the_defect_is_repaired(
+    main_scene: _MainScene,
+) -> None:
+    """Обратная половина: тот же вход без битого адреса проходит целиком. Без
+    неё сцена выше была бы зелёной и у скрипта, отказывающего на любом входе."""
+    records = _records_with_one_broken_entry_point()
+    records[1]["rss"] = "https://broken.example/blog/rss.xml"
+
+    run = await main_scene.run(records, "--expect-machine", "3")
+
+    assert run.code == 0, f"исправный вход отвергнут: код {run.code}"
+    assert set(run.rows) == {"хорошая, идёт первой", "битая", "хорошая, идёт последней"}
+
+
+@pytest.mark.parametrize(
+    ("expect_machine", "broken", "expected_code"),
+    [
+        pytest.param("72", False, 2, id="machine-count-mismatch"),
+        pytest.param("2", True, 3, id="registry-defect"),
+        pytest.param("2", False, 0, id="clean-input"),
+    ],
+)
+async def test_the_exit_codes_of_main_are_the_documented_ones_and_differ(
+    main_scene: _MainScene, expect_machine: str, broken: bool, expected_code: int
+) -> None:
+    """Разбор кодов — в докстринге модуля: 0 — импорт прошёл, 2 — счёт машинных
+    разошёлся, 3 — дефект реестра. Сверяется РОВНО код, а не «не ноль»: подмена
+    2 на 3 — тоже расхождение с документированным поведением, а по нему
+    приёмочный прогон отличает «данные подменили» от «реестр битый»."""
+    second = _feed_record(
+        name="вторая",
+        url="https://second.example/blog",
+        rss="ftp://second.example/feed" if broken else "https://second.example/rss.xml",
+    )
+
+    run = await main_scene.run([_feed_record(), second], "--expect-machine", expect_machine)
+
+    assert run.code == expected_code, (
+        f"ожидался код {expected_code}, получен {run.code} — коды возврата "
+        "разъехались с докстрингом модуля"
+    )
+    if expected_code == 0:
+        assert len(run.rows) == 2
+    else:
+        assert run.rows == (), f"импорт отказал кодом {run.code}, но строки записаны: {run.rows}"
+
+
+async def test_a_second_run_of_main_on_the_same_input_returns_zero_and_adds_nothing(
+    main_scene: _MainScene,
+) -> None:
+    """Идемпотентность на уровне функций уже проверена (раздел 4); здесь нужна
+    проводка через `main` — что второй прогон действительно КОММИТИТ пустое
+    изменение и объявляет себя состоявшимся, а не падает на уникальности
+    `home_url_normalized`."""
+    records = _two_good_records()
+
+    first = await main_scene.run(records, "--expect-machine", "2")
+    assert first.code == 0
+    assert len(first.rows) == 2
+
+    second = await main_scene.run(records, "--expect-machine", "2")
+
+    assert second.code == 0, f"повторный запуск отказал: код {second.code}"
+    assert second.rows == first.rows, "повторный запуск завёл дубли"
+    assert "импортировано: 0" in _collapsed(second.printed)
+
+
+def _wordpress_api_record(name: str, host: str) -> dict[str, Any]:
+    return _api_record(
+        name=name, url=f"https://{host}/blog", api=f"https://{host}/wp-json/wp/v2/posts"
+    )
+
+
+async def test_main_warns_by_name_about_an_api_source_without_parse_rules(
+    main_scene: _MainScene,
+) -> None:
+    """Ради этого предупреждения куратор узнаёт ДО прогона, что источник не даст
+    ни одной страницы: интерфейс, чья точка входа не опознана, отдаст
+    `SOURCE_RULES_FAILED` на первом же сборе. Сам видимый отказ на стадии сбора
+    сторожится разделом 8; здесь — что о нём предупреждают заранее.
+
+    Имя источника обязательно: «интерфейсов без правил: 1» не говорит, какой
+    именно строке куратор должен заполнить `parse_rules`. В протоколе это имя
+    больше нигде не печатается, поэтому сцена краснеет на снятии блока целиком.
+    """
+    records = [
+        _wordpress_api_record("опознанный интерфейс", "wp.example"),
+        _api_record(
+            name="чужой интерфейс",
+            url="https://other.example/blog",
+            api="https://other.example/api/posts",
+        ),
+    ]
+
+    run = await main_scene.run(records, "--expect-machine", "2")
+
+    assert run.code == 0
+    assert "ПРЕДУПРЕЖДЕНИЕ" in run.printed, (
+        "интерфейс без правил разбора прошёл молча: куратор узнает о нуле его "
+        "страниц только из приёмочной метрики"
+    )
+    assert "чужой интерфейс" in run.printed, "предупреждение не называет виновный источник"
+
+
+async def test_main_reports_no_warning_when_every_api_endpoint_is_recognised(
+    main_scene: _MainScene,
+) -> None:
+    """Обратная половина: предупреждение, печатаемое всегда, — это шум, который
+    перестают читать. На входе без единого неопознанного интерфейса протокол
+    обязан сказать ровно «интерфейсов без правил разбора: 0»."""
+    records = [
+        _wordpress_api_record("опознанный интерфейс", "wp.example"),
+        _wordpress_api_record("и второй такой же", "wp2.example"),
+    ]
+
+    run = await main_scene.run(records, "--expect-machine", "2")
+
+    assert run.code == 0
+    assert "ПРЕДУПРЕЖДЕНИЕ" not in run.printed, (
+        "предупреждение напечатано там, где предупреждать не о чем"
+    )
+    assert "интерфейсов без правил разбора: 0" in _collapsed(run.printed)
