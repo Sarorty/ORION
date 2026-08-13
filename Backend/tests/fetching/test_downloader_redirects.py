@@ -125,6 +125,35 @@ async def test_a_redirect_to_another_address_of_the_same_host_is_not_the_page_we
     )
 
 
+async def test_a_redirect_that_ends_on_a_missing_page_is_still_called_a_move(
+    make_downloader,
+) -> None:
+    """НАЗВАННОЕ СЛЕДСТВИЕ ПОРЯДКА ВЕТОК, а не случайность: адрес сравнивается
+    ДО приёмки тела, поэтому редирект, приведший на 404, называется переездом, а
+    не «страница не найдена». Так же ведёт себя и соседняя проверка чужого
+    хоста, и по той же причине: ответ описывает ДРУГОЙ адрес, каким бы ни был
+    его код, а про запрошенный мы по-прежнему не знаем ничего.
+
+    Цена ровно одна — лишний запрос: задача на конечный адрес получит по нему
+    честный `PAGE_NOT_FOUND`. Оба исхода АДРЕС не закрывают, поэтому запрошенный
+    адрес берётся на следующем обходе в обоих случаях."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/blog/an-article":
+            return httpx.Response(302, headers={"location": "https://a.example/blog/gone"})
+        return httpx.Response(
+            404,
+            content=b"<html><head><title>404 Not Found</title></head><body></body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/blog/an-article")
+
+    assert result.outcome is Outcome.ADDRESS_MOVED
+    assert result.status_code == 404, "код конечного ответа потерян — разбирать будет нечем"
+
+
 async def test_a_redirect_that_only_normalisation_undoes_is_the_same_address(
     make_downloader,
 ) -> None:
