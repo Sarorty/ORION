@@ -1,4 +1,5 @@
-"""Фикстуры ворот вежливости: `robots.txt`, отданный `httpx.MockTransport`.
+"""Фикстуры ворот вежливости (`robots.txt`) и условных запросов (задача 9),
+отданные `httpx.MockTransport`.
 
 Ни один тест этого пакета не ходит в сеть — тела берутся из
 `tests/fixtures/http/` и из строк, собранных здесь же. Клиент собирается ТОЙ ЖЕ
@@ -9,6 +10,8 @@
 Ворота строятся ФАБРИКОЙ, а не набором почти одинаковых фикстур с копиями
 транспорта: каждая сцена отличается ровно одним — тем, что отдаёт
 `/robots.txt`, — и это отличие обязано быть видно в одной строке вызова.
+Загрузчики условных запросов собраны тем же приёмом и той же фабрикой: сцена —
+это ответ сервера, а не своя копия обвязки.
 """
 
 from __future__ import annotations
@@ -28,8 +31,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.fetching.client import make_http_client
+from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.fetching.robots import RobotsGate
 from orion_aggregator.models.source import Source
+from orion_aggregator.storage.filesystem import FilesystemBlobStore
 
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
 
@@ -264,6 +269,114 @@ def gate_huge(gate_factory: GateFactory) -> RobotsGate:
 @pytest.fixture
 def gate_cut_line(gate_factory: GateFactory) -> RobotsGate:
     return gate_factory(robots_body=cut_line_body())
+
+
+# ---------------------------------------------------------------------------
+# Условные запросы (задача 9): загрузчики, чьи сцены различаются ОТВЕТОМ.
+# ---------------------------------------------------------------------------
+
+CONDITIONAL_FEED_URL = "https://a.example/feed/"
+
+RESPONSE_ETAG = '"v2"'
+RESPONSE_LAST_MODIFIED = "Sat, 02 Aug 2026 09:00:00 GMT"
+"""Валидаторы, которые отдаёт сервер сцены. Дата — НЕПРОЗРАЧНАЯ СТРОКА, а не
+момент времени: она пересылается обратно дословно и ни с какими часами не
+сравнивается, поэтому «календарным литералом», который краснеет сам собой в
+следующем месяце, не является. Ровно в этом и смысл — переформатирование даты
+рискует не совпасть с тем, что сервер сравнивает."""
+
+
+@pytest.fixture
+def recorded_requests() -> list[httpx.Request]:
+    """РЕАЛЬНО ушедшие запросы. Утверждения об исходящих заголовках — это
+    утверждения о запросах, и проверять их по чему-либо иному нечем."""
+    return []
+
+
+DownloaderFactory = Callable[[Callable[[httpx.Request], httpx.Response]], Downloader]
+
+
+@pytest_asyncio.fixture
+async def make_conditional_downloader(
+    tmp_path: Path, recorded_requests: list[httpx.Request]
+) -> AsyncIterator[DownloaderFactory]:
+    """Фабрика: обработчик `MockTransport` -> готовый `Downloader`.
+
+    Хранилище копий у всех сцен ОДНО и лежит в `tmp_path` — именно поэтому
+    утверждение «ответ 304 не положил в хранилище ни одного файла» перестаёт
+    быть вакуумным: соседний тест на обычном 200 доказывает, что в этот же
+    каталог файл кладётся (`test_a_normal_200_does_store_a_blob_in_the_same_place`).
+
+    Запись запросов делается ЗДЕСЬ, а не в каждом обработчике: список один на
+    сцену, и сцена, забывшая записать свой запрос, проверяла бы чужие
+    заголовки.
+    """
+    clients: list[httpx.AsyncClient] = []
+
+    def factory(handler: Callable[[httpx.Request], httpx.Response]) -> Downloader:
+        def recording(request: httpx.Request) -> httpx.Response:
+            recorded_requests.append(request)
+            return handler(request)
+
+        settings = get_settings()
+        client = make_http_client(settings, transport=httpx.MockTransport(recording))
+        clients.append(client)
+        return Downloader(client, settings, FilesystemBlobStore(tmp_path))
+
+    yield factory
+
+    for client in clients:
+        await client.aclose()
+
+
+def _feed_response(**headers: str) -> httpx.Response:
+    """Ответ 200 с НАСТОЯЩЕЙ лентой: приёмка по содержанию его принимает, то
+    есть тело действительно доезжает до хранилища копий. Заглушка, отвергаемая
+    приёмкой, сделала бы проверку «блоба нет» истинной при любом коде."""
+    return httpx.Response(
+        200,
+        content=load_fixture("unit42_feed.xml"),
+        headers={"content-type": "application/atom+xml; charset=utf-8", **headers},
+    )
+
+
+@pytest.fixture
+def downloader(make_conditional_downloader: DownloaderFactory) -> Downloader:
+    """Сервер, который отвечает 200 и НАЗЫВАЕТ оба своих валидатора."""
+    return make_conditional_downloader(
+        lambda _request: _feed_response(
+            etag=RESPONSE_ETAG, **{"last-modified": RESPONSE_LAST_MODIFIED}
+        )
+    )
+
+
+@pytest.fixture
+def downloader_bare(make_conditional_downloader: DownloaderFactory) -> Downloader:
+    """Сервер БЕЗ единого валидатора — законное поведение (20 из 60 источников
+    подмножества не отдают ни `ETag`, ни `Last-Modified`)."""
+    return make_conditional_downloader(lambda _request: _feed_response())
+
+
+@pytest.fixture
+def downloader_304(make_conditional_downloader: DownloaderFactory) -> Downloader:
+    """Сервер, отвечающий 304 ВСЕГДА — в том числе на безусловный запрос.
+
+    Безусловность ответа существенна: сцена
+    `test_a_304_without_validators_we_sent_is_an_unknown_failure` проверяет
+    именно нарушение протокола, а сервер, отвечающий 304 только на условный
+    запрос, до этой ветки не довёл бы никогда.
+    """
+    return make_conditional_downloader(
+        lambda _request: httpx.Response(304, headers={"etag": '"v1"'})
+    )
+
+
+@pytest.fixture
+def downloader_304_with_new_etag(make_conditional_downloader: DownloaderFactory) -> Downloader:
+    """RFC 9110 §15.4.5: сервер вправе прислать в 304-ответе НОВЫЙ `ETag`."""
+    return make_conditional_downloader(
+        lambda _request: httpx.Response(304, headers={"etag": RESPONSE_ETAG})
+    )
 
 
 @pytest_asyncio.fixture

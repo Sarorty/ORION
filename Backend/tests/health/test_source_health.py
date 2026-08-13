@@ -54,6 +54,12 @@ def test_a_response_is_not_the_same_thing_as_a_success():
     assert Outcome.TIMEOUT not in RESPONDED
     assert Outcome.SOURCE_UNREACHABLE not in RESPONDED
     assert Outcome.ROBOTS_DISALLOWED not in RESPONDED  # мы туда не ходили вовсе (Р7)
+    # 304 ЕСТЬ ОТВЕТ ИСТОЧНИКА, и это самая дорогая клетка таблицы задачи 9.
+    # Без неё источник, исправно отвечающий «нового нет», перестал бы двигать
+    # `last_response_at` и выглядел бы мёртвым — зеркало дефекта Р6, где мёртвый
+    # выглядел живым, — а лестница деградации этапа 8 понижала бы частоту опроса
+    # ровно тем источникам, на которых условные запросы работают идеально.
+    assert Outcome.NOT_MODIFIED in RESPONDED
 
 
 def test_the_health_table_names_every_outcome_exactly_once():

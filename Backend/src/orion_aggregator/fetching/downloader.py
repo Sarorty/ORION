@@ -54,6 +54,24 @@ _PLAIN_CASCADE_STEP = "plain"
 
 
 @dataclass(frozen=True, slots=True)
+class Validators:
+    """Валидаторы прошлого ответа сервера — то, что уезжает в условный запрос.
+
+    Обе строки хранятся и пересылаются ДОСЛОВНО, как их выдал сервер: без
+    переформатирования даты, без снятия кавычек и префикса `W/`. Любое
+    приведение рискует не совпасть с тем, что сервер СРАВНИВАЕТ, а цена
+    несовпадения — полное тело вместо 304, то есть ровно та работа, ради
+    отказа от которой всё это и делается.
+
+    Читает и пишет их `Pipeline` (таблица `http_validator`); загрузчик их
+    только принимает и возвращает — сессии он по-прежнему не видит.
+    """
+
+    etag: str | None
+    last_modified: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class FetchResult:
     """Итог одной попытки скачивания одного адреса.
 
@@ -71,10 +89,43 @@ class FetchResult:
     blob: BlobRef | None
     elapsed_ms: int
     cascade_step: str
+    etag: str | None = None
+    """Валидаторы ОТВЕТА, вынутые отдельными полями, — и они не дублируют
+    `headers` бесполезно: там лежит всё, что сказал сервер, а здесь ровно то,
+    что уедет в условный запрос следующего обхода. Заполняются при ЛЮБОМ
+    ответе, включая 304: RFC 9110 §15.4.5 разрешает серверу прислать в 304
+    новый `ETag`, и потерять его значило бы получить на следующем обходе полное
+    тело вместо второго 304.
+
+    Умолчание `None` означает «ответа не было вовсе либо сервер валидаторов не
+    назвал» — и это НЕ пустая строка: пустой строкой условный запрос отправить
+    можно, отсутствием — нельзя."""
+    last_modified: str | None = None
 
 
 def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
+
+
+def _conditional_headers(validators: Validators | None) -> dict[str, str]:
+    """Заголовки условного запроса — ТОЛЬКО по непустым значениям.
+
+    Если известны оба валидатора, отправляются оба: RFC 9110 §13.1.3
+    предписывает получателю игнорировать `If-Modified-Since` при наличии
+    `If-None-Match`, так что это законно и безопасно, а сервер, который
+    поддерживает лишь один из двух, получает тот, который понимает.
+
+    Пустой словарь означает ровно одно — запрос безусловный, и ответ 304 на
+    него будет нарушением протокола (см. ветку 304 в `fetch`).
+    """
+    if validators is None:
+        return {}
+    headers: dict[str, str] = {}
+    if validators.etag is not None:
+        headers["If-None-Match"] = validators.etag
+    if validators.last_modified is not None:
+        headers["If-Modified-Since"] = validators.last_modified
+    return headers
 
 
 def _no_response_result(outcome: Outcome, url: str, elapsed_ms: int) -> FetchResult:
@@ -101,10 +152,18 @@ class Downloader:
         self._settings = settings
         self._blobs = blobs
 
-    async def fetch(self, url: str) -> FetchResult:
+    async def fetch(self, url: str, validators: Validators | None = None) -> FetchResult:
+        """Одна попытка скачивания. `validators` — то, что сервер выдал в
+        прошлый раз по ЭТОМУ ЖЕ адресу; их наличие делает запрос условным.
+
+        `Cache-Control: max-age=0` не отправляется никогда и заводить его здесь
+        нельзя: у предшественника он стоял в заголовках, то есть кэш
+        отключался НАМЕРЕННО, и ценой были 10 635 ответов «такая статья уже
+        есть» против 405 новых. Сторож — `test_cache_control_max_age_zero_is_never_sent`.
+        """
         started = time.monotonic()
         requested = normalize_url(url)
-        headers = {"User-Agent": self._settings.user_agent}
+        headers = {"User-Agent": self._settings.user_agent, **_conditional_headers(validators)}
         try:
             async with self._client.stream("GET", url, headers=headers) as response:
                 body = bytearray()
@@ -120,6 +179,11 @@ class Downloader:
                 elapsed_ms = _elapsed_ms(started)
                 final_url = str(response.url)
                 response_headers = dict(response.headers)
+                # Регистронезависимо: `httpx.Headers` — сам по себе
+                # регистронезависимое отображение, и разбирать `dict` выше по
+                # ключам было бы второй, ошибающейся копией того же чтения.
+                etag = response.headers.get("etag")
+                last_modified = response.headers.get("last-modified")
 
                 if exceeded:
                     # Ревью задачи 9 (Finding 1): раньше здесь стоял
@@ -141,6 +205,8 @@ class Downloader:
                         blob=None,
                         elapsed_ms=elapsed_ms,
                         cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
                     )
 
                 final_normalized = normalize_url(final_url)
@@ -163,6 +229,36 @@ class Downloader:
                         blob=None,
                         elapsed_ms=elapsed_ms,
                         cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
+                    )
+
+                if response.status_code == 304:
+                    # ВЕТКА СТОИТ ПЕРЕД `classify_body` — иначе 304 как не-2xx
+                    # стал бы `source_unreachable`, то есть исправно работающий
+                    # кэш выглядел бы недоступным источником и растил счётчик
+                    # неудач. Тела здесь нет по определению, поэтому потолок
+                    # размера выше сработать не мог, а хранилище копий не
+                    # трогается вовсе: скачивать нечего.
+                    #
+                    # 304 БЕЗ ОТПРАВЛЕННЫХ НАМИ ВАЛИДАТОРОВ — нарушение
+                    # протокола (304 бывает только ответом на условный запрос).
+                    # Закрыть по нему задачу терминально значило бы принять
+                    # мусор; при сомнении решение смещается в сторону видимого
+                    # отказа. Условие спрашивает про ОТПРАВЛЕННЫЕ заголовки, а
+                    # не про `validators is None`: `Validators(None, None)` —
+                    # тоже безусловный запрос.
+                    conditional = bool(_conditional_headers(validators))
+                    return FetchResult(
+                        outcome=(Outcome.NOT_MODIFIED if conditional else Outcome.UNKNOWN_FAILURE),
+                        final_url=final_url,
+                        status_code=response.status_code,
+                        headers=response_headers,
+                        blob=None,
+                        elapsed_ms=elapsed_ms,
+                        cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
                     )
 
                 content = bytes(body)
@@ -178,6 +274,8 @@ class Downloader:
                     blob=blob,
                     elapsed_ms=elapsed_ms,
                     cascade_step=_PLAIN_CASCADE_STEP,
+                    etag=etag,
+                    last_modified=last_modified,
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # `ConnectTimeout` — подкласс `TimeoutException` (httpx._exceptions:

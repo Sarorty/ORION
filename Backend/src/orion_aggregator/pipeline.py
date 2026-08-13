@@ -76,11 +76,12 @@ from orion_aggregator.collectors.protocol import CollectionResult, SkipReason
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, closes_the_address, closes_the_task
 from orion_aggregator.domain.url import normalize_url
-from orion_aggregator.fetching.downloader import Downloader, FetchResult
+from orion_aggregator.fetching.downloader import Downloader, FetchResult, Validators
 from orion_aggregator.fetching.robots import RobotsGate, RobotsVerdict, override_is_signed
 from orion_aggregator.health import CrawlObservation, SourceHealth
 from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.fetch import Fetch
+from orion_aggregator.models.http_validator import HttpValidatorRepository
 from orion_aggregator.models.publication import Publication, PublicationRepository
 from orion_aggregator.models.raw_item import RawItem, RawItemKind
 from orion_aggregator.models.source import Source
@@ -746,6 +747,37 @@ class Pipeline:
             )
         )
 
+    async def _previous_accepted_sha256(
+        self, session: AsyncSession, url_normalized: str
+    ) -> str | None:
+        """Сумма тела ПОСЛЕДНЕЙ ПРИНЯТОЙ загрузки этого адреса — единственный
+        вход признака `content_unchanged`.
+
+        Признак изменения у нас СВОЙ и независимый от валидаторов сервера
+        (Р8): сервер вправе отдавать разный `ETag` на одинаковое содержимое, и
+        мы это ВИДИМ и меряем, но не лечим догадкой. Исход при совпадении сумм
+        НЕ подменяется на «нового нет»: подмена означала бы, что мы перестали
+        разбирать листинг, а разбор — единственное место, где собираются
+        ссылки. Если предыдущий проход упал посреди постановки задач, пропуск
+        разбора потерял бы недособранные ссылки не на цикл, а навсегда — до
+        следующей публикации в ленте. Дорогое направление ошибки.
+
+        Фильтр по исходу обязателен: тело, не прошедшее приёмку, в хранилище не
+        попадает вовсе, а `content_sha256` неудачной загрузки пуст — сравнивать
+        было бы не с чем и не с чего.
+        """
+        found = await session.execute(
+            select(Fetch.content_sha256)
+            .where(
+                Fetch.url_normalized == url_normalized,
+                Fetch.outcome == Outcome.ACCEPTED,
+                Fetch.content_sha256.is_not(None),
+            )
+            .order_by(Fetch.fetched_at.desc(), Fetch.id.desc())
+            .limit(1)
+        )
+        return found.scalar_one_or_none()
+
     async def _source_for_task(self, session: AsyncSession, task: ClaimedTask) -> Source | None:
         """Строка реестра ВНУТРИ транзакции задачи — по свежему состоянию, а не
         по слепку в payload.
@@ -893,7 +925,28 @@ class Pipeline:
             # быть не должно: она означала бы попытку, которой не было.
             return Outcome.ROBOTS_DISALLOWED, None
 
-        result = await self._downloader.fetch(entry_point_url)
+        # `url_normalized` в схеме NOT NULL, а нормализация может не состояться
+        # (точка входа с неподдерживаемой схемой, битый адрес в реестре). Тогда
+        # ключом становится адрес КАК ЕСТЬ: ключ похуже несравнимо лучше
+        # отсутствующего. Одно значение на троих — строку слоя загрузок, строку
+        # валидаторов и запись журнала: три отдельных выражения разъехались бы
+        # молча, и разъехались бы в ключе, по которому валидатор ищется.
+        entry_point_key = (
+            entry_point_normalized.value if entry_point_normalized is not None else entry_point_url
+        )
+
+        # УСЛОВНЫЙ ЗАПРОС — то, ради чего вся задача. Валидаторы прошлого
+        # ответа читаются ДО запроса и уезжают в заголовки; их отсутствие
+        # (адрес запрашивается впервые, сервер их не называет вовсе — 20 из 60
+        # источников подмножества) означает обычный безусловный запрос.
+        validators = HttpValidatorRepository(session)
+        stored = await validators.get(entry_point_key)
+        result = await self._downloader.fetch(entry_point_url, stored)
+
+        # Сумма тела ПРЕДЫДУЩЕЙ ПРИНЯТОЙ загрузки того же адреса — читается
+        # ДО того, как в базу ляжет строка нынешней, иначе «предыдущей» стала
+        # бы она сама. Служит признаку `content_unchanged` ниже.
+        previous_sha256 = await self._previous_accepted_sha256(session, entry_point_key)
 
         # Строка слоя загрузок пишется и здесь, на стадии COLLECT, — тем же
         # набором полей, что и на стадии FETCH_PAGE (аудит этапа 0, находка
@@ -911,24 +964,12 @@ class Pipeline:
         # `_process_fetch_page`: слой загрузок хранит попытки, а не успехи,
         # и `elapsed_ms` неудавшейся загрузки ленты для здоровья источника
         # значит не меньше удавшейся.
-        session.add(
-            _fetch_row(
-                source_id=task.source_id,
-                # `url_normalized` в схеме NOT NULL, а нормализация может не
-                # состояться (точка входа с неподдерживаемой схемой, битый
-                # адрес в реестре). Тогда ключом становится адрес КАК ЕСТЬ:
-                # строка с ненормализованным ключом хуже нормализованной, но
-                # несравнимо лучше отсутствующей — потерять единственный след
-                # загрузки из-за того, что адрес некрасив, значит вернуть
-                # ровно ту слепоту, которую эта запись и лечит.
-                url_normalized=(
-                    entry_point_normalized.value
-                    if entry_point_normalized is not None
-                    else entry_point_url
-                ),
-                result=result,
-            )
+        fetch_row = _fetch_row(
+            source_id=task.source_id,
+            url_normalized=entry_point_key,
+            result=result,
         )
+        session.add(fetch_row)
         await session.flush()
 
         await journal.record(
@@ -939,8 +980,23 @@ class Pipeline:
             url_normalized=entry_point_normalized.value if entry_point_normalized else None,
             url_raw=entry_point_url,
             source_rules_version=_SOURCE_RULES_VERSION,
-            details=_robots_details(verdict),
+            details={
+                **_robots_details(verdict),
+                **_content_unchanged_details(result, previous_sha256),
+            },
         )
+        if result.outcome is Outcome.NOT_MODIFIED:
+            # «Нового нет»: тело не скачивалось вовсе, разбирать нечего.
+            # Валидаторы всё равно обновляются — RFC 9110 §15.4.5 разрешает
+            # серверу прислать в 304-ответе новый `ETag`, и потерять его значило
+            # бы получить на следующем обходе полное тело. Постановки задач
+            # здесь нет, поэтому «после разбора листинга» тут вырождается в
+            # «сразу»: терять нечего, хвоста листинга не существует.
+            await _store_validators(
+                validators, entry_point_key, result, task, fetch_row, previous=stored
+            )
+            # Счётчики ссылок остаются `None` — до подсчёта не дошли (см. ниже).
+            return result.outcome, result
         if result.outcome is not Outcome.ACCEPTED or result.blob is None:
             # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
             # означал бы «листинг не дал ни одной ссылки» — совсем другое
@@ -1117,6 +1173,18 @@ class Pipeline:
                     source_rules_version=_SOURCE_RULES_VERSION,
                 )
 
+        # ВАЛИДАТОРЫ ПИШУТСЯ ЗДЕСЬ — в той же транзакции, что и постановка
+        # задач по собранным ссылкам, и ПОСЛЕ неё. Это не оформление, а защита
+        # от дорогой дыры: падение посреди разбора листинга откатывает валидатор
+        # вместе с задачами, следующий опрос уходит без условных заголовков,
+        # получает 200 и пересобирает всё. Валидатор, записанный раньше
+        # постановки (или своей транзакцией), превратил бы любое падение посреди
+        # прохода в безвозвратную потерю хвоста листинга: следующий опрос
+        # получил бы 304 и не стал бы разбирать ленту вовсе — а недособранные
+        # ссылки теряются не на цикл, а до следующей публикации в ленте.
+        await _store_validators(
+            validators, entry_point_key, result, task, fetch_row, previous=stored
+        )
         return result.outcome, result
 
     async def _journal_skipped_entries(
@@ -1398,6 +1466,80 @@ async def record_task_death(
             "task_status": TaskStatus.DEAD.value,
         },
     )
+
+
+async def _store_validators(
+    repository: HttpValidatorRepository,
+    url_normalized: str,
+    result: FetchResult,
+    task: ClaimedTask,
+    fetch_row: Fetch,
+    *,
+    previous: Validators | None,
+) -> None:
+    """Записывает валидаторы адреса по итогу ответа — если ответ их принёс.
+
+    ОТВЕТ БЕЗ ВАЛИДАТОРОВ НЕ СОЗДАЁТ СТРОКИ ВОВСЕ, и это не оптимизация:
+    CHECK `ck_http_validator_not_empty` запрещает строку из двух `NULL`,
+    поэтому безусловная вставка на таком ответе дала бы не пустую строку, а
+    `IntegrityError` — то есть падение задачи по вине ограничения,
+    поставленного ради чистоты данных. Ответ без обоих заголовков — законное
+    поведение сервера: 20 из 60 источников подмножества не отдают ни `ETag`,
+    ни `Last-Modified`, и для них экономия не работает вовсе. Сторож —
+    `test_a_response_without_any_validators_stores_no_row`.
+
+    ПОЛНЫЙ ОТВЕТ ЗАМЕЩАЕТ, 304 ДОПОЛНЯЕТ. Ответ 200 несёт валидаторы текущего
+    представления целиком, поэтому записывается как есть: сервер, переставший
+    отдавать `Last-Modified`, его и не имеет. Ответ 304 несёт только то, что
+    сервер решил повторить (RFC 9111 §4.3.4: хранимые заголовки ОБНОВЛЯЮТСЯ
+    пришедшими, а не заменяются на них), и стереть по нему прежний
+    `Last-Modified` значило бы ослабить следующий условный запрос ответом,
+    который как раз подтвердил, что ничего не изменилось.
+
+    Строка, оставшаяся от адреса без валидаторов в ответе, намеренно НЕ
+    удаляется: удаление означало бы, что один странный ответ стирает рабочий
+    валидатор. Устаревший валидатор безопасен — сервер, который его больше не
+    выдаёт, ответит на него полным телом.
+    """
+    fresh = (
+        Validators(
+            etag=result.etag if result.etag is not None else previous.etag,
+            last_modified=(
+                result.last_modified if result.last_modified is not None else previous.last_modified
+            ),
+        )
+        if result.outcome is Outcome.NOT_MODIFIED and previous is not None
+        else Validators(etag=result.etag, last_modified=result.last_modified)
+    )
+    if fresh.etag is None and fresh.last_modified is None:
+        return
+    await repository.store(
+        url_normalized=url_normalized,
+        validators=fresh,
+        source_id=task.source_id,
+        fetch_id=fetch_row.id,
+    )
+
+
+def _content_unchanged_details(result: FetchResult, previous_sha256: str | None) -> dict[str, Any]:
+    """Признак «тело то же, что в прошлый принятый раз» — в `details` решения
+    стадии COLLECT.
+
+    Ключ появляется ТОЛЬКО там, где вопрос имеет смысл: тело пришло и было
+    принято. У ответа 304 тела нет вовсе, у неудачной загрузки — нечего
+    сравнивать, и `false` там означал бы «содержимое изменилось», то есть
+    отвечал бы на незаданный вопрос. Метрика задачи 11 считает долю по тем
+    решениям, где ключ есть.
+
+    Это НАШ признак изменения, независимый от `ETag` сервера: доля ответов,
+    у которых валидатор сменился, а тело нет, — материал для разговора с
+    источником, а не повод угадывать исход.
+    """
+    if result.blob is None:
+        return {}
+    return {
+        "content_unchanged": previous_sha256 is not None and previous_sha256 == result.blob.sha256
+    }
 
 
 def _fetch_row(

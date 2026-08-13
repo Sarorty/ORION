@@ -24,7 +24,7 @@ from sqlalchemy import select
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
-from orion_aggregator.fetching.downloader import FetchResult
+from orion_aggregator.fetching.downloader import FetchResult, Validators
 from orion_aggregator.journal import PipelineStage
 from orion_aggregator.models.decision import Decision
 from orion_aggregator.models.fetch import Fetch
@@ -205,7 +205,9 @@ async def test_no_outcome_at_all_closes_the_address_of_an_entry_point(
     сломать эту границу молча.
     """
 
-    async def fetch_with_that_outcome(url: str) -> FetchResult:
+    async def fetch_with_that_outcome(
+        url: str, validators: Validators | None = None
+    ) -> FetchResult:
         # Исход назначается прямо, а не подбором тела: словарь исходов группы
         # «материал оказался не тем» шире того, что умеет назвать приёмка
         # этапа 0 (`reprint`, `translation`, `future_date` она не выдаёт

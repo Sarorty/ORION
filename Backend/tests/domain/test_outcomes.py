@@ -34,6 +34,13 @@ def test_external_world_and_our_breakage_are_distinct_groups():
     assert group_of(Outcome.BOT_PROTECTION) is not group_of(Outcome.TEXT_NOT_EXTRACTED)
 
 
+def test_the_dictionary_has_twenty_five_outcomes():
+    """Р8: добавляется «нового нет» — там же, где «дубль по адресу», и по той же
+    причине: система сработала правильно, материала не появилось."""
+    assert len(Outcome) == 25
+    assert group_of(Outcome.NOT_MODIFIED) is OutcomeGroup.NOT_MATERIAL
+
+
 def test_only_one_generic_outcome_exists():
     """Обобщённый исход ровно один, и он опознаваем — на этом стоит метрика Р6."""
     assert GENERIC_OUTCOMES == frozenset({Outcome.UNKNOWN_FAILURE})
@@ -138,13 +145,38 @@ def test_closing_the_task_and_closing_the_address_are_two_different_columns():
     только на полке появляется строка публикации с нетерминальным исходом,
     ворота отвечают «дубль», а `upsert` со своим `DO NOTHING` переписать её уже
     не может — адрес закрыт навсегда и молча. Именно это стоило потерянных
-    статей в сверке 3.1."""
+    статей в сверке 3.1.
+
+    ТРЕТЬЯ СТРОКА РАСХОЖДЕНИЯ ПОЯВИЛАСЬ В ЗАДАЧЕ 9, и её пришлось вписать сюда
+    руками. Задачи 4 и 7 предсказывали обратное — что «нового нет» ляжет в
+    группу «материал оказался не тем» и ПО ФОРМУЛЕ ГРУППЫ закроет адрес, а
+    спасать будет только то, что на точке входа этот вопрос не задаётся. Предсказание
+    не исполнилось, и намеренно: `closes_the_address` означает «по адресу
+    создаётся строка публикации», а по «нового нет» её не создаёт никто —
+    ответ 304 не несёт ни тела, ни вердикта о материале. Оставленный `True`,
+    он был бы не безобидной неточностью таблицы, а взведённым капканом: пусти
+    условные запросы на страницы (этап 10 и дальше) — и `_process_fetch_page`
+    положил бы на полку публикацию с пустым `content_sha256`, которую `upsert`
+    со своим `DO NOTHING` переписать не может. Ровно поэтому ветки «исключить
+    not_modified из создания публикации» в конвейере НЕТ: правильный ответ уже
+    стоит в таблице."""
     only_task = {o for o in Outcome if closes_the_task(o) and not closes_the_address(o)}
-    assert only_task == {Outcome.PAGE_NOT_FOUND, Outcome.ROBOTS_DISALLOWED}
+    assert only_task == {
+        Outcome.PAGE_NOT_FOUND,
+        Outcome.ROBOTS_DISALLOWED,
+        Outcome.NOT_MODIFIED,
+    }
     assert not any(closes_the_address(o) and not closes_the_task(o) for o in Outcome)
-    # `TERMINAL_DESPITE_GROUP` — ИМЯ для той же пары, а не её источник: таблица
-    # сверяется с ним, а не выводится из него (см. `domain/outcomes.py`).
-    assert TERMINAL_DESPITE_GROUP == only_task
+    # `TERMINAL_DESPITE_GROUP` — ИМЯ для ПАРЫ ИСХОДОВ ТРЕТЬЕЙ ГРУППЫ, а не для
+    # всего расхождения столбцов: «нового нет» лежит в группе 2, где задачу
+    # закрывают все, и «терминальным вопреки группе» он не является ни в каком
+    # смысле. Таблица сверяется с этим именем, а не выводится из него (см.
+    # `domain/outcomes.py`), поэтому здесь именно ВКЛЮЧЕНИЕ, а не равенство:
+    # равенство пришлось бы поддерживать, испортив смысл самого имени.
+    assert TERMINAL_DESPITE_GROUP < only_task
+    assert TERMINAL_DESPITE_GROUP == {
+        o for o in only_task if group_of(o) is OutcomeGroup.FETCH_FAILED
+    }
 
 
 def _functions_naming(module: ModuleType, *names: str) -> set[str]:

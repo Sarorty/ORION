@@ -18,6 +18,7 @@
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Connection
@@ -30,6 +31,7 @@ import orion_aggregator.models  # noqa: F401
 from orion_aggregator.db.autogenerate import AUTOGENERATE_OPTIONS
 from orion_aggregator.db.base import Base
 from orion_aggregator.db.session import make_engine
+from orion_aggregator.domain.outcomes import Outcome
 
 pytestmark = pytest.mark.asyncio
 
@@ -51,4 +53,56 @@ async def test_autogenerate_at_head_produces_an_empty_migration(migrated_databas
     assert diff == [], (
         "модели и миграции разошлись: `alembic revision --autogenerate` на head "
         f"породил бы непустую миграцию.\nРазличия: {diff}"
+    )
+
+
+_OUTCOME_CHECKS_SQL = sa.text(
+    """
+    SELECT c.conrelid::regclass::text AS table_name,
+           c.conname AS constraint_name,
+           pg_get_constraintdef(c.oid) AS definition
+    FROM pg_constraint c
+    WHERE c.contype = 'c' AND pg_get_constraintdef(c.oid) LIKE '%''unknown_failure''%'
+    """
+)
+"""Все CHECK базы, перечисляющие СЛОВАРЬ ИСХОДОВ. Опознаются по значению,
+которое есть в каждом таком списке и не встречается ни в одном другом
+(`outcome_group` перечисляет `taken`/`not_material`/…), — то есть по данным, а
+не по списку имён, который пришлось бы дописывать руками при каждой новой
+колонке и который молчал бы ровно тогда, когда колонку забыли."""
+
+
+async def test_every_outcome_check_in_the_database_accepts_every_outcome(migrated_database: str):
+    """СТОРОЖ НА ВТОРУЮ КОПИЮ СЛОВАРЯ ИСХОДОВ — ту, что живёт в схеме.
+
+    Автогенерация здесь слепа по построению (`db/autogenerate.py`, следствие
+    пункта 2): CHECK, порождённые `sa.Enum(create_constraint=True)`, alembic со
+    стороны метаданных не видит вовсе, поэтому «изменено» для них не существует
+    как категория, и новый исход не обнаруживается ничем. Миграцию под него
+    пишут руками — а руками пишут не всё.
+
+    Измерено этой самой задачей: бриф называл ЧЕТЫРЕ ограничения (`task`,
+    `decision`, `fetch`, `publication`), а их ПЯТЬ — пятое, на
+    `source_observation.outcome`, завела ревизия 0011 внутри `create_table`, и
+    отдельной строкой оно нигде не названо. Пропусти его — и первый же обход,
+    закончившийся новым исходом, падал бы `IntegrityError` на записи наблюдения,
+    то есть ровно на пути, ради которого исход и заводится.
+    """
+    engine = make_engine(migrated_database)
+    try:
+        async with engine.connect() as connection:
+            rows = (await connection.execute(_OUTCOME_CHECKS_SQL)).all()
+    finally:
+        await engine.dispose()
+
+    assert rows, "в схеме не нашлось ни одного CHECK со словарём исходов — сторож стережёт пустоту"
+    missing = {
+        f"{row.table_name}.{row.constraint_name}": sorted(
+            outcome.value for outcome in Outcome if f"'{outcome.value}'" not in row.definition
+        )
+        for row in rows
+    }
+    assert {key: value for key, value in missing.items() if value} == {}, (
+        "схема не принимает исход, который словарь `domain.outcomes.Outcome` уже знает: "
+        "запись с ним упадёт IntegrityError на живом пути"
     )
