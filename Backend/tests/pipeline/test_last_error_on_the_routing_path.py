@@ -24,6 +24,7 @@ text_passed_to_it` — он зовёт `q.fail(..., error=...)` НАПРЯМУЮ
 from __future__ import annotations
 
 import ast
+import collections
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -48,6 +49,11 @@ _ATOM = "application/atom+xml; charset=utf-8"
 _HTML = "text/html; charset=utf-8"
 
 _FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "http"
+
+_VERDICT_TYPES = frozenset({"_TaskOutcome", "_EntryPointRun"})
+"""Типы, которыми конвейер отвечает «вот исход и вот его причина». Оба —
+приватные для `pipeline`, и тест лезет в них намеренно: сторож за полнотой
+обязан смотреть на устройство модуля, иначе ему нечего сторожить."""
 
 _ENTRY_POINT = "https://a.example/feed/"
 """Точка входа фикстуры `source` (см. `conftest.py`)."""
@@ -392,7 +398,7 @@ async def test_a_listing_that_did_not_parse_carries_the_collectors_own_words(
     таблице маршрутизации), но подменяет загрузчик и потому ни одной ветки,
     СОЧИНЯЮЩЕЙ ТЕКСТ, не проходит. Тотальность по таблице маршрутизации не
     даёт тотальности по источникам причины — вторую держит
-    `test_every_source_of_a_reason_is_named_and_guarded`.
+    `test_every_place_that_makes_a_verdict_is_named_and_guarded`.
 
     Сцена — карта сайта с чужим корнем документа: текст причины у неё
     детерминированный, без подставленного сообщения чужой библиотеки.
@@ -425,7 +431,7 @@ async def test_a_robots_ban_leaves_no_trace_in_the_queue_at_all(
     утверждение проверяется, а не рассказывается.
 
     Три докстринга (`_robots_allows`, врезка в `_process_fetch_page`, оговорка
-    в `_REASON_SOURCES`) говорят, что текст отказа ворот никуда не уезжает:
+    в `_VERDICT_SITES`) говорят, что текст отказа ворот никуда не уезжает:
     `robots_disallowed` закрывает задачу через `complete()`
     (`TERMINAL_DESPITE_GROUP`), а `complete()` ни `last_outcome`, ни
     `last_error` не пишет. Пока это утверждали только слова, оно было ровно
@@ -456,63 +462,125 @@ async def test_a_robots_ban_leaves_no_trace_in_the_queue_at_all(
     assert task.last_error is None
 
 
-_REASON_SOURCES: dict[str, str] = {
-    # Выражение, стоящее вторым аргументом `_TaskOutcome`/`_EntryPointRun`, ->
-    # чем оно накрыто. Ключи — ТЕКСТ ВЫРАЖЕНИЯ, а не имя функции: одна функция
-    # (`_collect_from_entry_point`) сочиняет причину пятью разными способами, и
-    # список по функциям пропустил бы четыре из них.
-    "response_facts": "факты ответа: сторожи 401, увода на чужой сайт, нормализации и отсутствия ответа",
-    "collection_reason": "test_a_listing_that_did_not_parse_carries_the_collectors_own_words",
-    "reason": "сторожи сборщика и бесплодного листинга (обе функции складывают причину в `reason`)",
-    "barren.reason": "проброс из `_record_barren_listing`",
-    "missing_collector.reason": "проброс из `_record_missing_collector`",
-    "missing_source.reason": "проброс из `_record_missing_source`",
-    "run.reason": "проброс из `_collect_from_entry_point`",
-    # Единственный источник БЕЗ сцены, и это не забывчивость: `robots_disallowed`
-    # закрывает задачу через `complete()`, поэтому его причина в `last_error` не
-    # оказывается никогда и накрыть её сценой нельзя. Тот день, когда это
-    # изменится, ловит утверждение в конце теста.
-    "_robots_refusal_reason(verdict)": "сцены нет и быть не может — исход закрывает задачу",
+_VERDICT_SITES: dict[str, int] = {
+    # Функция -> СКОЛЬКО РАЗ она собирает вердикт задачи (`_TaskOutcome` или
+    # `_EntryPointRun`). Ключ — МЕСТО ВЫЗОВА, а не текст выражения, и это
+    # исправление, а не стиль: первая редакция ключевалась текстом второго
+    # аргумента, и новый источник причины, назвавший переменную `reason` (имя
+    # уже занято тремя существующими), проходил мимо сторожа при зелёной сюите.
+    # Тот же класс слепоты, что нашёлся в задаче 12: структурная проверка
+    # обходится ИМЕНОВАНИЕМ, а не смыслом. Счёт мест именем не обходится:
+    # переименовать переменную можно как угодно, а появиться из ниоткуда
+    # шестнадцатому месту нельзя.
+    #
+    # Рядом с каждым числом — чем накрыты эти места.
+    "_process_collect_list": 1,
+    # Проброс наверх итога `_collect_from_entry_point`, своей причины не имеет.
+    "_record_missing_source": 1,
+    # Сцены нет: удалить источник у живой задачи не даёт `ondelete=RESTRICT`.
+    # Причина держится обязательностью `str` в `_TaskOutcome`.
+    "_record_missing_collector": 1,
+    # test_a_source_whose_type_has_no_collector_says_so_in_the_queue
+    "_record_barren_listing": 1,
+    # test_a_listing_that_yielded_nothing_says_what_it_lost_and_why
+    "_collect_from_entry_point": 8,
+    # Восемь мест: два проброса (нет источника, нет сборщика), запрет ворот
+    # (сцены нет и быть не может — test_a_robots_ban_leaves_no_trace_in_the_
+    # queue_at_all показывает, почему), три с фактами ответа (304, неудачная
+    # загрузка, успешный обход), `CollectionFailed`
+    # (test_a_listing_that_did_not_parse_carries_the_collectors_own_words) и
+    # проброс бесплодного листинга.
+    "_process_fetch_page": 3,
+    # Запрет ворот плюс два места с фактами ответа: сторожи 401, увода на чужой
+    # сайт, нормализации адреса и отсутствия ответа.
 }
+"""Полный перечень мест, где рождается вердикт задачи, — по числу на функцию.
+
+ЧТО ЭТОТ СТОРОЖ ЛОВИТ: появление нового места, собирающего `_TaskOutcome` или
+`_EntryPointRun`, и исчезновение существующего — независимо от того, как
+названы переменные внутри и как переставлены строки.
+
+ЧЕГО ОН НЕ ЛОВИТ В ПРИНЦИПЕ, и это сказано затем, чтобы не обещать больше, чем
+делается:
+
+* ПОДМЕНУ причины в существующем месте: заменить `response_facts` на другое
+  выражение можно, не меняя числа. Держит это не он, а сцены — каждая
+  утверждает ТОЧНУЮ строку своей ветки, поэтому подмена краснеет там. Не
+  краснеет она ровно у двух мест без сцен (нет источника, запрет ворот), и оба
+  названы выше поимённо.
+* причину, СОБРАННУЮ В ДРУГОМ МОДУЛЕ и приехавшую сюда готовой строкой:
+  читается только `pipeline.py`.
+* конструктор, ВЫЗВАННЫЙ ЧЕРЕЗ ПСЕВДОНИМ (`X = _TaskOutcome; X(...)`) или
+  через `getattr`: разбор идёт по имени в узле вызова.
+
+Первое ограничение существенно, два других — теоретические: сегодня в
+`pipeline.py` нет ни одного псевдонима этих типов, а вердикт задачи по
+построению принадлежит конвейеру."""
 
 
-async def test_every_source_of_a_reason_is_named_and_guarded():
+async def test_every_place_that_makes_a_verdict_is_named_and_guarded():
     """ГРАНИЦА ТОТАЛЬНОСТИ, названная честно и проверяемая машиной.
 
     Параметризация по таблице маршрутизации доказывает, что причина доезжает
     до `fail()` при ЛЮБОМ исходе, отправляющем задачу назад. Она НЕ доказывает,
     что причину есть кому сочинить: загрузчик в ней подменён, и все двенадцать
-    прогонов идут по одной и той же ветке текста. Ровно так и уцелела ветка
-    `CollectionFailed` — сторожа у неё не было, а сюита из 1077 оставалась
-    зелёной при пустом тексте.
+    прогонов идут по одной и той же ветке текста. Ровно так уцелела ветка
+    `CollectionFailed` — сторожа у неё не было, а сюита оставалась зелёной при
+    пустом тексте.
 
-    Поэтому источники причины перечислены поимённо, а полнота списка
-    проверяется разбором самого модуля: новое выражение на месте причины
-    роняет этот тест и требует назвать, чем оно накрыто. Ключ — текст
-    выражения; сравнение по МНОЖЕСТВУ, потому что одно и то же выражение
-    законно стоит в нескольких ветках (`response_facts` — в пяти).
+    Поэтому места, рождающие вердикт, перечислены поимённо, а полнота списка
+    проверяется разбором самого модуля. КЛЮЧ — ФУНКЦИЯ И ЧИСЛО МЕСТ В НЕЙ, а не
+    текст выражения: по тексту сторож обходился именованием — новый источник,
+    назвавший переменную уже занятым именем `reason`, сливался с соседями и
+    проходил молча (воспроизведено ревью заплатой в четыре строки при зелёной
+    сюите из 1081). Что ловится и что не ловится этим ключом — в докстринге
+    `_VERDICT_SITES`; там же для каждого числа назван его сторож.
+
+    Числа сравниваются СЛОВАРЯМИ целиком, а не суммой: пятнадцать мест,
+    переехавшие из одной функции в другую, суммой неотличимы от пятнадцати на
+    своих местах.
     """
     module = ast.parse(Path(pipeline_module.__file__).read_text(encoding="utf-8"))
-    found: set[str] = set()
-    for node in ast.walk(module):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            continue
-        if node.func.id not in {"_TaskOutcome", "_EntryPointRun"}:
-            continue
-        # Причина — ВТОРОЕ поле обоих типов; позиционный разбор здесь уместен
-        # именно потому, что тест обязан упасть, если поля переставят местами.
-        assert len(node.args) >= 2, f"{node.func.id} собран без причины, строка {node.lineno}"
-        found.add(ast.unparse(node.args[1]))
+    found: collections.Counter[str] = collections.Counter()
+    enclosing: list[str] = []
 
-    assert found == set(_REASON_SOURCES), (
-        "список источников причины разошёлся с кодом. Появилось: "
-        f"{sorted(found - set(_REASON_SOURCES))}; пропало: "
-        f"{sorted(set(_REASON_SOURCES) - found)}"
+    def walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            named = isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef)
+            if named:
+                enclosing.append(child.name)
+            if isinstance(child, ast.Call):
+                where = enclosing[-1] if enclosing else "<модуль>"
+                function = child.func
+                if isinstance(function, ast.Name) and function.id in _VERDICT_TYPES:
+                    # Причина — ВТОРОЕ поле обоих типов; позиционный разбор
+                    # уместен именно потому, что тест обязан упасть, если поля
+                    # переставят местами.
+                    assert len(child.args) >= 2, (
+                        f"{function.id} собран без причины, строка {child.lineno}"
+                    )
+                    found[where] += 1
+                elif isinstance(function, ast.Attribute) and function.attr == "_replace":
+                    # `verdict._replace(reason=...)` — второй законный способ
+                    # родить вердикт с новой причиной, и он не проходит через
+                    # конструктор. Считается наравне; сегодня таких мест нет.
+                    found[where] += 1
+            walk(child)
+            if named:
+                enclosing.pop()
+
+    walk(module)
+
+    assert dict(found) == _VERDICT_SITES, (
+        "перечень мест, рождающих вердикт задачи, разошёлся с кодом. "
+        f"Найдено: {dict(sorted(found.items()))}; объявлено: {_VERDICT_SITES}. "
+        "У нового места обязан быть назван сторож — либо причина, почему его "
+        "нет и быть не может"
     )
     assert closes_the_task(Outcome.ROBOTS_DISALLOWED), (
         "запрет robots.txt перестал закрывать задачу — значит его причина теперь уезжает в "
         "`task.last_error`, и у неё впервые появился читатель. Заведите сцену и снимите "
-        "оговорку в `_REASON_SOURCES`"
+        "оговорку в `_VERDICT_SITES`"
     )
 
 
