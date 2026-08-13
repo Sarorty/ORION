@@ -45,7 +45,7 @@ import httpx
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.url import normalize_url
-from orion_aggregator.fetching.classify import classify_body
+from orion_aggregator.fetching.classify import BodyExpectation, classify_body
 from orion_aggregator.storage.protocol import BlobRef, BlobStore
 
 _PLAIN_CASCADE_STEP = "plain"
@@ -152,9 +152,22 @@ class Downloader:
         self._settings = settings
         self._blobs = blobs
 
-    async def fetch(self, url: str, validators: Validators | None = None) -> FetchResult:
+    async def fetch(
+        self,
+        url: str,
+        validators: Validators | None = None,
+        *,
+        expecting: BodyExpectation = BodyExpectation.ARTICLE,
+    ) -> FetchResult:
         """Одна попытка скачивания. `validators` — то, что сервер выдал в
         прошлый раз по ЭТОМУ ЖЕ адресу; их наличие делает запрос условным.
+
+        `expecting` — ЧЕГО ЖДУТ ОТ ТЕЛА, и загрузчик этого знать не может:
+        `Downloader` — общая ступень для точки входа источника и для отдельной
+        страницы, а из ответа роль адреса не выводится ничем. Единственное, на
+        что параметр влияет, — приёмка содержимого (`classify_body`); сам
+        запрос от него не зависит ни одним заголовком. Умолчание — вопрос
+        страницы, то есть более строгий из двух (см. докстринг `classify`).
 
         `Cache-Control: max-age=0` не отправляется никогда и заводить его здесь
         нельзя: у предшественника он стоял в заголовках, то есть кэш
@@ -262,7 +275,7 @@ class Downloader:
                     )
 
                 content = bytes(body)
-                outcome = classify_body(response.status_code, response_headers, content)
+                outcome = classify_body(response.status_code, response_headers, content, expecting)
                 blob: BlobRef | None = None
                 if outcome is Outcome.ACCEPTED:
                     blob = await self._blobs.put(content)

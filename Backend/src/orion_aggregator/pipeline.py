@@ -83,6 +83,7 @@ from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, closes_the_address, closes_the_task
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.domain.url import NormalizedUrl, normalize_url
+from orion_aggregator.fetching.classify import BodyExpectation
 from orion_aggregator.fetching.downloader import Downloader, FetchResult, Validators
 from orion_aggregator.fetching.robots import RobotsGate, RobotsVerdict, override_is_signed
 from orion_aggregator.health import CrawlObservation, SourceHealth
@@ -1171,7 +1172,16 @@ class Pipeline:
         # источников подмножества) означает обычный безусловный запрос.
         validators = HttpValidatorRepository(session)
         stored = await validators.get(entry_point_key)
-        result = await self._downloader.fetch(entry_point_url, stored)
+        # ЛИСТИНГ НАЗЫВАЕТ СЕБЯ ЛИСТИНГОМ, и это не подсказка приёмке, а
+        # единственное, чего она не может узнать из ответа. Вопрос «а статья ли
+        # это?» к точке входа неприменим по построению: картой сайта, лентой и
+        # программным интерфейсом статья не бывает. Пока вопрос задавался ей
+        # наравне со страницей, штатная `.xml.gz` — тело типа
+        # `application/gzip` — получала терминальный `not_an_article` и до
+        # сборщика не доходила вовсе (см. докстринг `fetching.classify`).
+        result = await self._downloader.fetch(
+            entry_point_url, stored, expecting=BodyExpectation.LISTING
+        )
 
         # Сумма тела ПРЕДЫДУЩЕЙ ПРИНЯТОЙ загрузки того же адреса — читается
         # ДО того, как в базу ляжет строка нынешней, иначе «предыдущей» стала
@@ -1642,7 +1652,12 @@ class Pipeline:
         # `url_normalized` остаётся ключом дедупликации и значением
         # `Fetch.url_normalized`; перенаправление, если исходный адрес на
         # него ответит, фиксируется в `Fetch.final_url`.
-        result = await self._downloader.fetch(url_raw)
+        # СТРАНИЦА НАЗЫВАЕТ СЕБЯ СТРАНИЦЕЙ — явно, хотя это и умолчание
+        # `fetch`: два места, задающие приёмке разные вопросы, обязаны
+        # называть свой вопрос оба. Умолчание существует не для того, чтобы
+        # его читали здесь, а для того, чтобы забывший вызывающий получил
+        # более строгий вопрос, а не более снисходительный.
+        result = await self._downloader.fetch(url_raw, expecting=BodyExpectation.ARTICLE)
 
         fetch_row = _fetch_row(
             source_id=task.source_id,

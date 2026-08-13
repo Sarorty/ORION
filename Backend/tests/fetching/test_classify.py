@@ -10,13 +10,14 @@
 Поэтому «при сомнении — видимый отказ», и тесты проверяют именно это
 смещение, а не круглые значения порогов."""
 
+import gzip
 from pathlib import Path
 
 import pytest
 
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.fetching import classify as classify_module
-from orion_aggregator.fetching.classify import classify_body
+from orion_aggregator.fetching.classify import BodyExpectation, classify_body
 
 _HTML = {"content-type": "text/html; charset=utf-8"}
 _FEED = {"content-type": "application/atom+xml; charset=utf-8"}
@@ -1121,3 +1122,98 @@ def test_an_article_whose_heading_is_split_by_markup_is_still_accepted() -> None
     heading = "Abusing HTTP <code>404</code> responses for command and control"
     body = _html_page("Портал", heading=heading, paragraphs=8)
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+# --- Приёмка знает, чего от неё хотят: листинг статьёй не бывает никогда ---
+#
+# `Downloader` — общая ступень для точки входа источника и для отдельной
+# страницы, и до починки внутри работала одна и та же `classify_body`: вопрос
+# «а статья ли это?» задавался телу карты сайта ровно так же, как телу
+# кандидата в статьи. К листингу этот вопрос неприменим ПО ПОСТРОЕНИЮ —
+# карта сайта, лента и программный интерфейс статьями не бывают, — и штатная
+# форма `.xml.gz`, приходящая телом типа `application/gzip`, получала
+# терминальный `not_an_article`, не дойдя до сборщика вовсе.
+
+_GZIP = {"content-type": "application/gzip"}
+_XML_TYPE = {"content-type": "application/xml"}
+
+_SITEMAP_XML = (
+    b'<?xml version="1.0" encoding="UTF-8"?>'
+    b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    b"<url><loc>https://a.example/blog/one</loc></url>"
+    b"<url><loc>https://a.example/blog/two</loc></url>"
+    b"</urlset>"
+)
+
+
+def _compressed_sitemap() -> bytes:
+    """Карта сайта В ТОМ ВИДЕ, В КАКОМ ЕЁ ОТДАЁТ СЕРВЕР: сжатое тело, которое
+    распакует сборщик по магии `\\x1f\\x8b`. Это не транспортное сжатие
+    (`Content-Encoding`), которое `httpx` снимает сам."""
+    body = gzip.compress(_SITEMAP_XML)
+    assert body.startswith(b"\x1f\x8b")
+    assert len(body) >= classify_module._MIN_BODY_BYTES
+    return body
+
+
+def test_a_compressed_listing_is_not_refused_by_the_type_the_server_named() -> None:
+    """ОБЕ ПОЛОВИНЫ ОДНОГО ПРЕДМЕТА в одном утверждении: одно и то же тело с
+    одним и тем же заголовком принимается как ЛИСТИНГ и отвергается как
+    СТРАНИЦА. Проверка одной половины зеленела бы на приёмке, у которой вопрос
+    «а статья ли это?» пропал вовсе, — то есть на архиве, уехавшем на полку
+    принятой статьёй (самое дорогое направление ошибки: `upsert` умеет только
+    `DO NOTHING`, адрес закрыт навсегда)."""
+    body = _compressed_sitemap()
+    assert classify_body(200, _GZIP, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
+    assert classify_body(200, _GZIP, body, BodyExpectation.ARTICLE) is Outcome.NOT_AN_ARTICLE
+
+
+def test_the_default_expectation_is_the_stricter_question() -> None:
+    """Умолчание — вопрос СТРАНИЦЫ, и это не вкусовщина. Забытый аргумент обязан
+    давать более строгий вопрос: листингу лишний отказ стоит видимого исхода на
+    один обход, а странице лишняя снисходительность — двоичного файла на полке
+    навсегда."""
+    assert classify_body(200, _GZIP, _compressed_sitemap()) is Outcome.NOT_AN_ARTICLE
+
+
+def test_a_listing_whose_type_the_server_did_not_name_reaches_the_collector() -> None:
+    """Отказ ПО ТИПУ СОДЕРЖИМОГО неприменим к листингу целиком, а не только в
+    своей терминальной половине: тип, не названный вовсе, — это «мы не смогли
+    определить, что это», а определять за листинг будет сборщик, у которого для
+    этого есть разбор, а не заголовок. Ошибётся — скажет об этом названным
+    отказом (`CollectionFailed`), и он будет виден.
+
+    Странице тот же ответ по-прежнему даёт `unknown_failure`: там определять
+    больше нечем, и терминальным этот исход не является."""
+    assert classify_body(200, {}, _SITEMAP_XML, BodyExpectation.LISTING) is Outcome.ACCEPTED
+    assert classify_body(200, {}, _SITEMAP_XML) is Outcome.UNKNOWN_FAILURE
+
+
+def test_a_listing_keeps_every_check_that_does_apply_to_it() -> None:
+    """Что остаётся применимым — остаётся, и снисходительность к типу
+    содержимого не превращается в приёмку чего угодно. Пустое тело, коды
+    ответа, защита от роботов и подпись «страница не найдена» спрашиваются у
+    листинга ровно так же, как у страницы."""
+    body = _compressed_sitemap()
+    assert classify_body(200, _GZIP, b"", BodyExpectation.LISTING) is Outcome.UNKNOWN_FAILURE
+    assert classify_body(404, _GZIP, body, BodyExpectation.LISTING) is Outcome.PAGE_NOT_FOUND
+    assert classify_body(503, _GZIP, body, BodyExpectation.LISTING) is Outcome.SOURCE_UNREACHABLE
+    assert classify_body(403, _GZIP, body, BodyExpectation.LISTING) is Outcome.PAYWALL
+    assert classify_body(429, _GZIP, body, BodyExpectation.LISTING) is Outcome.RATE_LIMITED
+    interstitial = {"content-type": "application/gzip", "cf-mitigated": "challenge"}
+    assert classify_body(200, interstitial, body, BodyExpectation.LISTING) is (
+        Outcome.BOT_PROTECTION
+    )
+    stub = _html_page("Just a moment...", paragraphs=4)
+    assert classify_body(200, _XML_TYPE, stub, BodyExpectation.LISTING) is Outcome.BOT_PROTECTION
+    gone = _html_page("404 Not Found | example.com", paragraphs=4)
+    assert classify_body(200, _XML_TYPE, gone, BodyExpectation.LISTING) is Outcome.PAGE_NOT_FOUND
+
+
+def test_a_real_feed_is_accepted_by_both_questions() -> None:
+    """Контроль невакуумности: разделение вопросов не меняет ничего там, где до
+    сих пор всё работало, — лента, объявленная feed-типом, принималась и
+    принимается обоими."""
+    body = _load_fixture("unit42_feed.xml")
+    assert classify_body(200, _FEED, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
+    assert classify_body(200, _FEED, body, BodyExpectation.ARTICLE) is Outcome.ACCEPTED

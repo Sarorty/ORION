@@ -24,6 +24,7 @@ from sqlalchemy import select
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
+from orion_aggregator.fetching.classify import BodyExpectation
 from orion_aggregator.fetching.downloader import FetchResult, Validators
 from orion_aggregator.journal import PipelineStage
 from orion_aggregator.models.decision import Decision
@@ -206,8 +207,18 @@ async def test_no_outcome_at_all_closes_the_address_of_an_entry_point(
     """
 
     async def fetch_with_that_outcome(
-        url: str, validators: Validators | None = None
+        url: str,
+        validators: Validators | None = None,
+        *,
+        expecting: BodyExpectation = BodyExpectation.ARTICLE,
     ) -> FetchResult:
+        # Подпись двойника — КОПИЯ настоящей, включая `expecting`, которого он
+        # не использует: конвейер называет свой вопрос приёмке явно
+        # (`expecting=LISTING` у точки входа), и двойник, не принимающий этого
+        # аргумента, упал бы с `TypeError` вместо того, чтобы проверять
+        # маршрутизацию исходов. Сам вопрос здесь ни на что не влияет — тело не
+        # разбирается вовсе, исход назначается прямо.
+        #
         # Исход назначается прямо, а не подбором тела: словарь исходов группы
         # «материал оказался не тем» шире того, что умеет назвать приёмка
         # этапа 0 (`reprint`, `translation`, `future_date` она не выдаёт
