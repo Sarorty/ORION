@@ -445,3 +445,42 @@ async def test_the_penalty_stops_at_its_ceiling_instead_of_growing_forever(
         await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
     await session.refresh(source)
     assert source.next_crawl_at < datetime.now(UTC) + timedelta(days=8)
+
+
+async def test_an_unreachable_crawl_through_the_pipeline_counts_a_failure_by_itself(
+    pipeline, session, source, unreachable_crawl
+):
+    """Третья половина прод-пути, и без неё запись здоровья ПО ОБХОДУ не
+    охраняется ничем.
+
+    Измерено: снятие одной строки (`after_crawl` больше не пишет здоровье)
+    оставляло сюиту зелёной целиком — в остальных сценах все три поля успевали
+    проставить СТРАНИЧНЫЕ задачи, и обход мог не писать ничего. Здесь страничных
+    задач нет вовсе: точка входа недоступна, обход кончается на ней, и всё, что
+    известно о здоровье источника, пишет он сам.
+
+    Круг ровно один, а не `drain`: `source_unreachable` задачу не закрывает, и
+    полный слив довёл бы её до исчерпания попыток — тогда счётчик показывал бы
+    число попыток очереди, а не число неудач источника."""
+    await pipeline.run_once("w1")
+    await session.refresh(source)
+    assert source.consecutive_failures == 1
+    assert source.last_response_at is None
+    assert source.failure_ratio == pytest.approx(1.0)
+    assert source.failure_ratio_window_n == 1
+
+
+async def test_health_is_written_even_for_a_task_that_carries_no_crawl(pipeline, session, source):
+    """Р6 требует здоровья по исходу КАЖДОЙ задачи, а не только тех, что несут
+    обход. Задачи без `crawl_id` — не экзотика: их ставит `enqueue_source`, и
+    ровно так выглядят задачи, поставленные до появления планировщика и
+    пережившие выкатку в очереди.
+
+    Наблюдения по такой задаче не будет (привязать его не к чему), а здоровье
+    обязано быть. Без этой сцены ветка «обхода нет» не проверяется ничем:
+    измерено, её снятие одной строкой сюиту не роняло."""
+    await pipeline.enqueue_source(source)
+    await pipeline.run_once("w1")
+    await session.refresh(source)
+    assert source.last_response_at is not None
+    assert source.consecutive_failures == 0
