@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -25,7 +27,7 @@ from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.fetching.robots import RobotsGate
-from orion_aggregator.journal import ConfigSnapshotRegistry
+from orion_aggregator.journal import ConfigSnapshotRegistry, drop_decision_partitions_older_than
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
@@ -387,6 +389,128 @@ class DrainResult:
     claimed: int
     settled: int
     rounds: int
+
+
+# ---------------------------------------------------------------------------
+# Проба: прямые вопросы к базе своим SQL.
+# ---------------------------------------------------------------------------
+
+
+_OBSERVATION_COLUMNS = (
+    "crawl_id, task_id, outcome, outcome_group, counts_as_failure, status_code, "
+    "content_size, content_sha256, elapsed_ms, links_found, links_skipped, "
+    "links_passed_gate, links_enqueued, schedule_lag_s, parse_rules_version, observed_at"
+)
+
+
+class _DbProbe:
+    """Прямые вопросы к базе — своим SQL, а не через модели и репозитории:
+    проба, спрашивающая тем же кодом, которым писали, совпала бы с ним и в
+    ошибке.
+
+    ЖИВЁТ ЗДЕСЬ, А НЕ В `tests/health/conftest.py`, где была заведена: с
+    появлением второго пакета-потребителя (сцены выбора сборщика сверяют
+    наблюдение с журналом) копия пробы разъехалась бы с оригиналом молча — и
+    разъехалась бы в списке колонок наблюдения, по которому обе стороны и
+    сверяются. Пакет здоровья берёт её отсюда импортом, тем же приёмом, что и
+    остальные общие фикстуры.
+
+    Смотрит ТОЙ ЖЕ сессией, что и конвейер: сессия тестов savepoint-изолирована
+    и наружу ничего не коммитит, поэтому независимое соединение не увидело бы
+    ни одной строки.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def _scalar(self, sql: str, params: dict[str, Any] | None = None) -> Any:
+        result = await self._session.execute(sa.text(sql), params or {})
+        return result.scalar_one()
+
+    async def observations(self, source_id: uuid.UUID) -> list[Any]:
+        result = await self._session.execute(
+            sa.text(
+                f"SELECT {_OBSERVATION_COLUMNS} FROM source_observation "
+                "WHERE source_id = :source_id ORDER BY id"
+            ),
+            {"source_id": source_id},
+        )
+        return list(result.all())
+
+    async def single_observation(self, source_id: uuid.UUID) -> Any:
+        rows = await self.observations(source_id)
+        assert len(rows) == 1, f"наблюдений не одно, а {len(rows)}"
+        return rows[0]
+
+    async def count_observations(self, source_id: uuid.UUID) -> int:
+        return int(
+            await self._scalar(
+                "SELECT count(*) FROM source_observation WHERE source_id = :source_id",
+                {"source_id": source_id},
+            )
+        )
+
+    async def count_fetches(
+        self, *, source_id: uuid.UUID | None = None, crawl_id: uuid.UUID | None = None
+    ) -> int:
+        conditions: list[str] = []
+        params: dict[str, Any] = {}
+        if source_id is not None:
+            conditions.append("source_id = :source_id")
+            params["source_id"] = source_id
+        if crawl_id is not None:
+            conditions.append("crawl_id = :crawl_id")
+            params["crawl_id"] = crawl_id
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        return int(await self._scalar(f'SELECT count(*) FROM "fetch"{where}', params))
+
+    async def count_accepted(self, *, crawl_id: uuid.UUID) -> int:
+        """Принятые публикации ОДНОГО обхода — через `fetch.crawl_id`, то есть
+        через ту самую связь, ради которой колонка и заведена."""
+        return int(
+            await self._scalar(
+                'SELECT count(*) FROM publication p JOIN "fetch" f ON f.id = p.fetch_id '
+                "WHERE f.crawl_id = :crawl_id AND p.outcome = 'accepted'",
+                {"crawl_id": crawl_id},
+            )
+        )
+
+    async def count_decisions(self, source_id: uuid.UUID) -> int:
+        return int(
+            await self._scalar(
+                "SELECT count(*) FROM decision WHERE source_id = :source_id",
+                {"source_id": source_id},
+            )
+        )
+
+    async def table_is_not_partitioned(self, name: str) -> bool:
+        """Обе половины сразу: таблица существует И она обычная (`relkind='r'`),
+        а не партиционированная (`'p'`). Проверка одного лишь отсутствия в
+        `pg_partitioned_table` была бы зелёной и для таблицы, которой нет."""
+        return bool(
+            await self._scalar(
+                "SELECT c.relkind = 'r' FROM pg_class c "
+                "WHERE c.relname = :name AND c.relnamespace = 'public'::regnamespace",
+                {"name": name},
+            )
+        )
+
+    async def run_decision_retention(self, *, months: int) -> tuple[str, ...]:
+        return await drop_decision_partitions_older_than(self._session, months)
+
+    async def month_shifted_by(self, months: int) -> Any:
+        """Первое число месяца, отстоящего от текущего на `months`, ПО ЧАСАМ
+        БАЗЫ. Календарных литералов в тестах нет намеренно: прибитый к дате
+        тест краснеет на исправном коде в следующем месяце."""
+        return await self._scalar(
+            "SELECT (date_trunc('month', now()) + make_interval(months => :n))::date",
+            {"n": months},
+        )
+
+
+@pytest.fixture
+def db_probe(session: AsyncSession) -> _DbProbe:
+    return _DbProbe(session)
 
 
 async def advance_clock_to(session: AsyncSession, moment: datetime) -> None:

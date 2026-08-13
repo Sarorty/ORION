@@ -44,13 +44,6 @@ from orion_aggregator.journal import DecisionJournal, PipelineStage
 from orion_aggregator.models.source import DueSource, SourceRepository
 from orion_aggregator.queue.protocol import TaskKind, TaskQueue, TaskSpec
 
-_SOURCE_RULES_VERSION = 1
-"""Версия правил разбора источника в записи журнала. Близнец такой же
-константы в `pipeline.py`, и разъехаться им сегодня нечем: специфичных для
-источника правил разбора этап 1 не содержит вовсе, версия зафиксирована на 1 у
-обоих. Настоящим ответом станет `Source.parse_rules_version`, когда появится
-механизм, который её меняет."""
-
 
 @dataclass(frozen=True, slots=True)
 class ScheduledCrawl:
@@ -164,7 +157,7 @@ class CrawlScheduler:
                 source_id=source.id,
                 url_normalized=normalized.value if normalized is not None else None,
                 url_raw=entry_point,
-                source_rules_version=_SOURCE_RULES_VERSION,
+                source_rules_version=source.parse_rules_version,
             )
         return ScheduledCrawl(
             source_id=source.id,

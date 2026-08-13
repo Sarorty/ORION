@@ -243,6 +243,11 @@ class DueSource:
     id: uuid.UUID
     entry_point_url: str
     crawl_interval_s: int
+    parse_rules_version: int
+    """Версия правил разбора НА МОМЕНТ ОТБОРА к обходу — ею подписывается
+    запись планировщика в журнале решений. Едет здесь, а не перечитывается
+    планировщиком отдельным запросом: между отбором и записью куратор вправе
+    поправить правила, и подпись описывала бы уже не тот обход."""
     was_due_at: dt.datetime
     """Значение `next_crawl_at` ДО продвижения — из него считается отставание."""
     next_crawl_at: dt.datetime
@@ -289,8 +294,8 @@ _CLAIM_DUE_SQL = sa.text(
         updated_at = clock_timestamp()
     FROM due
     WHERE s.id = due.id
-    RETURNING s.id, s.entry_point_url, s.crawl_interval_s, s.next_crawl_at,
-              due.was_due_at,
+    RETURNING s.id, s.entry_point_url, s.crawl_interval_s, s.parse_rules_version,
+              s.next_crawl_at, due.was_due_at,
               EXTRACT(EPOCH FROM (clock_timestamp() - due.was_due_at)) AS overdue_s
     """
 ).bindparams(sa.bindparam("states", expanding=True))
@@ -347,6 +352,7 @@ class SourceRepository:
                 id=row["id"],
                 entry_point_url=row["entry_point_url"],
                 crawl_interval_s=row["crawl_interval_s"],
+                parse_rules_version=row["parse_rules_version"],
                 was_due_at=row["was_due_at"],
                 next_crawl_at=row["next_crawl_at"],
                 # `EXTRACT(EPOCH FROM ...)` в PostgreSQL — `numeric`, то есть

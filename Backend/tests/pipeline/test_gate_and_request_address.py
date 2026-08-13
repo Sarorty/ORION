@@ -569,7 +569,18 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     feed = "https://a.example/broken-links-feed/"
     # ftp:// не нормализуется (`domain.url`: схемы только http/https) — ровно
     # тот случай, который `collect_feed` считает в `skipped`.
-    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed("ftp://a.example/archive.zip"))
+    #
+    # ВТОРАЯ ЗАПИСЬ, ГОДНАЯ, — не украшение сцены. Лента, у которой НИ ОДНА
+    # запись не извлеклась, с задачи 10 означает сломанные правила разбора:
+    # конвейер пишет по ней `source_rules_failed`, задача уходит в повтор и
+    # приносит по такой же записи на каждую из пяти попыток. Тест не об этом —
+    # он о том, каким исходом называется ОДИН пропуск на исправном в остальном
+    # обходе, и лента из единственной битой ссылки подменяла бы предмет.
+    http_routes[feed] = _Route(
+        200,
+        _ATOM,
+        body=_atom_feed("ftp://a.example/archive.zip", "https://a.example/blog/campaign-one/"),
+    )
     source = await _feed_source(session, "broken-links", feed)
 
     await _crawl(pipeline, session, source)

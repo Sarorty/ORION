@@ -1,0 +1,23 @@
+{
+  "meta": {"total": 2},
+  "data": {
+    "articles": [
+      {
+        "links": {"self": "https://a.example/blog/campaign-one/"},
+        "attributes": {
+          "title": "Первая",
+          "slug": "pervaya",
+          "published": "2026-08-01T09:00:00Z"
+        }
+      },
+      {
+        "links": {"self": "https://a.example/blog/campaign-two/"},
+        "attributes": {
+          "title": "Вторая",
+          "slug": "vtoraya",
+          "published": "2026-08-02T10:30:00Z"
+        }
+      }
+    ]
+  }
+}

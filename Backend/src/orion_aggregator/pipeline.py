@@ -59,6 +59,7 @@ brief, §Context, пункт D1): воркер падал МЕЖДУ скачи�
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -71,11 +72,17 @@ from urllib.parse import urljoin
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orion_aggregator.collectors.feed import collect_feed
-from orion_aggregator.collectors.protocol import CollectionResult, SkipReason
+from orion_aggregator.collectors.protocol import (
+    CollectedEntry,
+    CollectionFailed,
+    CollectionResult,
+    SkipReason,
+)
+from orion_aggregator.collectors.registry import collector_for
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, closes_the_address, closes_the_task
-from orion_aggregator.domain.url import normalize_url
+from orion_aggregator.domain.source_state import SourceType
+from orion_aggregator.domain.url import NormalizedUrl, normalize_url
 from orion_aggregator.fetching.downloader import Downloader, FetchResult, Validators
 from orion_aggregator.fetching.robots import RobotsGate, RobotsVerdict, override_is_signed
 from orion_aggregator.health import CrawlObservation, SourceHealth
@@ -98,9 +105,40 @@ from orion_aggregator.storage.protocol import BlobStore
 
 _CLAIM_KINDS: list[TaskKind] = [TaskKind.COLLECT_LIST, TaskKind.FETCH_PAGE]
 
-_SOURCE_RULES_VERSION = 1
-"""Этап 0 не содержит специфичных для источника правил разбора — версия
-зафиксирована на 1 до появления такого механизма на более поздних этапах."""
+_RULES_VERSION_WITHOUT_SOURCE = 0
+"""Версия правил разбора в решении, для которого строки реестра НЕТ.
+
+Раньше здесь стояла константа `_SOURCE_RULES_VERSION = 1`, и её писали все
+решения подряд: поле, заведённое Р3 этапа 0 ровно затем, чтобы поломку правил
+источника не искали в модели, не отвечало ни на один вопрос. Теперь версию
+называет сама строка реестра (`Source.parse_rules_version`), а эта константа
+осталась единственному честному случаю — источника нет вовсе: его удалили, пока
+задача ждала в очереди, или задача умерла на пути, где реестр не читается.
+
+Ноль, а не единица, и это не косметика: единица — СУЩЕСТВУЮЩАЯ версия правил, и
+записанная там, где правил мы не читали, она приписала бы решению разбор,
+которого не было. По нулю видно, что версии в решении нет, а не что она первая.
+"""
+
+_SITEMAP_ENTRY_KIND = "sitemap"
+"""Пометка записи, которая является не страницей, а ВЛОЖЕННОЙ КАРТОЙ САЙТА
+(`CollectedEntry.payload["kind"]`, ставит `collectors.sitemap`). Рекурсии в
+сборщике нет вовсе: по такой записи конвейер ставит новую задачу обхода."""
+
+_RAW_ITEM_KIND: Mapping[SourceType, RawItemKind] = MappingProxyType(
+    {
+        SourceType.FEED: RawItemKind.FEED_ENTRY,
+        SourceType.API: RawItemKind.API_ITEM,
+        SourceType.SITEMAP: RawItemKind.SITEMAP_ENTRY,
+        SourceType.LISTING: RawItemKind.LISTING_LINK,
+        SourceType.TELEGRAM: RawItemKind.TELEGRAM_MESSAGE,
+    }
+)
+"""Вид строки сырья по типу источника — ТАБЛИЦЕЙ и поимённо, как и выбор
+сборщика. До этой задачи здесь стояло литеральное `FEED_ENTRY`: с появлением
+второго и третьего сборщика сырой слой сообщал бы, что запись карты сайта
+пришла из ленты, — то есть врал бы в единственном месте, где хранится
+свидетельство «мы видели вот это»."""
 
 _TASK_STAGES: dict[TaskKind, PipelineStage] = {
     TaskKind.COLLECT_LIST: PipelineStage.COLLECT,
@@ -144,10 +182,17 @@ _SKIP_JOURNAL_OUTCOME: Mapping[SkipReason, Outcome | None] = MappingProxyType(
         # при этом не теряется (запись остаётся в `entries`), а сам факт не
         # пропадает: он уже посчитан в `links_skipped` наблюдения.
         SkipReason.NO_DATE: None,
-        # Потолок числа адресов ставит конвейер более поздней задачи; она же и
-        # решит, чем это журналировать. Здесь `None` — «эта задача такого
-        # пропуска не порождает», а не «журналировать не надо».
-        SkipReason.OVER_URL_CAP: None,
+        # Потолок числа адресов за проход — НАШ предел, а не поведение
+        # источника, и записывается он группой 4 («сломались мы»). Исход
+        # НАЗВАННЫЙ, и это существенно: `unknown_failure` на его месте
+        # означал бы, что доля обобщённых исходов растёт от нашей собственной
+        # экономии — то есть метрика «мы не умеем назвать, что произошло»
+        # портилась бы состоянием, которое названо здесь же, в этой строке.
+        # Карта сайта, упирающаяся в потолок, к тому же нарушает свой протокол
+        # (50 000 адресов на файл — предел sitemaps.org), а это ровно тот
+        # случай, когда правила источника перестали нам подходить и разбираться
+        # с ним человеку.
+        SkipReason.OVER_URL_CAP: Outcome.SOURCE_RULES_FAILED,
     }
 )
 """Чем журналируется каждая причина пропуска — и `None` там, где не
@@ -641,7 +686,12 @@ class Pipeline:
             # сторожа аренды (`DeadTask.url_raw`) и этот путь читают теперь
             # одну и ту же колонку.
             url_raw=task.url_raw,
-            source_rules_version=_SOURCE_RULES_VERSION,
+            # Версия правил ЧИТАЕТСЯ ИЗ РЕЕСТРА, а не берётся константой: задача,
+            # пять раз подряд упавшая на разборе, — ровно тот случай, ради
+            # которого Р3 завёл это поле, и подпись «версия 1» на всех записях
+            # подряд отвечала бы «неизвестно» на единственный вопрос, который по
+            # ней задают.
+            source_rules_version=await _source_rules_version(session, task.source_id),
             details={
                 "task_id": str(task.id),
                 "task_kind": task.kind.value,
@@ -830,7 +880,7 @@ class Pipeline:
             source_id=task.source_id,
             url_normalized=url_normalized,
             url_raw=url_raw,
-            source_rules_version=_SOURCE_RULES_VERSION,
+            source_rules_version=source.parse_rules_version,
             details={
                 **_robots_details(verdict),
                 # Отклонённое переопределение — ФАКТ, а не молчание: куратор,
@@ -872,10 +922,168 @@ class Pipeline:
             source_id=None,
             url_normalized=task.url_normalized,
             url_raw=url_raw,
-            source_rules_version=_SOURCE_RULES_VERSION,
+            source_rules_version=_RULES_VERSION_WITHOUT_SOURCE,
             details={"task_id": str(task.id), "task_kind": task.kind.value},
         )
         return Outcome.SOURCE_RULES_FAILED
+
+    async def _record_missing_collector(
+        self,
+        journal: DecisionJournal,
+        task: ClaimedTask,
+        source: Source,
+        url_normalized: str | None,
+        url_raw: str,
+    ) -> Outcome:
+        """Тип источника есть, реализации сборщика для него нет.
+
+        НАЗВАННЫЙ отказ, а не `KeyError` и не пустой разбор. Пустой разбор
+        («ну и ладно, ноль записей») означал бы источник, который сегодня
+        ничего не опубликовал, — и так он выглядел бы вечно, ни разу не подав
+        признака поломки; исключение стало бы `unknown_failure`, то есть
+        потратило бы бюджет метрики обобщённых исходов на состояние, которое мы
+        называем словами.
+
+        Тип источника стоит В ТЕКСТЕ причины: по нему видно, какого сборщика не
+        хватает, без похода в реестр.
+        """
+        await journal.record(
+            stage=_TASK_STAGES[task.kind],
+            outcome=Outcome.SOURCE_RULES_FAILED,
+            reason=(
+                f"сборщика для типа источника {source.type.value} нет: "
+                "разбирать листинг нечем, к источнику не ходили"
+            ),
+            source_id=task.source_id,
+            url_normalized=url_normalized,
+            url_raw=url_raw,
+            source_rules_version=source.parse_rules_version,
+            details={"task_id": str(task.id), "source_type": source.type.value},
+        )
+        return Outcome.SOURCE_RULES_FAILED
+
+    async def _record_barren_listing(
+        self,
+        journal: DecisionJournal,
+        task: ClaimedTask,
+        source: Source,
+        skipped: dict[str, int],
+        url_normalized: NormalizedUrl | None,
+        url_raw: str,
+    ) -> Outcome:
+        """Листинг НЕПУСТ, а записей из него не извлеклось ни одной.
+
+        Пустой список и список, из которого ничего не извлеклось, разделены
+        навсегда: первое — законное «сегодня не публиковали», второе —
+        сломанные правила разбора. У предшественника оба выглядели одинаково,
+        и полнота сбора была 21,4%.
+        """
+        await journal.record(
+            stage=PipelineStage.COLLECT,
+            outcome=Outcome.SOURCE_RULES_FAILED,
+            reason=(f"листинг непуст, но не дал ни одной записи: {_skipped_reason(skipped)}"),
+            source_id=task.source_id,
+            url_normalized=url_normalized.value if url_normalized is not None else None,
+            url_raw=url_raw,
+            source_rules_version=source.parse_rules_version,
+            details={"skipped_by_reason": skipped},
+        )
+        return Outcome.SOURCE_RULES_FAILED
+
+    async def _enqueue_nested_sitemap(
+        self,
+        journal: DecisionJournal,
+        queue: TaskQueue,
+        task: ClaimedTask,
+        source: Source,
+        entry: CollectedEntry,
+        result: FetchResult,
+        verdict: RobotsVerdict,
+        counters: _CrawlCounters,
+    ) -> None:
+        """Вложенная карта сайта — НОВАЯ задача обхода, а не рекурсия.
+
+        Рекурсии в сборщике нет вовсе (контракт `collect` синхронный и без
+        сети), поэтому спуск идёт через очередь: у каждой вложенной карты своя
+        задача, своя аренда и свой отказ. Держится это на уникальности живой
+        задачи по паре «источник + адрес» (Р4): будь уникальность по одному
+        источнику, родительская задача занимала бы его слот всё время разбора
+        индекса, и `enqueue` каждой вложенной карты возвращал бы `None` —
+        молча, потому что `None` по контракту очереди значит «такая задача уже
+        стоит», а не «ошибка».
+
+        ГЛУБИНА ОГРАНИЧЕНА, и потолок — единственное, что отличает цикл карт
+        друг на друга от вечного обхода. Упёршись в него, мы пишем НАЗВАННЫЙ
+        отказ по этому адресу: молчаливая остановка выглядела бы в данных как
+        карта без вложенных карт, то есть как исправно обойдённый источник.
+        """
+        depth = _task_sitemap_depth(task) + 1
+        crawl_id = _task_crawl_id(task)
+        request_url = urljoin(result.final_url, entry.url_raw)
+        if depth > self._settings.sitemap_max_depth:
+            await journal.record(
+                stage=PipelineStage.COLLECT,
+                outcome=Outcome.SOURCE_RULES_FAILED,
+                reason=(
+                    f"вложенная карта сайта лежит глубже потолка глубины "
+                    f"({self._settings.sitemap_max_depth}): дальше не идём"
+                ),
+                source_id=task.source_id,
+                url_normalized=entry.url_normalized,
+                url_raw=request_url,
+                source_rules_version=source.parse_rules_version,
+                details={**_robots_details(verdict), "sitemap_depth": depth},
+            )
+            return
+
+        # Ворота вежливости — ДО постановки, тем же порядком и по той же
+        # причине, что у страниц: запрещённый адрес не имеет права занимать
+        # очередь, разрешённым от лежания в ней он не станет. Вторая проверка
+        # всё равно случится перед самим запросом, когда задачу возьмут в
+        # работу, — эта экономит очередь, та держит инвариант.
+        allowed = await self._robots_allows(
+            journal, task, source, entry.url_normalized, request_url
+        )
+        if allowed is None:
+            return
+        counters.passed_gate += 1
+
+        nested_normalized = normalize_url(request_url)
+        queued = await queue.enqueue(
+            TaskSpec(
+                kind=TaskKind.COLLECT_LIST,
+                source_id=task.source_id,
+                url_normalized=(
+                    nested_normalized.value if nested_normalized is not None else request_url
+                ),
+                host=nested_normalized.host if nested_normalized is not None else None,
+                url_raw=request_url,
+                payload={
+                    # Тот же ключ, по которому читает адрес `_collect_from_entry_point`:
+                    # вложенная карта — такая же точка входа, просто найденная
+                    # нами, а не записанная куратором.
+                    "entry_point_url": request_url,
+                    "sitemap_depth": depth,
+                    # Обход ТОТ ЖЕ: индекс карт и всё, что из него выросло, —
+                    # один обход источника. Новый `crawl_id` здесь означал бы,
+                    # что один плановый обход считается в базовой линии за
+                    # столько обходов, сколько в индексе карт ссылок.
+                    **({"crawl_id": str(crawl_id)} if crawl_id is not None else {}),
+                },
+            )
+        )
+        if queued is None:
+            await journal.record(
+                stage=PipelineStage.GATE,
+                outcome=Outcome.DUPLICATE_BY_URL,
+                reason="живая задача на эту карту сайта уже стоит",
+                source_id=task.source_id,
+                url_normalized=entry.url_normalized,
+                url_raw=request_url,
+                source_rules_version=source.parse_rules_version,
+            )
+            return
+        counters.enqueued += 1
 
     async def _collect_from_entry_point(
         self,
@@ -886,11 +1094,17 @@ class Pipeline:
         source: Source | None,
         counters: _CrawlCounters,
     ) -> tuple[Outcome, FetchResult | None]:
-        """Обходит ленту источника и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
+        """Обходит листинг источника и возвращает исход, решающий СУДЬБУ ЗАДАЧИ
         обхода (`run_once` спрашивает у него `closes_the_task`), вместе с
         итогом загрузки самой точки входа — из него наблюдение берёт код
         ответа, объём и хэш тела. `None` вместо итога означает, что запроса не
         было вовсе: ворота решили раньше сети.
+
+        ЧЕМ РАЗБИРАТЬ ЛИСТИНГ, РЕШАЕТ ТАБЛИЦА (`collectors.registry`), а не
+        этот метод: до задачи 10 здесь стоял прямой вызов `collect_feed`, то
+        есть карта сайта и программный интерфейс разбирались как лента — ноль
+        записей, ноль строк в журнале, и «источник замолчал» было неотличимо от
+        «мы никогда не умели его читать».
 
         Исход — тот, с которым загрузилась сама точка входа. Лента, ответившая
         503, обязана дать повтор: до маршрутизации таблицей источник в этом
@@ -909,6 +1123,22 @@ class Pipeline:
         entry_point_normalized = normalize_url(entry_point_url)
         if source is None:
             return await self._record_missing_source(journal, task, entry_point_url), None
+
+        # ЧЕМ ЧИТАТЬ — СПРАШИВАЕТСЯ ДО ЗАПРОСА, и это не порядок строк.
+        # Источник, разбирать который нечем, не стоит чужому хосту ни одного
+        # запроса: тело мы всё равно выбросим, а отказ будет тот же самый.
+        collector = collector_for(source.type)
+        if collector is None:
+            return (
+                await self._record_missing_collector(
+                    journal,
+                    task,
+                    source,
+                    entry_point_normalized.value if entry_point_normalized is not None else None,
+                    entry_point_url,
+                ),
+                None,
+            )
 
         # ВОРОТА ВЕЖЛИВОСТИ ДО ЗАПРОСА, а не после ответа. Иначе запрет
         # узнавался бы постфактум — ровно та болезнь предшественника, из-за
@@ -979,7 +1209,7 @@ class Pipeline:
             source_id=task.source_id,
             url_normalized=entry_point_normalized.value if entry_point_normalized else None,
             url_raw=entry_point_url,
-            source_rules_version=_SOURCE_RULES_VERSION,
+            source_rules_version=source.parse_rules_version,
             details={
                 **_robots_details(verdict),
                 **_content_unchanged_details(result, previous_sha256),
@@ -1004,9 +1234,70 @@ class Pipeline:
             return result.outcome, result
 
         content = await self._blobs.get(result.blob.sha256)
-        collected = collect_feed(content, result.final_url)
-        counters.count_entries(collected)
-        await self._journal_skipped_entries(journal, task, collected, entry_point_url, verdict)
+        try:
+            # РАЗБОР — В ПОТОКЕ, а не в цикле событий: карта сайта бывает до
+            # 50 МиБ распакованного XML, и разбор такого тела занимает цикл
+            # событий на секунды. Занят при этом не только этот обход:
+            # продление аренды (`LeaseKeeper`) живёт в том же цикле, а
+            # просроченная аренда означает, что задачу заберёт второй воркер и
+            # та же страница будет скачана дважды — ровно та поломка
+            # предшественника, ради которой аренда и заведена. `to_thread`
+            # исключение не глотает: `CollectionFailed` долетает сюда как
+            # обычно.
+            collected = await asyncio.to_thread(
+                collector.collect, content, result.final_url, source.parse_rules
+            )
+        except CollectionFailed as failure:
+            # НАЗВАННЫЙ отказ, а не общий перехват `run_once`: исход
+            # `CollectionFailed` несёт с собой, и записанный обобщённым он
+            # тратил бы бюджет метрики обобщённых исходов (порог 1%) на
+            # состояние, которое сборщик только что назвал словами.
+            await journal.record(
+                stage=PipelineStage.COLLECT,
+                outcome=failure.outcome,
+                reason=f"листинг не разобран: {failure.reason}",
+                source_id=task.source_id,
+                url_normalized=entry_point_normalized.value if entry_point_normalized else None,
+                url_raw=entry_point_url,
+                source_rules_version=source.parse_rules_version,
+                details=_robots_details(verdict),
+            )
+            # Счётчики ссылок остаются `None`: до подсчёта не дошли. Ноль
+            # означал бы «листинг не дал ни одной ссылки», а мы его не прочли.
+            return failure.outcome, result
+
+        # ПОТОЛОК ЧИСЛА АДРЕСОВ — ЗДЕСЬ, У КОНВЕЙЕРА, а не у сборщика: сборщик
+        # чистая функция разбора, а сколько адресов брать за проход — вопрос о
+        # нашей нагрузке и о вежливости к хосту. Остаток НЕ срезается молча:
+        # он уезжает в тот же словарь причин под ключом `over_url_cap` и
+        # оттуда — в журнал и в наблюдение. Поломкой предшественника был не
+        # срез `[:200]` сам по себе, а его невидимость.
+        taken = collected.entries[: self._settings.sitemap_max_urls]
+        over_cap = len(collected.entries) - len(taken)
+        # ОДНО ВЫРАЖЕНИЕ НА ДВУХ ПОТРЕБИТЕЛЕЙ: журнал решений (ниже) и
+        # наблюдение за источником (`_record_crawl` через счётчики) получают
+        # один и тот же словарь. Собранные порознь, они разъехались бы первой
+        # же правкой одного из мест — и разъехались бы в тех самых данных, по
+        # которым этап 8 отличает «мы перестали его понимать» от «источник
+        # замолчал».
+        by_reason = _skipped_by_reason(collected.skipped, over_cap)
+        counters.count_entries(collected, by_reason)
+        await self._journal_skipped_entries(
+            journal, task, source, by_reason, entry_point_url, verdict
+        )
+
+        if not collected.entries and collected.skipped:
+            # Массив НЕПУСТ, а записей из него не извлеклось ни одной — это
+            # сломанные правила, а не тихий день источника. У предшественника
+            # оба состояния выглядели одинаково («сегодня новостей нет»), и
+            # полнота сбора была 21,4%. Пустой листинг (`entries` и `skipped`
+            # оба пусты) остаётся законным исходом `accepted`.
+            return (
+                await self._record_barren_listing(
+                    journal, task, source, by_reason, entry_point_normalized, entry_point_url
+                ),
+                result,
+            )
 
         # Дедупликация ВНУТРИ одного прохода — по множеству в памяти (ответ 1,
         # пункт 3): одна лента может содержать две записи с одним
@@ -1017,7 +1308,19 @@ class Pipeline:
         # очередь и обе были бы скачаны.
         seen_in_this_pass: set[str] = set()
 
-        for entry in collected.entries:
+        for entry in taken:
+            if entry.payload.get("kind") == _SITEMAP_ENTRY_KIND:
+                # Не страница, а ВЛОЖЕННАЯ КАРТА: по ней ставится новая задача
+                # обхода, а не загрузка страницы. Строки сырья она не
+                # оставляет — сырьё это свидетельство об увиденном МАТЕРИАЛЕ, а
+                # карта сайта материалом не является: иначе индекс карт дал бы
+                # столько же «статей», сколько в нём ссылок, и каждая была бы
+                # скачана как публикация.
+                await self._enqueue_nested_sitemap(
+                    journal, queue, task, source, entry, result, verdict, counters
+                )
+                continue
+
             # RawItem пишется ВСЕГДА, вне зависимости от исхода ворот —
             # это сырая запись факта «мы это видели» (см. models/raw_item.py),
             # а не решение о том, стоит ли её обрабатывать дальше.
@@ -1031,7 +1334,7 @@ class Pipeline:
                 RawItem(
                     id=raw_item_id,
                     source_id=task.source_id,
-                    kind=RawItemKind.FEED_ENTRY,
+                    kind=_RAW_ITEM_KIND[source.type],
                     url_raw=entry.url_raw,
                     url_normalized=entry.url_normalized,
                     payload=entry.payload,
@@ -1070,7 +1373,7 @@ class Pipeline:
                     source_id=task.source_id,
                     url_normalized=entry.url_normalized,
                     url_raw=entry.url_raw,
-                    source_rules_version=_SOURCE_RULES_VERSION,
+                    source_rules_version=source.parse_rules_version,
                 )
                 continue
 
@@ -1170,7 +1473,7 @@ class Pipeline:
                     source_id=task.source_id,
                     url_normalized=entry.url_normalized,
                     url_raw=entry.url_raw,
-                    source_rules_version=_SOURCE_RULES_VERSION,
+                    source_rules_version=source.parse_rules_version,
                 )
 
         # ВАЛИДАТОРЫ ПИШУТСЯ ЗДЕСЬ — в той же транзакции, что и постановка
@@ -1191,7 +1494,8 @@ class Pipeline:
         self,
         journal: DecisionJournal,
         task: ClaimedTask,
-        collected: CollectionResult,
+        source: Source,
+        skipped: dict[str, int],
         entry_point_url: str,
         verdict: RobotsVerdict,
     ) -> None:
@@ -1214,10 +1518,19 @@ class Pipeline:
         Причины, помеченные `None`, не журналируются вовсе. Это не молчание:
         они целиком видны в наблюдении за источником, а запись о них в журнал
         означала бы решение о материале, которого никто не принимал.
+
+        РАЗБОР ЦЕЛИКОМ ЕДЕТ В `details["skipped_by_reason"]` КАЖДОЙ такой
+        записи, а не только та его часть, ради которой запись пишется. Журнал
+        читают, когда разбираются, ПОЧЕМУ источник просел, а наблюдение — когда
+        сравнивают обход с базовой линией; два разных вопроса по одним и тем же
+        ключам, и оба ответа обязаны совпадать. Совпадение держится не
+        обещанием, а тем, что словарь здесь и словарь в наблюдении — ОДИН
+        объект из одного выражения (`_skipped_by_reason`), плюс сторожем
+        `test_the_observation_and_the_journal_carry_the_same_reasons`.
         """
         by_outcome: dict[Outcome, dict[str, int]] = {}
         for reason in SkipReason:
-            count = collected.skipped.get(reason, 0)
+            count = skipped.get(reason, 0)
             outcome = _SKIP_JOURNAL_OUTCOME.get(reason)
             if not count or outcome is None:
                 continue
@@ -1235,12 +1548,12 @@ class Pipeline:
                 source_id=task.source_id,
                 url_normalized=None,
                 url_raw=entry_point_url,
-                source_rules_version=_SOURCE_RULES_VERSION,
+                source_rules_version=source.parse_rules_version,
                 # Основание, по которому мы вообще пошли за этим листингом, — у
                 # КАЖДОГО решения стадии COLLECT, а не только у самой загрузки:
                 # «на каком основании мы туда пошли» — вопрос об обходе, и запись
                 # о пропущенных записях ленты принадлежит тому же обходу.
-                details=_robots_details(verdict),
+                details={**_robots_details(verdict), "skipped_by_reason": skipped},
             )
 
     async def _is_settled(self, session: AsyncSession, url_normalized: str) -> bool:
@@ -1364,7 +1677,7 @@ class Pipeline:
             source_id=task.source_id,
             url_normalized=url,
             url_raw=url_raw,
-            source_rules_version=_SOURCE_RULES_VERSION,
+            source_rules_version=source.parse_rules_version,
             details=_robots_details(verdict),
         )
 
@@ -1456,7 +1769,14 @@ async def record_task_death(
         source_id=dead.source_id,
         url_normalized=dead.url_normalized,
         url_raw=dead.url_raw,
-        source_rules_version=_SOURCE_RULES_VERSION,
+        # Версия правил читается ИЗ РЕЕСТРА той же сессией, в которой пишется
+        # запись, — и это единственное место, где `session` используется телом
+        # функции (раньше параметр только называл владельца транзакции). Смерть
+        # задачи по исчерпании попыток — итог серии одинаковых отказов, и
+        # вопрос «при какой версии правил это происходило» задают именно к ней.
+        # Источника может уже не быть (его удалили, пока задача умирала) —
+        # тогда `_RULES_VERSION_WITHOUT_SOURCE`, то есть честное «версии нет».
+        source_rules_version=await _source_rules_version(session, dead.source_id),
         details={
             "task_id": str(dead.id),
             "task_kind": dead.kind.value,
@@ -1647,6 +1967,64 @@ def _task_crawl_id(task: ClaimedTask) -> uuid.UUID | None:
         return None
 
 
+def _task_sitemap_depth(task: ClaimedTask) -> int:
+    """Глубина вложенности карты сайта из payload задачи — читается ЗАЩИТНО,
+    тем же приёмом и по той же причине, что `_task_crawl_id`.
+
+    Отсутствие ключа — НОЛЬ, а не ошибка: задачу обхода ставит планировщик, и
+    глубины у неё нет вовсе (она и есть нулевой уровень). Отрицательное или
+    не-целое значение (payload переживает выкатку и правится руками) тоже даёт
+    ноль: потолок глубины обязан работать от любого мусора в payload, а не
+    отключаться им. `bool` отсеивается отдельно — он подкласс `int`, и `True`
+    молча стал бы первым уровнем.
+    """
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw = payload.get("sitemap_depth")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return raw
+
+
+def _skipped_by_reason(skipped: dict[str, int], over_cap: int) -> dict[str, int]:
+    """Словарь причин пропуска ДЛЯ ОБОИХ ПОТРЕБИТЕЛЕЙ — журнала решений и
+    наблюдения за источником — из одного выражения.
+
+    Здесь и только здесь к причинам сборщика добавляется причина КОНВЕЙЕРА:
+    адреса, не ставшие задачами из-за потолка. Ключ общий со сборщиком
+    намеренно — «сколько ссылок листинга не стало задачами» читается одним
+    способом независимо от того, кто именно их отбросил.
+
+    Приведение ключей к `str` — не страховка от неизвестного: прогоном
+    проверено, что `json.dumps({SkipReason.NO_LINK: 1})` даёт `{"no_link": 1}`,
+    а `{SkipReason.NO_LINK: 1} == {"no_link": 1}` истинно (`StrEnum` —
+    подкласс `str`). Приведение стоит здесь ради читающего: по этим ключам
+    будут писать SQL-запросы к `JSONB`, и в коде должно быть видно, что в базу
+    уезжает ровно значение `SkipReason`, а не то, во что его превратит чужой
+    сериализатор.
+    """
+    merged = dict(skipped)
+    if over_cap:
+        merged[SkipReason.OVER_URL_CAP] = over_cap
+    return {str(reason): count for reason, count in merged.items()}
+
+
+async def _source_rules_version(session: AsyncSession, source_id: uuid.UUID | None) -> int:
+    """Версия правил разбора источника — ОДНИМ полем, а не всей строкой
+    реестра: путям отказа (упавшая задача, смерть задачи) нужна только она, а
+    строка целиком тянула бы за собой ORM-объект в транзакцию, где он никому не
+    нужен.
+
+    Источника может не быть вовсе — его удалили, пока задача ждала или умирала;
+    тогда `_RULES_VERSION_WITHOUT_SOURCE`, то есть честное «версии нет», а не
+    выдуманная единица.
+    """
+    if source_id is None:
+        return _RULES_VERSION_WITHOUT_SOURCE
+    found = await session.execute(select(Source.parse_rules_version).where(Source.id == source_id))
+    version = found.scalar_one_or_none()
+    return int(version) if version is not None else _RULES_VERSION_WITHOUT_SOURCE
+
+
 def _task_schedule_lag_s(task: ClaimedTask) -> float | None:
     """Отставание обхода от расписания — из payload, куда его положил
     планировщик (`ScheduledCrawl.overdue_s`, посчитанный ЧАСАМИ СЕРВЕРА).
@@ -1717,17 +2095,21 @@ class _CrawlCounters:
     def links_enqueued(self) -> int | None:
         return self.enqueued if self.found is not None else None
 
-    def count_entries(self, collected: CollectionResult) -> None:
+    def count_entries(self, collected: CollectionResult, skipped_by_reason: dict[str, int]) -> None:
         """Отметить, что список РАЗОБРАН: с этого момента ноль означает ноль.
 
-        `skipped` копируется словарём со СТРОКОВЫМИ ключами: значения
-        `SkipReason` — строки, но в колонку `jsonb` уезжает то, что осталось от
-        них после чужого сериализатора, а по этим ключам будут считаться
-        метрики. Приведение делается один раз и здесь, а не у каждого
-        потребителя.
+        `found` — число НАЙДЕННЫХ записей, а не взятых: остаток, отброшенный
+        потолком числа адресов, виден отдельно, ключом `over_url_cap` того же
+        словаря причин. Уменьшив здесь `found` на потолок, мы записали бы нашу
+        экономию в свойство источника — то есть источник, чья карта выросла,
+        выглядел бы источником, который перестал публиковать.
+
+        Словарь причин приходит ГОТОВЫМ и тем же объектом, который уехал в
+        журнал (`_skipped_by_reason`): второй потребитель обязан получить не
+        похожий словарь, а тот же самый.
         """
         self.found = len(collected.entries)
-        self.skipped = {str(reason): count for reason, count in collected.skipped.items()}
+        self.skipped = skipped_by_reason
 
 
 def _task_raw_item_id(task: ClaimedTask) -> uuid.UUID | None:

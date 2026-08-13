@@ -36,8 +36,6 @@ from pydantic import PostgresDsn
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from orion_aggregator import pipeline as pipeline_module
-from orion_aggregator import scheduler as scheduler_module
 from orion_aggregator import worker
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.source_state import SourceState, SourceType
@@ -110,6 +108,7 @@ async def make_source(session: AsyncSession) -> Callable[..., Awaitable[Source]]
         state: SourceState = SourceState.ACTIVE,
         next_crawl_at: datetime | None = None,
         crawl_interval_s: int = 3600,
+        parse_rules_version: int = 1,
     ) -> Source:
         number = next(counter)
         home = home_url if home_url is not None else f"https://source-{number}.example/"
@@ -119,6 +118,7 @@ async def make_source(session: AsyncSession) -> Callable[..., Awaitable[Source]]
             type=SourceType.FEED,
             entry_point_url=entry_point_url if entry_point_url is not None else f"{home}feed",
             crawl_interval_s=crawl_interval_s,
+            parse_rules_version=parse_rules_version,
             state=state,
             next_crawl_at=(
                 next_crawl_at
@@ -238,6 +238,7 @@ class _Decision:
     stage: str
     outcome: str
     reason: str
+    source_rules_version: int
 
 
 class _SchedulerProbe:
@@ -286,11 +287,19 @@ class _SchedulerProbe:
         """Записи ищутся по ИСХОДНОМУ адресу: тест называет точку входа так,
         как она стоит в реестре, а не так, как её видит дедупликация."""
         result = await self._session.execute(
-            sa.text("SELECT stage, outcome, reason FROM decision WHERE url_raw = :url"),
+            sa.text(
+                "SELECT stage, outcome, reason, source_rules_version "
+                "FROM decision WHERE url_raw = :url"
+            ),
             {"url": url_raw},
         )
         row = result.one()
-        return _Decision(stage=row.stage, outcome=row.outcome, reason=row.reason)
+        return _Decision(
+            stage=row.stage,
+            outcome=row.outcome,
+            reason=row.reason,
+            source_rules_version=row.source_rules_version,
+        )
 
 
 @pytest.fixture
@@ -673,14 +682,37 @@ async def test_the_production_worker_crawls_a_due_source_without_a_single_manual
     assert await db_probe.count_tasks(kind=TaskKind.COLLECT_LIST) == 1
 
 
-async def test_the_scheduler_and_the_pipeline_stamp_the_same_source_rules_version() -> None:
-    """Версия правил разбора источника записана в журнал ДВУМЯ модулями, и
-    копии две. Пока механизма правил разбора нет, обе равны 1 — но равенство
-    закрепляется прогоном, а не комментарием: раз копии две, разъедутся они
-    молча, и разъедутся в записях журнала, по которому считаются приёмочные
-    метрики. То же правило уже применено к порогу попыток и к формуле растущей
-    задержки, у которых копии живут в Python и в SQL."""
-    assert scheduler_module._SOURCE_RULES_VERSION == pipeline_module._SOURCE_RULES_VERSION
+async def test_the_scheduler_stamps_the_parse_rules_version_of_the_source(
+    session: AsyncSession,
+    scheduler: CrawlScheduler,
+    make_source: Callable[..., Awaitable[Source]],
+    db_probe: _SchedulerProbe,
+) -> None:
+    """Версию правил разбора называет СТРОКА РЕЕСТРА, а не константа модуля.
+
+    Раньше здесь стояла сверка двух констант — своей у планировщика и своей у
+    конвейера, — обе равнялись единице, и тест закреплял их равенство прогоном.
+    С задачи 10 копий нет вовсе: конвейер берёт версию у прочитанной строки
+    источника, планировщик — у того же оператора, который отобрал источник к
+    обходу (`SourceRepository.claim_due_for_crawl`). Сверять стало нечего, а
+    проверять есть что: подпись обязана быть версией ИСТОЧНИКА, иначе поломку
+    его правил снова будут искать в модели (Р3 этапа 0).
+
+    Семёрка, а не двойка: единица — умолчание колонки, и на ней тест был бы
+    зелен при полностью потерянной подписи."""
+    source = await make_source(
+        next_crawl_at=datetime.now(UTC) - timedelta(seconds=1), parse_rules_version=7
+    )
+    # Первый тик ставит задачу обхода; журнал планировщик ведёт только там, где
+    # постановка ПРОПУЩЕНА, — отсюда второй тик по тому же источнику.
+    await scheduler.schedule_due(session, now=datetime.now(UTC), limit=10)
+    await session.execute(
+        sa.update(Source).where(Source.id == source.id).values(next_crawl_at=datetime.now(UTC))
+    )
+    await scheduler.schedule_due(session, now=datetime.now(UTC), limit=10)
+
+    decision = await db_probe.single_decision_for(source.entry_point_url)
+    assert decision.source_rules_version == 7
 
 
 async def test_the_scheduler_tick_has_its_own_throttle_and_its_own_batch_size(

@@ -1,12 +1,17 @@
 """Фикстуры здоровья источника и базовой линии обхода.
 
 ЧТО ЗДЕСЬ ЗАВОДИТСЯ СВОЁ, А ЧТО БЕРЁТСЯ У КОНВЕЙЕРА. Маршруты HTTP, хранилище,
-загрузчик, слепок конфигурации, сам `Pipeline` и источник переиспользуются
-ИМПОРТОМ из `tests/pipeline/conftest.py` — тем же приёмом и по той же причине,
-что в `tests/worker/conftest.py`: две копии одного набора маршрутов разъедутся
-молча, и разъедутся именно тогда, когда фикстуру поправят в одном месте из двух.
+загрузчик, слепок конфигурации, сам `Pipeline`, источник и ПРОБА К БАЗЕ
+(`_DbProbe`/`db_probe`) переиспользуются ИМПОРТОМ из
+`tests/pipeline/conftest.py` — тем же приёмом и по той же причине, что в
+`tests/worker/conftest.py`: две копии одного набора маршрутов разъедутся молча,
+и разъедутся именно тогда, когда фикстуру поправят в одном месте из двух. Проба
+переехала туда же, как только у неё появился второй потребитель (сцены выбора
+сборщика сверяют наблюдение с журналом): смотрит она по-прежнему ТОЙ ЖЕ
+сессией, что и конвейер, — сессия тестов savepoint-изолирована и наружу ничего
+не коммитит, поэтому независимое соединение не увидело бы ни одной строки.
 
-СВОИМИ здесь остаются четыре вещи, и каждая вынужденная.
+СВОИМИ здесь остаются три вещи, и каждая вынужденная.
 
 1. **Ворота хоста выключены** (`default_host_interval_ms=0`). Круг выдаёт по
    ОДНОЙ задаче на хост (`DISTINCT ON (t.host)` в `_CLAIM_SQL`), а тесты
@@ -19,10 +24,7 @@
    понимаем наполовину, и хост, до которого не доходит соединение
    (`SOURCE_UNREACHABLE` рождается из `httpx.ConnectError`, а не из кода
    ответа, — маршрутом его не выразить).
-3. **Проба смотрит ТОЙ ЖЕ сессией**, что и конвейер, в отличие от пробы
-   воркера: сессия тестов savepoint-изолирована и наружу ничего не коммитит,
-   поэтому независимое соединение не увидело бы ни одной строки.
-4. **Обход ставится ПЛАНИРОВЩИКОМ** (`scheduler.CrawlScheduler`), а не своей
+3. **Обход ставится ПЛАНИРОВЩИКОМ** (`scheduler.CrawlScheduler`), а не своей
    вставкой в очередь: `crawl_id`, `overdue_s` и адрес точки входа кладёт в
    payload именно он, и вторая копия этого знания в фикстуре разъехалась бы с
    прод-путём молча — то есть наблюдение сверялось бы с самим тестом.
@@ -33,7 +35,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 import httpx
 import pytest
@@ -41,12 +42,14 @@ import pytest_asyncio
 import sqlalchemy as sa
 from pipeline.conftest import (  # noqa: F401 — общие фикстуры конвейера, а не их копия
     _CrashingBlobStore,
+    _DbProbe,
     _make_handler,
     _Route,
     _TrackingByteStream,
     advance_clock_to,
     blob_store,
     config_snapshot_id,
+    db_probe,
     downloader,
     drain,
     http_routes,
@@ -64,12 +67,7 @@ from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.health import CrawlObservation, SourceHealth
-from orion_aggregator.journal import (
-    DecisionJournal,
-    PipelineStage,
-    drop_decision_partitions_older_than,
-    ensure_decision_partition,
-)
+from orion_aggregator.journal import DecisionJournal, PipelineStage, ensure_decision_partition
 from orion_aggregator.models.source import Source
 from orion_aggregator.queue.postgres import PostgresTaskQueue
 from orion_aggregator.scheduler import CrawlScheduler, ScheduledCrawl
@@ -416,123 +414,13 @@ async def overdue_crawl(
     return await schedule_crawl(overdue_s=7200)
 
 
-# ---------------------------------------------------------------------------
-# Проба: та же сессия, что у конвейера (см. пункт 3 докстринга модуля).
-# ---------------------------------------------------------------------------
-
-
-_OBSERVATION_COLUMNS = (
-    "crawl_id, task_id, outcome, outcome_group, counts_as_failure, status_code, "
-    "content_size, content_sha256, elapsed_ms, links_found, links_skipped, "
-    "links_passed_gate, links_enqueued, schedule_lag_s, parse_rules_version, observed_at"
-)
-
-
-class _DbProbe:
-    """Прямые вопросы к базе — своим SQL, а не через модели и репозитории:
-    проба, спрашивающая тем же кодом, которым писали, совпала бы с ним и в
-    ошибке."""
-
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-
-    async def _scalar(self, sql: str, params: dict[str, Any] | None = None) -> Any:
-        result = await self._session.execute(sa.text(sql), params or {})
-        return result.scalar_one()
-
-    async def observations(self, source_id: uuid.UUID) -> list[Any]:
-        result = await self._session.execute(
-            sa.text(
-                f"SELECT {_OBSERVATION_COLUMNS} FROM source_observation "
-                "WHERE source_id = :source_id ORDER BY id"
-            ),
-            {"source_id": source_id},
-        )
-        return list(result.all())
-
-    async def single_observation(self, source_id: uuid.UUID) -> Any:
-        rows = await self.observations(source_id)
-        assert len(rows) == 1, f"наблюдений не одно, а {len(rows)}"
-        return rows[0]
-
-    async def count_observations(self, source_id: uuid.UUID) -> int:
-        return int(
-            await self._scalar(
-                "SELECT count(*) FROM source_observation WHERE source_id = :source_id",
-                {"source_id": source_id},
-            )
-        )
-
-    async def count_fetches(
-        self, *, source_id: uuid.UUID | None = None, crawl_id: uuid.UUID | None = None
-    ) -> int:
-        conditions: list[str] = []
-        params: dict[str, Any] = {}
-        if source_id is not None:
-            conditions.append("source_id = :source_id")
-            params["source_id"] = source_id
-        if crawl_id is not None:
-            conditions.append("crawl_id = :crawl_id")
-            params["crawl_id"] = crawl_id
-        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-        return int(await self._scalar(f'SELECT count(*) FROM "fetch"{where}', params))
-
-    async def count_accepted(self, *, crawl_id: uuid.UUID) -> int:
-        """Принятые публикации ОДНОГО обхода — через `fetch.crawl_id`, то есть
-        через ту самую связь, ради которой колонка и заведена."""
-        return int(
-            await self._scalar(
-                'SELECT count(*) FROM publication p JOIN "fetch" f ON f.id = p.fetch_id '
-                "WHERE f.crawl_id = :crawl_id AND p.outcome = 'accepted'",
-                {"crawl_id": crawl_id},
-            )
-        )
-
-    async def count_decisions(self, source_id: uuid.UUID) -> int:
-        return int(
-            await self._scalar(
-                "SELECT count(*) FROM decision WHERE source_id = :source_id",
-                {"source_id": source_id},
-            )
-        )
-
-    async def table_is_not_partitioned(self, name: str) -> bool:
-        """Обе половины сразу: таблица существует И она обычная (`relkind='r'`),
-        а не партиционированная (`'p'`). Проверка одного лишь отсутствия в
-        `pg_partitioned_table` была бы зелёной и для таблицы, которой нет."""
-        return bool(
-            await self._scalar(
-                "SELECT c.relkind = 'r' FROM pg_class c "
-                "WHERE c.relname = :name AND c.relnamespace = 'public'::regnamespace",
-                {"name": name},
-            )
-        )
-
-    async def run_decision_retention(self, *, months: int) -> tuple[str, ...]:
-        return await drop_decision_partitions_older_than(self._session, months)
-
-    async def month_shifted_by(self, months: int) -> Any:
-        """Первое число месяца, отстоящего от текущего на `months`, ПО ЧАСАМ
-        БАЗЫ. Календарных литералов в тестах нет намеренно: прибитый к дате
-        тест краснеет на исправном коде в следующем месяце."""
-        return await self._scalar(
-            "SELECT (date_trunc('month', now()) + make_interval(months => :n))::date",
-            {"n": months},
-        )
-
-
-@pytest.fixture
-def db_probe(session: AsyncSession) -> _DbProbe:
-    return _DbProbe(session)
-
-
 @pytest_asyncio.fixture
 async def aged_observations_and_decisions(
     session: AsyncSession,
     source: Source,  # noqa: F811
     health: SourceHealth,
     config_snapshot_id: int,  # noqa: F811
-    db_probe: _DbProbe,
+    db_probe: _DbProbe,  # noqa: F811
 ) -> None:
     """Наблюдения и решения ОДНОГО ВОЗРАСТА — старше горизонта ретенции
     журнала.
