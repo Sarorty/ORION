@@ -247,7 +247,7 @@ async def test_a_sitemap_served_as_application_gzip_reaches_the_collector(
     assert Outcome.ACCEPTED in outcomes
 
 
-async def test_the_same_body_with_the_same_header_is_not_an_article_for_a_page(
+async def test_the_same_body_with_the_same_header_is_refused_for_a_page(
     session: AsyncSession,
     pipeline: Pipeline,
     start_crawl: Callable[[Source], Awaitable[uuid.UUID]],
@@ -255,20 +255,34 @@ async def test_the_same_body_with_the_same_header_is_not_an_article_for_a_page(
 ) -> None:
     """Вторая половина того же предмета, и тело здесь ТО ЖЕ САМОЕ
     (`COMPRESSED_SITEMAP`) с тем же заголовком `application/gzip`. Различается
-    только роль адреса: у страницы названный сервером тип — положительное
-    определение «это не статья», терминальный исход и строка на полке.
+    только роль адреса: у страницы названный сервером тип решает, у листинга
+    не решает ничего.
 
-    Без этой сцены починка «приёмка перестала спрашивать про статью» была бы
+    Без этой сцены починка «приёмка перестала спрашивать про роль» была бы
     зелёной: архив уехал бы на полку как принятая статья, а `upsert` со своим
     `DO NOTHING` переписать её не может — адрес закрыт навсегда и молча.
+
+    ОТКАЗ ПРИ ЭТОМ БОЛЬШЕ НЕ ТЕРМИНАЛЬНЫЙ, и это правка финального ревью: тип
+    содержимого говорит о том, умеем ли МЫ прочитать тело, а не о том, чем тело
+    является, поэтому публикации он не создаёт и адрес не закрывает (разбор и
+    цена — `fetching/classify.py`, `_UNREADABLE_CONTENT_TYPES`; сцена на живом
+    конвейере — `test_gate_and_request_address.py::
+    test_a_bulletin_published_only_as_pdf_is_not_destroyed_by_its_content_type`).
     """
     await start_crawl(gz_page_feed_source)
     await drain(pipeline, session)
 
-    publication = await _publication(session, GZ_PAGE_URL)
-    assert publication is not None, "терминальный исход обязан оседать на полке"
-    assert publication.outcome == Outcome.NOT_AN_ARTICLE
-    assert publication.content_sha256 is None
+    assert await _publication(session, GZ_PAGE_URL) is None, (
+        "адрес закрыт публикацией по одному лишь заголовку типа содержимого"
+    )
+    decisions = [
+        d.outcome
+        for d in await _decisions(session, gz_page_feed_source)
+        if d.url_normalized == GZ_PAGE_URL and d.stage == "fetch"
+    ]
+    assert decisions and set(decisions) == {Outcome.TEXT_NOT_EXTRACTED}
+    await session.refresh(gz_page_feed_source)
+    assert gz_page_feed_source.consecutive_failures > 0, "отказ не виден здоровью источника"
 
 
 async def test_a_crawl_that_brought_no_links_is_a_zero_the_health_does_not_see(

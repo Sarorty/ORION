@@ -52,8 +52,8 @@ _SITEMAP_XML = (
 
 COMPRESSED_SITEMAP = gzip.compress(_SITEMAP_XML)
 """Карта сайта В ТОМ ВИДЕ, В КАКОМ ЕЁ ОТДАЁТ СЕРВЕР. Тело, тип которого
-РЕШАЕТ: `application/gzip` стоит в `_NOT_ARTICLE_CONTENT_TYPES`, то есть у
-страницы даёт терминальный `not_an_article`, а у листинга — не даёт ничего.
+РЕШАЕТ: `application/gzip` стоит в `_UNREADABLE_CONTENT_TYPES`, то есть у
+страницы даёт отказ `text_not_extracted`, а у листинга — не даёт ничего.
 Именно такого тела не было ни в одном вызове `fetch` без явного ожидания, и
 потому умолчание загрузчика ничем не проверялось."""
 
@@ -89,7 +89,7 @@ async def test_a_fetch_that_did_not_name_its_expectation_gets_the_page_question(
     """
     result = await gzip_downloader.fetch(_URL)
 
-    assert result.outcome is Outcome.NOT_AN_ARTICLE
+    assert result.outcome is Outcome.TEXT_NOT_EXTRACTED
     # Тело не принято приёмкой — значит и в хранилище копий не попало: строгий
     # вопрос обязан быть строгим до конца, а не только в исходе.
     assert result.blob is None

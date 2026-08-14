@@ -338,28 +338,30 @@ async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
     assert all(d.reason for d in fetch_decisions)
 
 
-async def test_a_terminal_not_material_outcome_reaches_the_shelf_under_its_own_name(
-    session, pipeline, http_routes, recorded_requests
+async def test_a_bulletin_published_only_as_pdf_is_not_destroyed_by_its_content_type(
+    session, pipeline, settings, http_routes, recorded_requests
 ):
-    """Вторая половина ответа 1, пункт 2: полка хранит МАТЕРИАЛ — а «материал
-    оказался не тем» это тоже решение о материале, а не неудача.
+    """БЮЛЛЕТЕНЬ В PDF НА ЖИВОМ КОНВЕЙЕРЕ: адрес остаётся открытым, отказ виден.
 
-    Единственный живой путь к ТЕРМИНАЛЬНОМУ, но не `accepted` исходу на этапе
-    0 — `NOT_AN_ARTICLE` по названному сервером типу содержимого
-    (`fetching/classify.py`, `_NOT_ARTICLE_CONTENT_TYPES`).
-    До этого теста ни один тест конвейера такой публикации не создавал: вся
-    ветка `not_material` проверялась ТОЛЬКО вручную вставленной через
-    репозиторий строкой, поэтому `Publication.outcome` можно было заменить на
-    жёсткий `ACCEPTED`, и набор оставался зелёным.
+    ЧТО ЗДЕСЬ БЫЛО. Сцена та же, а утверждения — обратные: она проверяла, что
+    ответ `application/pdf` кладёт на полку публикацию с `not_an_article`, и
+    что второй обход к адресу уже не идёт. Финальное ревью нашло цену этой
+    конструкции в корпусе второго приёмочного прогона: источник IC3 (ФБР) —
+    пять бюллетеней ФБР/CISA, публикуемых ТОЛЬКО в PDF, и все пять уничтожены
+    молча. Адрес закрыт навсегда (`upsert` умеет только `DO NOTHING`), тело не
+    сохранено (на полку кладётся только `ACCEPTED`), счётчик неудач ОБНУЛЁН
+    (группа «материал оказался не тем» не считается неудачей), метрика
+    обобщённых исходов молчит (исход назван). Сто процентов выпуска источника
+    уничтожено, и ни один сигнал не загорелся.
 
-    Цена этой подмены — максимальная по правилу `fetching/classify.py`:
-    двоичный файл уезжает на полку как ПРИНЯТАЯ статья, а `_is_settled`
-    закрывает адрес навсегда (`upsert` умеет только `DO NOTHING`) — снаружи
-    такая строка неотличима от взятого материала. Обратная мутация (создавать
-    публикацию только на `ACCEPTED`) стоит дешевле, но противоположна:
-    `not_material` не оседает нигде, и адрес перекачивается на каждом обходе
-    вечно. Оба направления сторожит один тест, потому что оба живут в одном
-    условии.
+    ЧТО ПРОВЕРЯЕТСЯ ТЕПЕРЬ — три свойства отказа, а не одно имя:
+    публикации нет (адрес откроется этапу 2 или 5), счётчик неудач источника
+    растёт (отказ виден), задача повторяется и на СЛЕДУЮЩИЙ обход адрес
+    запрашивается снова.
+
+    ЦЕНА НАЗВАНА ПРЯМО И ПРОВЕРЯЕТСЯ ЗДЕСЬ ЖЕ: отказ обратимый, значит задача
+    уходит в повтор, и попытки жгутся каждый обход. Это дешёвое направление
+    ошибки, но не бесплатное — ровно как у `page_not_found` и `address_moved`.
     """
     article = "https://a.example/report.pdf"
     http_routes["https://a.example/pdf-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
@@ -368,20 +370,121 @@ async def test_a_terminal_not_material_outcome_reaches_the_shelf_under_its_own_n
 
     await _crawl(pipeline, session, source)
 
-    publication = await _publication(session, article)
-    assert publication is not None, "терминальный исход обязан оседать на полке"
-    assert publication.outcome == Outcome.NOT_AN_ARTICLE
-    # Тело не принято приёмкой и в хранилище не попадало — но строка на полке
-    # всё равно есть: она хранит РЕШЕНИЕ, а не содержимое.
-    assert publication.content_sha256 is None
-    assert [f.outcome for f in await _fetches(session, article)] == [Outcome.NOT_AN_ARTICLE]
+    assert await _publication(session, article) is None, (
+        "адрес закрыт публикацией по одному лишь заголовку типа содержимого"
+    )
+    assert [f.outcome for f in await _fetches(session, article)] == [
+        Outcome.TEXT_NOT_EXTRACTED
+    ] * settings.task_max_attempts
+    await session.refresh(source)
+    assert source.consecutive_failures > 0, "отказ не виден здоровью источника"
 
-    # И этот исход терминален по-настоящему: второй обход не идёт в сеть.
+    # Адрес не закрыт: следующий обход снова идёт в сеть, и ворота его не
+    # объявляют ни дублем, ни разобранным.
     requested_once = _requested(recorded_requests, article)
     await _crawl(pipeline, session, source)
-    assert _requested(recorded_requests, article) == requested_once
+    assert _requested(recorded_requests, article) > requested_once
     gate = [d for d in await _decisions(session, article) if d.stage == "gate"]
-    assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
+    assert [d.outcome for d in gate] == [], "ворота объявили адрес разобранным"
+
+
+async def test_a_textless_stub_never_becomes_a_publication(
+    session, pipeline, settings, http_routes
+):
+    """ЗАГЛУШКА БЕЗ ТЕКСТА НА ЖИВОМ КОНВЕЙЕРЕ — последняя ложная приёмка
+    приёмочного прогона этапа 1.
+
+    Тело настоящее, с полки: 212 байт Incapsula (`<meta name="robots">`, один
+    `<script src>`, пустой `<body>`), пришедшие кодом 200 с типом `text/html`
+    по адресу статьи Cato Networks. Ни подписи, ни маркера, ни тега обновления;
+    байтовый порог пустоты она перешагивает втрое. На полку легла публикация с
+    суммой заглушки, и адрес закрылся навсегда.
+
+    Юнит-сцена стоит в `tests/fetching/test_classify.py`; здесь проверяется то,
+    чего юнит проверить не может: что на прод-пути по такому телу НЕ создаётся
+    строка публикации и что здоровье источника видит неудачу."""
+    article = "https://a.example/blog/incapsula/"
+    http_routes["https://a.example/stub-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
+    http_routes[article] = _Route(200, _HTML, body=_load_fixture("incapsula_textless_stub.html"))
+    source = await _feed_source(session, "stub", "https://a.example/stub-feed/")
+
+    await _crawl(pipeline, session, source)
+
+    url = "https://a.example/blog/incapsula"
+    assert await _publication(session, url) is None, "заглушка легла на полку как статья"
+    assert [f.outcome for f in await _fetches(session, url)] == [
+        Outcome.TEXT_NOT_EXTRACTED
+    ] * settings.task_max_attempts
+    await session.refresh(source)
+    assert source.consecutive_failures > 0, "отказ не виден здоровью источника"
+
+
+async def test_a_textless_stub_at_a_sitemap_entry_point_is_refused_by_the_collector(
+    session, pipeline, http_routes, db_probe
+):
+    """ВТОРАЯ ПОЛОВИНА ПАРЫ, и ответ на неё даёт СБОРЩИК, а не приёмка.
+
+    Приёмка не спрашивает у листинга «есть ли тут текст»: у него пустое тело
+    бывает законным (пустая карта сайта — это «сегодня не публиковали»), и
+    отказ по ней объявил бы неудачей тихий день источника. Проверяется, что
+    из-за этого дыры не возникло: та же заглушка на точке входа карты сайта
+    получает НАЗВАННЫЙ отказ разбора — корень документа не `urlset`.
+
+    Сцена именно на карте сайта, а не на ленте, и это не случайный выбор: у
+    ленты сборщик такого отказа не даёт — см. названную границу в следующей
+    сцене этого файла."""
+    entry = "https://a.example/sitemap-stub.xml"
+    http_routes[entry] = _Route(200, _HTML, body=_load_fixture("incapsula_textless_stub.html"))
+    source = Source(
+        name="sitemap-stub",
+        home_url="https://a.example/sitemap-stub/",
+        type=SourceType.SITEMAP,
+        entry_point_url=entry,
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(source)
+    await session.flush()
+
+    await _crawl(pipeline, session, source)
+
+    collect = [d for d in await _decisions(session, entry) if d.stage == "collect"]
+    assert Outcome.SOURCE_RULES_FAILED in {d.outcome for d in collect}, (
+        "заглушка на точке входа карты сайта прошла как законный пустой листинг"
+    )
+    await session.refresh(source)
+    assert source.consecutive_failures > 0
+    assert all(o.counts_as_failure for o in await db_probe.observations(source.id))
+
+
+async def test_a_textless_stub_at_a_feed_entry_point_is_a_named_blind_spot(
+    session, pipeline, http_routes
+):
+    """НАЗВАННАЯ ГРАНИЦА, а не проверка починки: у ЛЕНТЫ та же заглушка
+    проходит как законный пустой листинг.
+
+    `feedparser` на чужой разметке не падает и не жалуется — он возвращает ноль
+    записей, а ноль записей есть законное «сегодня не публиковали». Отличить
+    одно от другого может только разбор (`parsed.version` пуст у тела, которое
+    лентой не является), то есть СБОРЩИК, у которого разбор есть; приёмка,
+    располагающая одной лишь длиной текста, отличить их не может, не объявив
+    заодно неудачей пустую карту сайта.
+
+    Сцена зафиксирована, чтобы слепота была видна и была подписана: когда её
+    закроют в `collectors/feed.py`, упадёт этот тест, а не прод."""
+    entry = "https://a.example/feed-stub/"
+    http_routes[entry] = _Route(200, _ATOM, body=_load_fixture("incapsula_textless_stub.html"))
+    source = await _feed_source(session, "feed-stub", entry)
+
+    await _crawl(pipeline, session, source)
+
+    collect = [
+        d for d in await _decisions(session, "https://a.example/feed-stub") if d.stage == "collect"
+    ]
+    assert [d.outcome for d in collect] == [Outcome.ACCEPTED], (
+        "слепота ленты закрыта — обнови докстринг и перенеси сцену в починки"
+    )
+    await session.refresh(source)
+    assert source.consecutive_failures == 0, "сцена потеряла предмет: отказ уже виден"
 
 
 async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(

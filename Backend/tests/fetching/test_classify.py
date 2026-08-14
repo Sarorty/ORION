@@ -4,25 +4,49 @@
 Направление ошибки, по которому калиброваны эти тесты (ревью round 5):
 терминальны только группы 1 (`TAKEN`) и 2 (`NOT_MATERIAL`) —
 `pipeline._is_settled` закрывает адрес навсегда, как только по нему есть
-публикация с таким исходом. Значит ложный `ACCEPTED`/`NOT_AN_ARTICLE` —
-молчаливая безвозвратная потеря, а ложный исход групп 3-4 — видимый отказ,
+публикация с таким исходом. Значит ложная приёмка — молчаливая безвозвратная
+потеря, а ложный исход групп 3-4 — видимый отказ,
 который повторяется на следующем обходе и светится в здоровье источника.
 Поэтому «при сомнении — видимый отказ», и тесты проверяют именно это
-смещение, а не круглые значения порогов."""
+смещение, а не круглые значения порогов.
+
+ПОСЛЕ ФИНАЛЬНОГО РЕВЬЮ ТЕРМИНАЛЬНЫЙ ИСХОД ЗДЕСЬ ОСТАЛСЯ ОДИН — `ACCEPTED`.
+Отказ по заголовку `Content-Type` выносил `NOT_AN_ARTICLE` группы 2 и на
+приёмочном прогоне уничтожил весь выпуск источника IC3 (пять бюллетеней
+ФБР/CISA в PDF): адрес закрыт навсегда, тело не сохранено, счётчик неудач
+обнулён, метрика молчит. Поэтому утверждения о маршрутизации
+(`closes_the_address`, `health_effect`, `GENERIC_OUTCOMES`) стоят прямо в
+юнит-тестах приёмки, а не только в `tests/domain/`: одно имя исхода не
+говорит, что этот исход делает с адресом."""
 
 import gzip
 from pathlib import Path
 
+import lxml.etree
 import pytest
 
-from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.domain.outcomes import GENERIC_OUTCOMES, Outcome, closes_the_address
 from orion_aggregator.fetching import classify as classify_module
 from orion_aggregator.fetching.classify import BodyExpectation, classify_body
+from orion_aggregator.health import health_effect
 
 _HTML = {"content-type": "text/html; charset=utf-8"}
 _FEED = {"content-type": "application/atom+xml; charset=utf-8"}
 _TEXT = {"content-type": "text/plain; charset=utf-8"}
 _JSON = {"content-type": "application/json"}
+
+_INCAPSULA_HEADERS = {
+    "x-iinfo": "51-28322932-0 0NNN RT(1786662523584 36) q(0 -1 -1 -1) r(0 -1) B10(4,314,0) U18",
+    "connection": "close",
+    "content-type": "text/html",
+    "cache-control": "no-cache, no-store",
+    "content-length": "212",
+    "strict-transport-security": "max-age=31536000",
+}
+"""Заголовки ДОСЛОВНО из строки `fetch` приёмочного прогона этапа 1 — ответ,
+которым Incapsula отдала заглушку вместо статьи Cato Networks. Кода 403 в них
+нет, маркера защиты нет, тип обычный `text/html`: по заголовкам этот ответ от
+статьи не отличается ничем."""
 
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
 
@@ -33,6 +57,21 @@ def _html(body: str) -> bytes:
 
 def _load_fixture(name: str) -> bytes:
     return (_FIXTURES_DIR / name).read_bytes()
+
+
+def _visible_text_length_with(tree: lxml.etree._Element, non_text_tags: frozenset[str]) -> int:
+    """Та же величина, посчитанная с ДРУГИМ набором вычитаемых тегов.
+
+    Подмена ручная и точечная (`try/finally`), потому что величина нужна не
+    вместо производственной, а РЯДОМ с ней — в одном утверждении: «сегодня 80,
+    без вычитания стилей было бы 1361». Через `monkeypatch` то же самое
+    потребовало бы двух проходов теста ради одного сравнения."""
+    saved = classify_module._NON_TEXT_TAGS
+    classify_module._NON_TEXT_TAGS = non_text_tags
+    try:
+        return classify_module._visible_text_length(tree)
+    finally:
+        classify_module._NON_TEXT_TAGS = saved
 
 
 def _html_page(title: str | None = None, heading: str | None = None, paragraphs: int = 1) -> bytes:
@@ -329,9 +368,21 @@ def test_checking_your_browser_title_between_two_double_colons_is_bot_protection
     assert classify_body(503, _HTML, body) is Outcome.BOT_PROTECTION
 
 
-def test_non_html_content_type_is_not_an_article() -> None:
+def test_a_named_unreadable_content_type_is_a_visible_reversible_refusal() -> None:
+    """Тип назван, и текстом мы его не прочитаем — исход `TEXT_NOT_EXTRACTED`.
+
+    ЗДЕСЬ СТОЯЛ `NOT_AN_ARTICLE`, И ОН ЗАКРЫВАЛ АДРЕС НАВСЕГДА. Проверяется не
+    одно имя исхода, а все три его свойства сразу: адрес не закрыт (публикации
+    нет, этап 2 или 5 вернётся), счётчик неудач растёт (отказ виден), исход
+    назван (бюджет метрики «мы не умеем назвать» не тратится). Утверждения о
+    маршрутизации стоят здесь, а не только в `tests/domain/`: имя исхода без
+    них ничего не значит — именно так `not_an_article` и выглядел безобидным."""
     headers = {"content-type": "image/png"}
-    assert classify_body(200, headers, b"\x89PNG\r\n\x1a\n...") is Outcome.NOT_AN_ARTICLE
+    outcome = classify_body(200, headers, b"\x89PNG\r\n\x1a\n...")
+    assert outcome is Outcome.TEXT_NOT_EXTRACTED
+    assert not closes_the_address(outcome), "адрес закрыт навсегда по одному заголовку"
+    assert health_effect(outcome).counts_as_failure, "отказ не виден здоровью источника"
+    assert outcome not in GENERIC_OUTCOMES, "названный отказ тратит бюджет обобщённых"
 
 
 def test_text_plain_body_is_accepted_and_left_to_stage_two_to_classify() -> None:
@@ -546,12 +597,128 @@ def test_unrecognized_named_content_type_is_unknown_failure() -> None:
     assert classify_body(200, headers, b"SQLite format 3\x00" * 8) is Outcome.UNKNOWN_FAILURE
 
 
-def test_named_non_article_content_types_stay_not_an_article() -> None:
-    """Обратная сторона того же разделения: тип назван И заведомо не
-    статья — это настоящее определение, `NOT_AN_ARTICLE` остаётся."""
-    for content_type in ("image/png", "video/mp4", "application/pdf", "application/zip"):
-        headers = {"content-type": content_type}
-        assert classify_body(200, headers, b"\x00\x01\x02\x03" * 40) is Outcome.NOT_AN_ARTICLE
+_UNREADABLE_TYPES_NAMED_ONE_BY_ONE: tuple[str, ...] = (
+    "image/png",
+    "video/mp4",
+    "audio/mpeg",
+    "font/woff2",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-tar",
+    "application/x-7z-compressed",
+    "application/x-rar-compressed",
+)
+"""ПО ОДНОМУ ПРЕДСТАВИТЕЛЮ НА КАЖДУЮ СТРОКУ `_UNREADABLE_CONTENT_TYPES`, и
+перечислены они ЛИТЕРАЛАМИ, а не взяты из самой таблицы. Перебор по таблице
+модуля выглядел бы полнее и не сторожил бы ничего: удали из неё строку — и
+цикл просто перестанет её проверять, оставшись зелёным. Ровно так четыре
+мутации таблиц типов (`audio/`, `font/`, `x-tar`, `x-7z`, `x-rar`) прошли всю
+сюиту из 1086 тестов незамеченными.
+
+Пять строк из десяти до финального ревью не упоминались в дереве тестов ни
+разу — счёт `git grep -c` по `tests` на `9aa20a6`: `audio/` 0, `font/` 0,
+`x-tar` 0, `x-7z` 0, `x-rar` 0."""
+
+
+@pytest.mark.parametrize("content_type", _UNREADABLE_TYPES_NAMED_ONE_BY_ONE)
+def test_every_named_unreadable_type_refuses_a_page_and_reaches_the_collector(
+    content_type: str,
+) -> None:
+    """ТОТАЛЬНОСТЬ ТАБЛИЦЫ `_UNREADABLE_CONTENT_TYPES` — каждая её строка
+    проверена обеими половинами пары.
+
+    У СТРАНИЦЫ тип решает: текста из такого тела не извлечь, исход
+    `TEXT_NOT_EXTRACTED`. У ЛИСТИНГА не решает ничего: чем является его тело,
+    знает сборщик, у которого для этого есть разбор, а не заголовок, — и
+    `application/gzip` тут не экзотика, а штатная форма карты сайта.
+
+    Проверять только страницу было бы мало: приёмка, у которой вопрос о роли
+    пропал вовсе, зеленела бы на половине сцен."""
+    headers = {"content-type": content_type}
+    body = b"\x00\x01\x02\x03" * 40
+    assert classify_body(200, headers, body, BodyExpectation.ARTICLE) is (
+        Outcome.TEXT_NOT_EXTRACTED
+    )
+    assert classify_body(200, headers, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
+
+
+_TYPES_WITH_MARKUP_NAMED_ONE_BY_ONE: tuple[str, ...] = (
+    # `_HTML_CONTENT_TYPES`
+    "text/html",
+    "application/xhtml+xml",
+    # `_FEED_CONTENT_TYPES`
+    "application/atom+xml",
+    "application/rss+xml",
+    "application/xml",
+    "text/xml",
+    "application/json",
+)
+"""ВСЕ строки `_HTML_CONTENT_TYPES` и `_FEED_CONTENT_TYPES`, перечисленные
+литералами по той же причине, что и таблица выше.
+
+Что покупает каждая строка — не «разбор ради разбора», а ЗРЕНИЕ: тип, выпавший
+из этих таблиц, становится «незнакомым», тело не отдаётся lxml, подписи
+пустые, и заглушка перестаёт узнаваться.
+
+ПРОВЕРЯЛСЯ ЧАЩЕ ВСЕГО ТИП, КОТОРЫМ НЕ ПОЛЬЗУЕТСЯ НИКТО. Замер по разведке 72
+источников (`docs/разведка-источников.json`, тип ТОЧКИ ВХОДА): `rss+xml` — 27
+источников, `text/xml` — 12, `application/xml` — 9, `application/json` — 9,
+`text/html` — 5, а `application/atom+xml` — НИ ОДНОГО. Тот же счёт по корпусу
+второго приёмочного прогона совпадает: `rss+xml` 26, `text/html` 16,
+`text/xml` 12, `application/xml` 9, `application/json` 9, `atom+xml` 0.
+Счёт упоминаний в дереве тестов был обратным: `atom+xml` — 18, `application/
+xml` — 7, `application/json` — 3, а `rss+xml` и `text/xml` — 0 и 0. То есть
+39 источников из 72 объявляют точку входа типом, не проверявшимся ни разу,
+зато тип, которым не пользуется ни один источник, проверялся чаще всех.
+
+`application/xhtml+xml` не встречается ни в разведке, ни в корпусе, и здесь он
+не по частоте, а по тотальности: строка стоит в таблице, значит выпасть из неё
+молча не должна. В дереве тестов он тоже не упоминался ни разу."""
+
+
+@pytest.mark.parametrize("content_type", _TYPES_WITH_MARKUP_NAMED_ONE_BY_ONE)
+def test_a_stub_is_recognised_under_every_type_that_carries_markup(content_type: str) -> None:
+    """ТОТАЛЬНОСТЬ ТАБЛИЦ РАЗМЕТКИ, и сторожит она не разбор, а РАСПОЗНАВАНИЕ
+    ЗАГЛУШКИ — обеими половинами пары.
+
+    Выпадение строки не ломает обход: тип, ставший незнакомым, у листинга даёт
+    `accepted`. Ломается другое, и это дороже: интерстишиал на точке входа
+    становится ЗАКОННЫМ ПУСТЫМ ЛИСТИНГОМ — счётчик неудач источника
+    обнуляется, `last_accepted_at` двигается, мёртвый источник выглядит живым.
+    У страницы тот же выпавший тип даёт `unknown_failure` — видимый отказ, но
+    он бьёт по метрике обобщённых исходов с порогом ≤ 0,01.
+
+    Обе половины проверяются одним утверждением каждая, потому что и портятся
+    они одновременно, а зеленела бы любая проверка поодиночке."""
+    stub = _html_page("Just a moment...", paragraphs=4)
+    headers = {"content-type": content_type}
+    assert classify_body(200, headers, stub, BodyExpectation.ARTICLE) is Outcome.BOT_PROTECTION
+    assert classify_body(200, headers, stub, BodyExpectation.LISTING) is Outcome.BOT_PROTECTION
+
+
+@pytest.mark.parametrize("content_type", _TYPES_WITH_MARKUP_NAMED_ONE_BY_ONE)
+def test_a_real_body_under_every_type_that_carries_markup_is_still_accepted(
+    content_type: str,
+) -> None:
+    """Контроль невакуумности к сцене выше: строгость таблиц не покупается
+    отказом настоящему телу. Тот же набор типов, тело без единого маркера —
+    принимается обеими ролями."""
+    body = _html_page("Разбор атаки на цепочку поставок", paragraphs=4)
+    headers = {"content-type": content_type}
+    assert classify_body(200, headers, body, BodyExpectation.ARTICLE) is Outcome.ACCEPTED
+    assert classify_body(200, headers, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
+
+
+@pytest.mark.parametrize("status_code", [401, 402, 403])
+def test_every_status_of_the_access_denied_branch_is_a_paywall(status_code: int) -> None:
+    """Ветка «доступ закрыт» названа тремя кодами, и каждый проверен отдельно.
+    Мутация `(401, 402, 403)` -> `(401, 403)` прошла всю сюиту: 402 не
+    упоминался ни одним тестом, а выпав из ветки, он становится `не-2xx` и
+    уезжает в `source_unreachable` — то есть «нас не пускают» записывается как
+    «источник недоступен», и лестница деградации этапа 8 читает чужой сигнал."""
+    body = _html_page("Только для подписчиков", paragraphs=4)
+    assert classify_body(status_code, _HTML, body) is Outcome.PAYWALL
 
 
 # --- Ревью round 5, п.2: маркеры защиты ищутся в <title> И <h1> ---
@@ -851,7 +1018,7 @@ def test_bodies_without_markup_are_never_handed_to_the_parser(
     text_body = "Обычный текст без разметки, достаточно длинный для приёмки.".encode() * 2
     assert classify_body(200, _TEXT, text_body) is Outcome.ACCEPTED
     assert classify_body(200, {"content-type": "image/png"}, b"\x89PNG" * 40) is (
-        Outcome.NOT_AN_ARTICLE
+        Outcome.TEXT_NOT_EXTRACTED
     )
     assert classify_body(200, {}, text_body) is Outcome.UNKNOWN_FAILURE
     cf_headers = {"content-type": "text/plain", "cf-mitigated": "challenge"}
@@ -899,33 +1066,97 @@ def test_a_page_that_only_refreshes_itself_is_not_a_moved_address() -> None:
     страницы, а не переезд: называть её переездом значило бы называть адрес,
     которого нет, и постановка задачи по нему пришлась бы на себя саму.
 
-    Исход остаётся `ACCEPTED`, и это НЕ одобрение такого тела, а честная
-    граница правки: страница без видимого текста — отдельный класс, который
-    разбор прогона отдельно и рассматривал (порог `_MIN_BODY_BYTES` отвечает за
-    9 случаев из 154 и работает как написан). Этой починке принадлежит ровно
-    редирект разметкой."""
+    ИСХОД ЗДЕСЬ БЫЛ `ACCEPTED` И ОСТАВЛЕН ЧЕСТНОЙ ГРАНИЦЕЙ ПРЕДЫДУЩЕЙ ПРАВКИ:
+    «страница без видимого текста — отдельный класс, этой починке не
+    принадлежит». Класс закрыт финальным ревью, и тело, у которого читать
+    нечего, теперь получает `TEXT_NOT_EXTRACTED` вне зависимости от того, есть
+    ли на нём тег обновления. Предмет этой сцены от того не изменился и
+    проверяется по-прежнему: исход НЕ `ADDRESS_MOVED` — адрес, которого нет,
+    так и не назван."""
     body = _html('<html><head><meta http-equiv="refresh" content="30"></head><body></body></html>')
+    outcome = classify_body(200, _HTML, body)
+    assert outcome is not Outcome.ADDRESS_MOVED
+    assert outcome is Outcome.TEXT_NOT_EXTRACTED
+
+
+def test_a_page_that_only_refreshes_itself_but_has_text_is_still_accepted() -> None:
+    """Та же сцена с текстом на странице: тег обновления без адреса не отменяет
+    приёмку сам по себе. Без этой половины утверждение выше читалось бы как
+    «тег обновления без адреса — отказ», а отказ там даёт пустота, а не тег."""
+    body = _html(
+        '<html><head><title>Сводка</title><meta http-equiv="refresh" content="30"></head>'
+        "<body><h1>Сводка инцидентов</h1><p>Разбор инцидента: как операторы "
+        "вредоносного программного обеспечения маскируют управляющий трафик "
+        "под обычные ответы веб-сервера.</p></body></html>"
+    )
     assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
 
 
-def test_a_markup_redirect_that_carries_a_script_is_still_a_moved_address() -> None:
-    """СТОРОЖ НА ВЫЧИТАНИЕ `script`/`style`, которого не было: ревью показало
-    мутацией, что вычитание можно снять целиком и вся сюита останется зелёной.
+def test_the_subtraction_of_script_and_style_is_measured_on_a_real_body() -> None:
+    """САМА ВЕЛИЧИНА, НА НАСТОЯЩЕМ ТЕЛЕ С ПОЛКИ, и обе половины вычитания сразу.
 
-    Класс, ради которого оно нужно, — заглушка-редирект СО СКРИПТОМ: тег
-    обновления плюс `location.href` в теге `<script>`. Без вычитания «видимым
-    текстом» становится текст скрипта, порог не срабатывает, и заглушка уходит
-    в терминальный `ACCEPTED` — то есть адрес закрывается навсегда телом,
-    которое ни одного слова материала не содержит."""
-    script = (
-        "window.setTimeout(function(){window.location.href='/new-place';},0);"
-        "var payload={campaign:'redirect',ts:1786638726,attempts:0,retry:true};" * 4
-    )
+    Прежний сторож назывался «вычитание `script`/`style`», а сторожил одну
+    половину: подстрока `<style` не встречалась во всём этом файле ни разу, и
+    мутация `_NON_TEXT_TAGS` -> `frozenset({"script"})` оставляла всю сюиту
+    зелёной (1086 passed). Отсюда сторож на саму величину: он падает от снятия
+    ЛЮБОЙ из двух строк, потому что число меняется от каждой.
+
+    Тело — заглушка Cyble с полки приёмочного прогона, 12 136 байт. Числа не
+    круглые и взяты замером: 80 символов видимого текста в производственном
+    виде, 1361 без вычитания стилей, 5201 без вычитания скриптов. Оба
+    промаха перелетают И порог редиректа разметкой (200), И порог пустоты
+    (ноль), то есть обе половины покупают вердикт, а не аккуратность.
+
+    ЦЕНА КАЖДОЙ ПОЛОВИНЫ ПРОВЕРЯЕТСЯ, А НЕ ПЕРЕСКАЗЫВАЕТСЯ: два числа из
+    докстринга снимаются здесь же подменой таблицы. Первого утверждения
+    достаточно, чтобы упасть от снятия любой из двух строк, — остальные
+    существуют затем, чтобы написанное в докстринге было прогнано, а не
+    заявлено."""
+    body = _load_fixture("cyble_one_moment_interstitial.html")
+    assert len(body) == 12136
+    tree = classify_module._parse_html(body, classify_module._body_encoding(_HTML, body))
+    assert tree is not None
+
+    assert classify_module._visible_text_length(tree) == 80
+
+    without_style = _visible_text_length_with(tree, frozenset({"script"}))
+    without_script = _visible_text_length_with(tree, frozenset({"style"}))
+    assert (without_style, without_script) == (1361, 5201)
+    assert without_style > classify_module._MARKUP_REDIRECT_MAX_TEXT_CHARS
+    assert without_script > classify_module._MARKUP_REDIRECT_MAX_TEXT_CHARS
+
+
+@pytest.mark.parametrize(
+    ("tag", "filler"),
+    [
+        ("script", "window.location.href='/new-place';var attempt={n:0,retry:true};"),
+        ("style", ".interstitial{display:block;margin:0 auto;padding:24px;color:#333}"),
+    ],
+)
+def test_a_markup_redirect_that_carries_a_non_text_block_is_still_a_moved_address(
+    tag: str, filler: str
+) -> None:
+    """ВЕРДИКТ, ПО ОДНОЙ СЦЕНЕ НА КАЖДУЮ ПОЛОВИНУ вычитания.
+
+    Класс, ради которого вычитание нужно, — заглушка-редирект с невидимым
+    блоком внутри: тег обновления плюс `location.href` в `<script>` либо
+    оформление заглушки в `<style>`. Без вычитания «видимым текстом»
+    становится содержимое блока, порог не срабатывает, и заглушка уходит в
+    терминальный `ACCEPTED` — адрес закрывается навсегда телом, которое ни
+    одного слова материала не содержит.
+
+    Настоящего тела ИМЕННО ЭТОГО вида на полке нет, и сцена этого не
+    скрывает: заглушки-редиректы прогона (Arctic Wolf, 122 байта) состоят из
+    одного тега. Настоящим измерением подкреплён РАЗМЕР блока — см. сцену
+    выше, где та же величина снята с тела Cyble."""
+    block = filler * 8
     body = _html(
         '<html><head><meta http-equiv="refresh" content="0;url=/new-place">'
-        f"<script>{script}</script></head><body></body></html>"
+        f"<{tag}>{block}</{tag}></head><body></body></html>"
     )
-    assert len(script) > 400, "скрипт короче порога — мутация вычитания не будет видна"
+    assert len(block) > classify_module._MARKUP_REDIRECT_MAX_TEXT_CHARS * 2, (
+        "блок короче порога — мутация вычитания не будет видна"
+    )
     assert classify_body(200, _HTML, body) is Outcome.ADDRESS_MOVED
 
 
@@ -1371,12 +1602,12 @@ def test_a_compressed_listing_is_not_refused_by_the_type_the_server_named() -> N
     """ОБЕ ПОЛОВИНЫ ОДНОГО ПРЕДМЕТА в одном утверждении: одно и то же тело с
     одним и тем же заголовком принимается как ЛИСТИНГ и отвергается как
     СТРАНИЦА. Проверка одной половины зеленела бы на приёмке, у которой вопрос
-    «а статья ли это?» пропал вовсе, — то есть на архиве, уехавшем на полку
-    принятой статьёй (самое дорогое направление ошибки: `upsert` умеет только
+    о роли пропал вовсе, — то есть на архиве, уехавшем на полку принятой
+    статьёй (самое дорогое направление ошибки: `upsert` умеет только
     `DO NOTHING`, адрес закрыт навсегда)."""
     body = _compressed_sitemap()
     assert classify_body(200, _GZIP, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
-    assert classify_body(200, _GZIP, body, BodyExpectation.ARTICLE) is Outcome.NOT_AN_ARTICLE
+    assert classify_body(200, _GZIP, body, BodyExpectation.ARTICLE) is Outcome.TEXT_NOT_EXTRACTED
 
 
 def test_the_default_expectation_is_the_stricter_question() -> None:
@@ -1384,7 +1615,7 @@ def test_the_default_expectation_is_the_stricter_question() -> None:
     давать более строгий вопрос: листингу лишний отказ стоит видимого исхода на
     один обход, а странице лишняя снисходительность — двоичного файла на полке
     навсегда."""
-    assert classify_body(200, _GZIP, _compressed_sitemap()) is Outcome.NOT_AN_ARTICLE
+    assert classify_body(200, _GZIP, _compressed_sitemap()) is Outcome.TEXT_NOT_EXTRACTED
 
 
 def test_a_listing_whose_type_the_server_did_not_name_reaches_the_collector() -> None:
@@ -1428,3 +1659,86 @@ def test_a_real_feed_is_accepted_by_both_questions() -> None:
     body = _load_fixture("unit42_feed.xml")
     assert classify_body(200, _FEED, body, BodyExpectation.LISTING) is Outcome.ACCEPTED
     assert classify_body(200, _FEED, body, BodyExpectation.ARTICLE) is Outcome.ACCEPTED
+
+
+# --- Тело, в котором читать нечего: заглушка Incapsula приёмочного прогона ---
+
+
+def test_the_real_incapsula_stub_from_the_acceptance_run_is_a_visible_refusal() -> None:
+    """ПОСЛЕДНЯЯ ЛОЖНАЯ ПРИЁМКА ПРИЁМОЧНОГО ПРОГОНА ЭТАПА 1, воспроизведённая
+    настоящим телом с полки — байт в байт, вместе с заголовками ответа.
+
+    212 байт по адресу статьи Cato Networks: `<meta name="robots">`, один
+    `<script src>` и пустое `<body>`. Ни `<title>`, ни `<h1>` — маркеры не
+    видят её в принципе; байтовый порог она перешагивает втрое; тега обновления
+    у неё нет. Она уходила в `ACCEPTED`, то есть на полку ложилась публикация с
+    суммой заглушки, а адрес закрывался навсегда.
+
+    Проверяется не только имя исхода, но и все три его свойства: адрес открыт,
+    отказ виден здоровью, исход назван."""
+    body = _load_fixture("incapsula_textless_stub.html")
+    assert len(body) == 212
+    assert b"<title" not in body.lower() and b"<h1" not in body.lower()
+    assert len(body.strip()) > classify_module._MIN_BODY_BYTES
+
+    outcome = classify_body(200, _INCAPSULA_HEADERS, body)
+    assert outcome is Outcome.TEXT_NOT_EXTRACTED
+    assert not closes_the_address(outcome)
+    assert health_effect(outcome).counts_as_failure
+    assert outcome not in GENERIC_OUTCOMES
+
+
+def test_the_incapsula_stub_is_not_recognised_by_its_own_header() -> None:
+    """ПОЧЕМУ НЕ ПОДПИСЬЮ, а отсутствием содержимого — с ценой, а не с мнением.
+
+    Заголовок `x-iinfo`, которым Incapsula представляется, стоит в корпусе
+    второго прогона на 653 ПРИНЯТЫХ ответах: он ставится на всё, что проходит
+    через её прокси, а не только на блокировку (в отличие от `cf-mitigated`).
+    Внести его в `_BOT_PROTECTION_HEADERS` значило бы отказать 653 настоящим
+    статьям — сцена проверяет, что этого не сделано."""
+    assert "x-iinfo" in _INCAPSULA_HEADERS, "сцена потеряла свой предмет"
+    article = _html_page("Разбор атаки на цепочку поставок", paragraphs=6)
+    assert classify_body(200, _INCAPSULA_HEADERS, article) is Outcome.ACCEPTED
+
+
+def test_a_page_with_a_single_character_of_text_is_still_accepted() -> None:
+    """ГРАНИЦА СТРОГОГО НУЛЯ, а не «мало текста». Порог здесь не догадка о том,
+    сколько текста бывает у короткой заметки: замер по 4195 принятым телам
+    корпуса даёт ровно одно тело с нулём (заглушка выше), ближайшее принятое —
+    760 символов, ближайшая принятая СТРАНИЦА — 1835.
+
+    Сцена держит именно это: один символ — уже не ноль."""
+    body = _html("<html><head></head><body><p>—</p>" + "<span></span>" * 40 + "</body></html>")
+    assert len(body) > classify_module._MIN_BODY_BYTES
+    assert classify_body(200, _HTML, body) is Outcome.ACCEPTED
+
+
+def test_an_empty_listing_body_is_not_a_failure_of_the_source() -> None:
+    """ВТОРАЯ ПОЛОВИНА ПАРЫ, и она НЕ симметрична первой — намеренно.
+
+    Пустая карта сайта (`<urlset></urlset>`) не несёт ни одного текстового узла
+    и означает ровно «сегодня не публиковали». Отказывать по ней значило бы
+    объявить неудачей тихий день источника, то есть отменить решение, которое
+    отдельно записано сторожем
+    `tests/pipeline/test_listing_acceptance.py::
+    test_a_crawl_that_brought_no_links_is_a_zero_the_health_does_not_see`.
+
+    Различает половины СОДЕРЖАНИЕ, а не роль: редирект разметкой задаётся обеим
+    ролям, потому что тег обновления с адресом — положительное высказывание
+    тела и законным состоянием ленты не бывает (0 совпадений на 57 точках входа
+    прогона). Пустота — не высказывание, а отсутствие, и у листинга отсутствие
+    законно."""
+    empty_sitemap = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>'
+    )
+    assert len(empty_sitemap) > classify_module._MIN_BODY_BYTES
+    tree = classify_module._parse_html(empty_sitemap, "utf-8")
+    assert tree is not None
+    assert classify_module._visible_text_length(tree) == 0, "сцена потеряла свой предмет"
+    assert classify_body(200, _XML_TYPE, empty_sitemap, BodyExpectation.LISTING) is (
+        Outcome.ACCEPTED
+    )
+    assert classify_body(200, _XML_TYPE, empty_sitemap, BodyExpectation.ARTICLE) is (
+        Outcome.TEXT_NOT_EXTRACTED
+    )
