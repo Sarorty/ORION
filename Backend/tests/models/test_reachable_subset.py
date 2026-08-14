@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.reachable_subset import (
+    ReachableSubset,
     ReachableSubsetMember,
     ReachableSubsetRepository,
 )
@@ -209,6 +210,68 @@ async def test_the_snapshot_itself_cannot_be_deleted_while_it_has_members(sessio
         await session.execute(
             sa.text("DELETE FROM reachable_subset WHERE id = :id"), {"id": subset.id}
         )
+
+
+async def test_the_label_of_a_frozen_snapshot_cannot_be_rewritten(session, source):
+    """САМАЯ ДЕШЁВАЯ ПОДГОНКА ЗНАМЕНАТЕЛЯ — не трогать состав вовсе.
+
+    `label` есть КЛЮЧ, которым метрика выбирает знаменатель
+    (`download_success_rate(subset=...)` -> `metrics._subset_members`).
+    Переименовать снимок значит переназначить, ПО КАКОМУ СОСТАВУ посчитано
+    опубликованное число, не тронув ни одной строки состава — то есть обойти
+    триггер членов снаружи, через незащищённую родительскую строку.
+
+    До миграции 0016 это проходило молча: 0014 защитила ЧЛЕНОВ, а докстринг
+    `models/reachable_subset.py` объявлял неизменяемость без оговорок, то есть
+    обещал больше, чем делала схема. Тем же `UPDATE` правились `probed_at`,
+    `network`, `probe_params` и `document_path` — всё, чем снимок отчитывается
+    о том, КАК он снят; проверяются оба рода полей, ключ и условия замера.
+    """
+    repo = ReachableSubsetRepository(session)
+    await repo.create(
+        label="этап-1",
+        probed_at=_PROBED_AT,
+        network=_NETWORK,
+        probe_params=_PROBE_PARAMS,
+        document_path=_DOCUMENT,
+        members=[(source, True, Outcome.ACCEPTED, "точка входа ответила 200")],
+    )
+
+    # Каждая попытка — в СВОЁМ savepoint: отказ отравляет транзакцию, а
+    # `session.rollback()` снёс бы вместе с ней и сам снимок, и вторая попытка
+    # правила бы ноль строк, то есть проходила бы при полностью снятом триггере.
+    for values, what in (
+        ({"label": "этап-1-но-другой"}, "ключ, которым метрика выбирает знаменатель"),
+        ({"network": "другая сеть, другой заход"}, "условия, при которых снят замер"),
+    ):
+        with pytest.raises(IntegrityError) as refusal:
+            async with session.begin_nested():
+                await session.execute(update(ReachableSubset).values(**values))
+        assert "фиксируется до этапа" in str(refusal.value), what
+
+
+async def test_an_empty_snapshot_cannot_be_deleted_either(session):
+    """`RESTRICT` со стороны членов закрывает удаление снимка, У КОТОРОГО ЕСТЬ
+    ЧЛЕНЫ, — то есть закрывает не всё. Снимок БЕЗ членов до миграции 0016
+    удалялся молча, а пустой снимок это не пустота: это факт «замер сделан,
+    достижимых не нашлось», и стереть его значит стереть сам замер.
+
+    Сцена намеренно НЕ берёт источник: пустота здесь предмет проверки, а не
+    следствие забытой фикстуры."""
+    repo = ReachableSubsetRepository(session)
+    await repo.create(
+        label="этап-1-пустой",
+        probed_at=_PROBED_AT,
+        network=_NETWORK,
+        probe_params=_PROBE_PARAMS,
+        document_path=_DOCUMENT,
+        members=[],
+    )
+    assert await repo.members("этап-1-пустой") == []
+
+    with pytest.raises(IntegrityError) as refusal:
+        await session.execute(delete(ReachableSubset))
+    assert "фиксируется до этапа" in str(refusal.value)
 
 
 async def test_an_unknown_label_is_absent_not_empty(session, source):

@@ -995,7 +995,7 @@ class Pipeline:
         выбрана верная, а не заглушка. Сцены у неё нет и быть не может; день,
         когда она понадобится, ловит утверждение
         `closes_the_task(ROBOTS_DISALLOWED)` в
-        `test_every_source_of_a_reason_is_named_and_guarded`.
+        `test_every_place_that_makes_a_verdict_is_named_and_guarded`.
         """
         verdict = await self._robots_verdict(journal, task, source, url_normalized, url_raw)
         return verdict if verdict.allowed else None

@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -85,3 +86,72 @@ async def session(migrated_database: str) -> AsyncIterator[AsyncSession]:
     await transaction.rollback()
     await connection.close()
     await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Пропущенные тесты объявляются ГРОМКО, а не растворяются в точках прогона.
+# ---------------------------------------------------------------------------
+
+SKIPS_DECLARED: dict[str, str] = {
+    "tests/bootstrap/test_import_registry.py": (
+        "реестр предшественника лежит ВНЕ репозитория (чужие данные, в git не едут). "
+        "Без него НЕ ПРОВЕРЕН состав из 72 машинных источников — тот самый, на "
+        "котором считается приёмочная метрика. Путь задаётся ORION_REGISTRY_FILE"
+    ),
+}
+"""Файлы, тестам которых РАЗРЕШЕНО пропускаться, и что именно остаётся
+непроверенным, когда они пропускаются.
+
+ЗАЧЕМ ЭТО ЗАВЕДЕНО. `pytest.skip` — самая тихая форма отказа от проверки:
+в `-q` он рисуется точкой, неотличимой от пройденного теста, и итог `1136
+passed, 5 skipped` человек читает как «всё зелено». Именно так в CI и обстояло
+дело: файла реестра там нет, переменной `ORION_REGISTRY_FILE` в workflow нет,
+и пять тестов, стерегущих состав подмножества, не выполнялись НИ РАЗУ, при
+этом ни одна строка лога об этом не говорила.
+
+Сделать пропуск невозможным нельзя честно: файл — чужие данные, в git они не
+едут, а фикстура-подделка проверяла бы не состав реестра, а саму себя.
+Остаётся вторая половина выбора: пропуск объявляется ВСЛУХ, отдельным блоком в
+конце прогона, с перечислением того, что осталось непроверенным.
+
+ПРОПУСК, НЕ ОБЪЯВЛЕННЫЙ ЗДЕСЬ, РОНЯЕТ ПРОГОН. Это и есть сторож: `skipif`,
+добавленный завтра «временно», не растворится в зелёном итоге, а потребует
+строки в этом словаре — то есть названной причины и названной цены."""
+
+_skipped_nodes: list[str] = []
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.skipped:
+        _skipped_nodes.append(report.nodeid)
+
+
+def _undeclared(nodes: Iterable[str]) -> list[str]:
+    return sorted({node for node in nodes if node.split("::")[0] not in SKIPS_DECLARED})
+
+
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    """Блок «что НЕ проверено» — печатается и в `-q`, потому что в `-q` он и
+    нужен: там пропуск неотличим от прохода."""
+    if not _skipped_nodes:
+        return
+    terminalreporter.write_sep("=", "ПРОПУЩЕНО — И ВОТ ЧТО ОСТАЛОСЬ НЕПРОВЕРЕННЫМ", red=True)
+    by_file: dict[str, int] = {}
+    for node in _skipped_nodes:
+        by_file[node.split("::")[0]] = by_file.get(node.split("::")[0], 0) + 1
+    for path, count in sorted(by_file.items()):
+        reason = SKIPS_DECLARED.get(path, "ПРИЧИНА НЕ ОБЪЯВЛЕНА — см. tests/conftest.py")
+        terminalreporter.write_line(f"  {path}: пропущено {count} — {reason}")
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Необъявленный пропуск — отказ прогона, а не примечание к нему."""
+    undeclared = _undeclared(_skipped_nodes)
+    if undeclared:
+        print(
+            "\nПропуск без объявленной причины: "
+            + ", ".join(undeclared)
+            + "\nДобавьте файл в `SKIPS_DECLARED` (tests/conftest.py) вместе с тем, "
+            "что именно остаётся непроверенным."
+        )
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
