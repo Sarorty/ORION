@@ -42,6 +42,116 @@ def _schema_diff(connection: Connection) -> list[Any]:
     return list(compare_metadata(context, Base.metadata))
 
 
+def _flatten(diff: list[Any]) -> list[Any]:
+    """Операции одним списком: `compare_metadata` кладёт часть из них
+    поодиночке, часть — группой на таблицу."""
+    return [
+        operation for group in diff for operation in (group if isinstance(group, list) else [group])
+    ]
+
+
+def _probe_metadata() -> sa.MetaData:
+    """Заведомо РАСХОДЯЩАЯСЯ со схемой копия одной колонки: `task.run_after` с
+    умолчанием `now()` вместо боевого `clock_timestamp()`.
+
+    Ровно та мутация, которая пережила всю сюиту до включения сверки
+    (`db/autogenerate.py`), — и здесь она не мутация, а ПРОБА: боевые модели
+    не трогаются, расхождение живёт в отдельной `MetaData`, существующей ровно
+    на время этого теста.
+    """
+    probe = sa.MetaData()
+    sa.Table(
+        "task",
+        probe,
+        sa.Column(
+            "run_after",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("now()"),
+        ),
+    )
+    return probe
+
+
+def _defaults_reported_with(options: dict[str, Any]) -> Any:
+    """Какие расхождения УМОЛЧАНИЙ докладывает автогенерация на пробе, если
+    сравнивать названными опциями."""
+
+    def run(connection: Connection) -> set[tuple[Any, Any]]:
+        context = MigrationContext.configure(connection=connection, opts=options)
+        diff = list(compare_metadata(context, _probe_metadata()))
+        return {
+            (operation[2], operation[3])
+            for operation in _flatten(diff)
+            if operation[0] == "modify_default"
+        }
+
+    return run
+
+
+async def test_the_schema_check_is_configured_to_compare_server_defaults(
+    migrated_database: str,
+) -> None:
+    """СТОРОЖ НА ТО, ЧТО СТОРОЖ ВКЛЮЧЁН.
+
+    `compare_server_default` в `AUTOGENERATE_OPTIONS` — ЕДИНСТВЕННОЕ, что
+    замечает подмену источника времени: с ним снятым мутация
+    `task.run_after` `clock_timestamp()` -> `now()` не ловится НИЧЕМ во всей
+    сюите (проверено полной сюитой: `1142 passed` при снятом флаге ПЛЮС
+    мутации). Без этого теста флаг снимался одной строкой при `2 passed` в
+    этом файле — то есть починку можно было молча откатить, вернув слепоту
+    целиком и бесшумно.
+
+    ЧТО ИМЕННО ЗДЕСЬ ПРОВЕРЯЕТСЯ — СЛЕДСТВИЕ, А НЕ ФЛАГ, и разница
+    существенна. Утверждение вида
+    `AUTOGENERATE_OPTIONS["compare_server_default"] is True` сверяло бы
+    объявление с объявлением: оно осталось бы зелёным, если бы alembic
+    перестал эту опцию читать, если бы её переименовали в новой версии или
+    если бы `include_object` выводил колонку из сравнения раньше, чем до
+    умолчаний доходит дело. Поэтому берётся НАСТОЯЩЕЕ сравнение настоящими
+    опциями против заведомо расходящейся пробы, и утверждается, что
+    расхождение ДОЛОЖЕНО.
+
+    Вторая половина — контроль невакуумности, и она обязательна. Проба, не
+    умеющая давать пустой ответ, доказывала бы не работу флага, а собственную
+    несломанность: сравнение теми же опциями, но с `compare_server_default`
+    снятым, обязано не заметить ничего. Две половины вместе и означают «это
+    видно ИМЕННО БЛАГОДАРЯ флагу».
+
+    Боевые модели проба не трогает: расхождение живёт в своей `MetaData`
+    (`_probe_metadata`), поэтому тест не может ни отравить `Base.metadata`
+    соседям, ни увидеть настоящий дрейф вместо своего.
+    """
+    engine = make_engine(migrated_database)
+    try:
+        async with engine.connect() as connection:
+            with_flag = await connection.run_sync(
+                _defaults_reported_with(dict(AUTOGENERATE_OPTIONS))
+            )
+            without_flag = await connection.run_sync(
+                _defaults_reported_with(
+                    {
+                        key: value
+                        for key, value in AUTOGENERATE_OPTIONS.items()
+                        if key != "compare_server_default"
+                    }
+                )
+            )
+    finally:
+        await engine.dispose()
+
+    assert ("task", "run_after") in with_flag, (
+        "сверка схемы не сравнивает серверные умолчания: подмена источника времени "
+        "(`clock_timestamp()` -> `now()`) проходит молча, а её не ловит ничто другое "
+        "во всей сюите. Проверьте `compare_server_default` в `AUTOGENERATE_OPTIONS`"
+    )
+    assert without_flag == set(), (
+        "контроль невакуумности не сработал: проба докладывает расхождение умолчаний "
+        f"и БЕЗ флага ({without_flag}), значит зелёная половина выше доказывает не работу "
+        "флага, а что-то другое"
+    )
+
+
 async def test_autogenerate_at_head_produces_an_empty_migration(migrated_database: str):
     """Пустой diff — единственный допустимый результат на голове миграций."""
     engine = make_engine(migrated_database)
