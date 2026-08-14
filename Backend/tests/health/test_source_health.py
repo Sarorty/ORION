@@ -3,8 +3,10 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import sqlalchemy as sa
 from pipeline.conftest import drain
 from pydantic import ValidationError
+from sqlalchemy.exc import DBAPIError
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
@@ -453,6 +455,118 @@ async def test_the_penalty_stops_at_its_ceiling_instead_of_growing_forever(
         await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
     await session.refresh(source)
     assert source.next_crawl_at < datetime.now(UTC) + timedelta(days=8)
+
+
+async def test_the_first_failure_leaves_the_schedule_exactly_where_it_was(
+    session, source, health, schedule_crawl, settings: Settings
+):
+    """ПЕРВАЯ неудача даёт РОВНО ОДИН интервал, то есть штатное расписание, и
+    это решение, записанное во врезке над `_AFTER_TASK_SQL`: одна временная
+    сетевая ошибка расписание менять не должна.
+
+    До этой сцены обе стороны решения держались одними словами: мутация
+    `power(:penalty_growth, LEAST(consecutive_failures, ...))` ->
+    `LEAST(consecutive_failures + 1, ...)` оставляла сюиту зелёной на
+    1124 passed (воспроизведено), при том что комментарий рядом объявляет
+    решением ровно обратное. Соседние сцены её не ловили: самая длинная делает
+    30 неудач и смотрит на потолок, а `test_the_penalty_moves_the_date_the_
+    scheduler_itself_assigned` спрашивает три неудачи разом и утверждает
+    неравенство, которое при сдвиге на единицу только усиливается.
+
+    Проверяются ОБЕ соседние ступени, потому что мимо одной пройти легко:
+
+    * первая неудача — срок не двигается вовсе (штраф равен интервалу, который
+      планировщик уже назначил, и `GREATEST` выбирает между двумя почти
+      равными моментами);
+    * вторая — срок уезжает РОВНО НА ОДИН интервал дальше назначенного, а не
+      на три и не на ноль.
+
+    `consecutive_factors` берётся ДО обновления — отсюда и сдвиг ступеней;
+    показатель степени у первой неудачи равен нулю, а не единице.
+    """
+    await schedule_crawl()
+    await session.refresh(source)
+    planned = source.next_crawl_at
+    interval = source.crawl_interval_s
+    assert interval * 2 < settings.crawl_penalty_max_s, (
+        "сцена бессмысленна: обе проверяемые ступени срезаются потолком штрафа"
+    )
+
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await session.refresh(source)
+    after_first = (source.next_crawl_at - planned).total_seconds()
+    assert 0 <= after_first < 5, (
+        "ПЕРВАЯ неудача сдвинула расписание: одна временная сетевая ошибка не повод "
+        f"трогать график, а срок уехал на {after_first:.0f} с"
+    )
+
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await session.refresh(source)
+    after_second = (source.next_crawl_at - planned).total_seconds()
+    assert interval - 5 < after_second < interval + 5, (
+        f"вторая неудача обязана дать ровно два интервала (сдвиг на {interval} с "
+        f"от назначенного), а дала сдвиг {after_second:.0f} с"
+    )
+
+
+async def test_a_source_that_failed_a_thousand_times_still_gets_its_health_written(
+    session, source, health, settings: Settings
+):
+    """ПОКАЗАТЕЛЬ СТЕПЕНИ ОГРАНИЧЕН ОТДЕЛЬНО, и без этого `UPDATE` здоровья не
+    «даёт большой штраф», а ПАДАЕТ.
+
+    ЧИСЛО 1024 — НЕ КРУГЛОЕ, А ИЗМЕРЕННОЕ. В PostgreSQL
+    `power(2.0::float8, 1023::float8)` возвращает 8.98846567431158e+307, а
+    `power(2.0::float8, 1024::float8)` — `ERROR: value out of range: overflow`.
+    Порог проверяется прямо здесь, в savepoint, а не пересказывается: сцена,
+    объявляющая переполнение и не показывающая его, стоила бы ровно столько же,
+    сколько комментарий.
+
+    ДОСТИЖИМОСТЬ ИЗМЕРЕНА ПО КОРПУСУ приёмочного прогона, а не выведена из
+    общих соображений — и измерение поправило довод, на котором держалась
+    находка. Возражение звучало так: счётчик обнуляет ЛЮБОЙ удачный исход, а
+    задачи одного обхода идут вперемешку, поэтому 1024 подряд недостижимы.
+    Корпус его снимает: перемежения не возникает, когда неудача — свойство
+    ИСТОЧНИКА, а не отдельной страницы. У SecurityLab.ru лента отдалась
+    (`collect -> accepted`, 120 ссылок), а все 120 статей оказались за платной
+    стеной: 120 адресов x 5 попыток (`task_max_attempts`) = **600 неудач
+    подряд без единого успеха, за 26 минут одного обхода**. Это и есть
+    достигнутый максимум корпуса — 59% порога.
+
+    Отсюда точная формула потолка за ОДИН обход: `links_enqueued x
+    task_max_attempts`. Проверена на том же источнике (120 x 5 = 600 в точности)
+    и даёт по корпусу четыре источника, у которых потолок УЖЕ выше 1024:
+    Snyk 1662 -> 8310, Cato Networks 797 -> 3985, intel471 569 -> 2845,
+    Wiz 224 -> 1120. Чтобы Snyk дошёл до переполнения, ему не нужно «умирать»:
+    достаточно, чтобы лента продолжала работать, а статьи ушли под платную
+    стену или защиту от роботов, — то есть ровно сценарий SecurityLab, уже
+    случившийся в этом же прогоне.
+
+    Риск, стало быть, пропорционален РАЗМЕРУ ЛЕНТЫ, а не длительности аварии.
+    Второй путь — упавшая точка входа — даёт всего +5 за обход (сам листинг x
+    5 попыток; в корпусе ровно так у трёх источников), то есть годы; он
+    неопасен. `_PENALTY_MAX_SHIFT` — не перестраховка и не мёртвый код, а
+    единственное, что стоит между штатным сбоем крупнейшего источника
+    подмножества и упавшим `UPDATE` здоровья.
+    """
+    async with session.begin_nested():
+        assert (await session.execute(sa.text("SELECT power(2.0::float8, 1023::float8)"))).scalar()
+    with pytest.raises(DBAPIError):
+        async with session.begin_nested():
+            await session.execute(sa.text("SELECT power(2.0::float8, 1024::float8)"))
+
+    source.consecutive_failures = 1024
+    await session.flush()
+
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+
+    await session.refresh(source)
+    assert source.consecutive_failures == 1025
+    penalty_s = (source.next_crawl_at - datetime.now(UTC)).total_seconds()
+    assert settings.crawl_penalty_max_s - 60 < penalty_s <= settings.crawl_penalty_max_s, (
+        "штраф на тысяче неудач обязан упереться в свой потолок, а не улететь "
+        f"куда угодно: получено {penalty_s:.0f} с при потолке {settings.crawl_penalty_max_s:.0f}"
+    )
 
 
 async def test_an_unreachable_crawl_through_the_pipeline_counts_a_failure_by_itself(
