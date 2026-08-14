@@ -704,7 +704,19 @@ async def test_fail_does_not_resurrect_a_finished_task(session, source):
     `done`. Возврат `fail()` при этом обязан говорить правду: статус, в
     котором задача НАХОДИТСЯ, а не тот, в который её собирались перевести, —
     иначе `Pipeline._record_task_failure` запишет в журнал решений отказ,
-    которого не было.
+    которого не было. Одним `None` этот случай схлопнулся бы с самим отказом
+    в записи, и в журнал уехало бы выдуманное «возвращена в очередь».
+
+    ЗДЕСЬ ЖЕ ВТОРАЯ СЦЕНА, СНЯТАЯ КАК ДУБЛЬ.
+    `test_a_refused_fail_still_reports_the_status_it_found` ставила ту же
+    задачу, забирала её тем же `claim`, закрывала тем же `complete`, звала тот
+    же `fail` — и проверяла ПОДМНОЖЕСТВО здешних утверждений. Дубль измерен, а
+    не усмотрен: мутация «отказ в записи всегда сообщает `RUNNING`» роняла
+    РОВНО эти две сцены и ни одной сверх (`2 failed, 221 passed` по
+    `tests/queue` и `tests/pipeline`). Тест про ЧУЖОГО ВЛАДЕЛЬЦА
+    (`test_a_stale_owner_cannot_fail_the_task_of_its_new_owner`) ту же мутацию
+    ПЕРЕЖИВАЕТ и дублем не является: у него другой отказ (владелец, а не
+    статус) и другой ожидаемый статус (`running`).
     """
     q = PostgresTaskQueue(session)
     task_id = await q.enqueue(
@@ -1971,33 +1983,6 @@ async def test_a_stale_owner_cannot_fail_the_task_of_its_new_owner(session, sour
     assert row.status == TaskStatus.RUNNING
     assert row.last_outcome is None
     assert row.lease_until is not None, "чужой отказ снял аренду работающего воркера"
-
-
-async def test_a_refused_fail_still_reports_the_status_it_found(session, source):
-    """`FailResult` различает «записали, задача ушла в такой-то статус» и
-    «задача не наша», и во втором случае обязан назвать фактический статус:
-    `Pipeline._record_task_failure` пишет его в журнал решений, по которому
-    считаются метрики. Одним `None` этот случай схлопывался бы с отказом в
-    записи, и в журнал уехало бы выдуманное «возвращена в очередь»."""
-    q = PostgresTaskQueue(session)
-    task_id = await q.enqueue(
-        TaskSpec(
-            kind=TaskKind.FETCH_PAGE,
-            source_id=source.id,
-            url_normalized="https://owner.example/already-done",
-            host=None,
-            payload={},
-        )
-    )
-    await q.claim("A", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60))
-    assert await q.complete(task_id, "A") is True
-
-    result = await q.fail(task_id, "A", Outcome.TIMEOUT, retry_after=None, error=None)
-
-    assert result.recorded is False
-    assert result.status is TaskStatus.DONE, (
-        "отказ в записи назван, а фактический статус задачи — нет: журналу нечего написать"
-    )
 
 
 async def test_a_stale_owner_cannot_prolong_a_lease_it_no_longer_holds(session, source):

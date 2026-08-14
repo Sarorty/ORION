@@ -28,6 +28,7 @@ from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.fetching.robots import RobotsGate
 from orion_aggregator.journal import ConfigSnapshotRegistry, drop_decision_partitions_older_than
+from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
@@ -565,3 +566,33 @@ async def drain(
     raise AssertionError(
         f"очередь не сошлась за {max_rounds} кругов: next_ready_at не становится None"
     )
+
+
+async def crawl_source(pipeline: Pipeline, session: AsyncSession, source: Source) -> None:
+    """Полный обход ОДНОГО источника: постановка задачи обхода и `drain`.
+
+    Живёт рядом с `drain`, а не в файле сцены, потому что обе прежние копии
+    были побайтно одинаковы, а докстринги у них разъехались последней фразой —
+    то есть разъезжаться копии уже начали. Общий помощник этот класс правки
+    закрывает: пары «одинаковое тело, разные слова» больше нет.
+
+    Собственно смысл помощника — форма цикла, предписанная Р1 (круг, сон до
+    названного самим кругом `next_ready_at`, остановка по `None`). Прежний
+    `while await pipeline.run_once("w1"): pass` при боевом интервале ворот
+    заканчивался после ПЕРВОГО круга: статья живёт на одном хосте с лентой,
+    ворота хоста держат его до срока, и до стадии FETCH_PAGE дело не доходило
+    вовсе — ни одна страница не доезжала ни до слоя загрузок, ни до полки.
+    """
+    await pipeline.enqueue_source(source)
+    await drain(pipeline, session)
+
+
+async def fetches_of(session: AsyncSession, url_normalized: str) -> list[Fetch]:
+    """Все строки слоя загрузок по нормализованному адресу, в порядке базы.
+
+    Список, а не одна строка: у повторяемого адреса строк несколько, и сцены
+    проверяют именно их число. Вторая копия этого запроса жила рядом со второй
+    копией `crawl_source` — переехали обе вместе.
+    """
+    rows = await session.execute(sa.select(Fetch).where(Fetch.url_normalized == url_normalized))
+    return list(rows.scalars().all())

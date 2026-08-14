@@ -533,11 +533,17 @@ class SourceHealth:
         # «листинг получен и принят по содержанию», не более. Оставь табличный
         # эффект — и источник, исправно отдающий листинг и не публикующий ни
         # строки, вечно выглядел бы публикующим: ровно тот случай «мёртвый
-        # источник выглядит живым», против которого написан Р6, и ровно то, что
-        # называет имя сторожа
-        # `test_last_accepted_at_moves_only_on_an_accepted_publication`.
+        # источник выглядит живым», против которого написан Р6.
         # `last_accepted_at` двигают СТРАНИЧНЫЕ задачи (`_process_fetch_page`),
         # у которых `accepted` означает созданную публикацию.
+        #
+        # СТОРОЖ ЭТОЙ СТРОКИ НАЗВАН ЗАМЕРОМ, А НЕ ПО СОЗВУЧИЮ ИМЕНИ. Прежде
+        # здесь стоял `test_last_accepted_at_moves_only_on_an_accepted_
+        # publication`, но он зовёт здоровье НАПРЯМУЮ и стадии сбора не видит:
+        # мутация `replace(effect, accepted=False)` → `effect` его не роняет.
+        # Роняет она ровно один тест — `test_a_failing_page_task_through_the_
+        # pipeline_grows_the_failure_counter` (прод-путь: листинг принят,
+        # страницы отвечают 404, `last_accepted_at` обязан остаться пустым).
         await self._write(observation.source_id, replace(effect, accepted=False))
         await self._session.execute(
             _FAILURE_RATIO_SQL,

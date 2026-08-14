@@ -169,7 +169,6 @@ def scheduler_factory(
         return CrawlScheduler(
             lambda bound: PostgresTaskQueue(bound, scheduler_settings),
             lambda bound: DecisionJournal(bound, config_snapshot_id),
-            scheduler_settings,
         )
 
     return factory
@@ -200,7 +199,6 @@ def scheduler_with_broken_queue(
     return CrawlScheduler(
         broken,
         lambda bound: DecisionJournal(bound, config_snapshot_id),
-        scheduler_settings,
     )
 
 

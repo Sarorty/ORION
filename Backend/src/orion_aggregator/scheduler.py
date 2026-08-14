@@ -37,7 +37,6 @@ from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.url import normalize_url
 from orion_aggregator.journal import DecisionJournal, PipelineStage
@@ -59,13 +58,22 @@ class ScheduledCrawl:
 
 class CrawlScheduler:
     """Один тик планирования: отобрать просроченные источники и поставить им
-    задачи обхода."""
+    задачи обхода.
+
+    НАСТРОЕК НЕ ПРИНИМАЕТ, и это не упущение. Всё, чем планировщик управляем,
+    задаётся вызывающим на каждом тике (`now`, `limit` у `schedule_due`) либо
+    приходит из строки источника (`next_crawl_at`, `crawl_interval`), а всё,
+    что настройками задаётся, — потолки, сроки, задержки — принадлежит
+    очереди и загрузчику, которые получают их сами. Прежде `Settings` тут
+    были: конструктор их принимал и клал в поле, которого не читала ни одна
+    строка. Поле снято, а не оставлено «на будущее»: непрочитанная зависимость
+    читается как влияние настройки на планирование, которого нет.
+    """
 
     def __init__(
         self,
         queue_factory: Callable[[AsyncSession], TaskQueue],
         journal_factory: Callable[[AsyncSession], DecisionJournal],
-        settings: Settings,
     ) -> None:
         # ФАБРИКИ ОТ СЕССИИ, а не готовые объекты, — по той же причине, что и у
         # `Pipeline` (см. его докстринг): очередь и журнал обязаны исполнять
@@ -75,7 +83,6 @@ class CrawlScheduler:
         # тем разрывом, ради закрытия которого обе половины делаются вместе.
         self._queue_factory = queue_factory
         self._journal_factory = journal_factory
-        self._settings = settings
 
     async def schedule_due(
         self, session: AsyncSession, *, now: datetime, limit: int

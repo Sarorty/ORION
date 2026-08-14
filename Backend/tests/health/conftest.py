@@ -386,7 +386,6 @@ def schedule_crawl(
     scheduler = CrawlScheduler(
         lambda s: PostgresTaskQueue(s, settings),
         lambda s: DecisionJournal(s, config_snapshot_id),
-        settings,
     )
 
     async def run(*, overdue_s: float = 1.0) -> ScheduledCrawl:

@@ -406,7 +406,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
             scheduler = CrawlScheduler(
                 queue_factory,
                 lambda session: DecisionJournal(session, config_snapshot_id),
-                settings,
             )
             maintenance = Maintenance(
                 session_factory, queue_factory, scheduler, config_snapshot_id, settings

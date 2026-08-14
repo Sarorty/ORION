@@ -324,7 +324,6 @@ def start_crawl(
     scheduler = CrawlScheduler(
         lambda s: PostgresTaskQueue(s, settings),
         lambda s: DecisionJournal(s, config_snapshot_id),
-        settings,
     )
 
     async def run(target: Source) -> uuid.UUID:

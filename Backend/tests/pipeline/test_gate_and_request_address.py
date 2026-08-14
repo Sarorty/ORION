@@ -30,7 +30,6 @@ from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
-from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication, PublicationRepository
 from orion_aggregator.models.raw_item import RawItem
 from orion_aggregator.models.source import Source
@@ -38,7 +37,7 @@ from orion_aggregator.models.task import Task
 from orion_aggregator.pipeline import _SKIP_JOURNAL_OUTCOME
 from orion_aggregator.queue.protocol import TaskKind
 
-from .conftest import _load_fixture, _Route, advance_clock_to, drain
+from .conftest import _load_fixture, _Route, advance_clock_to, crawl_source, fetches_of
 
 pytestmark = pytest.mark.asyncio
 
@@ -111,28 +110,11 @@ async def _feed_source(session, name: str, entry_point_url: str) -> Source:
     return source
 
 
-async def _crawl(pipeline, session, source: Source) -> None:
-    """Полный обход источника: цикл воркера в форме, которую предписывает Р1
-    (круг, сон до названного им `next_ready_at`, остановка по `None`).
-
-    Прежний `while await pipeline.run_once("w1"): pass` при боевом интервале
-    ворот заканчивался после первого круга — ни одна статья до полки не
-    доезжала, потому что все они живут на одном хосте с лентой.
-    """
-    await pipeline.enqueue_source(source)
-    await drain(pipeline, session)
-
-
 async def _publication(session, url_normalized: str) -> Publication | None:
     row = await session.execute(
         select(Publication).where(Publication.url_normalized == url_normalized)
     )
     return row.scalar_one_or_none()
-
-
-async def _fetches(session, url_normalized: str) -> list[Fetch]:
-    rows = await session.execute(select(Fetch).where(Fetch.url_normalized == url_normalized))
-    return list(rows.scalars().all())
 
 
 async def _decisions(session, url_normalized: str) -> list[Decision]:
@@ -172,16 +154,16 @@ async def test_a_transient_fetch_failure_does_not_lose_the_publication(
     http_routes[article] = _Route(503, _HTML, body=_load_fixture("unit42_article_1.html"))
     source = await _feed_source(session, "flaky", "https://a.example/flaky-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
-    first_attempt = await _fetches(session, article)
+    first_attempt = await fetches_of(session, article)
     assert [f.outcome for f in first_attempt] == [
         Outcome.SOURCE_UNREACHABLE
     ] * settings.task_max_attempts
 
     # Сервер починился.
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     # Второй обход реально дошёл до сети: попытки первого плюс одна удачная.
     assert _requested(recorded_requests, article) == settings.task_max_attempts + 1
@@ -210,11 +192,11 @@ async def test_an_address_settled_with_a_terminal_outcome_is_rejected_by_the_gat
     )
     await session.flush()
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     gate = [d for d in await _decisions(session, settled) if d.stage == "gate"]
     assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
-    assert await _fetches(session, settled) == []
+    assert await fetches_of(session, settled) == []
     assert not any("campaign-one" in str(r.url) for r in recorded_requests)
     # Соседние записи той же ленты при этом обработаны как обычно — ворота
     # отсекают адрес, а не обход.
@@ -301,13 +283,13 @@ async def test_a_non_terminal_publication_does_not_close_the_address_at_the_gate
     )
     await session.flush()
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     gate = [d for d in await _decisions(session, unsettled) if d.stage == "gate"]
     assert [d.outcome for d in gate] == []
     # Обход реально дошёл до сети — по ИСХОДНОМУ адресу (сверка 3.2).
     assert _requested(recorded_requests, "https://a.example/blog/campaign-one/") == 1
-    assert [f.outcome for f in await _fetches(session, unsettled)] == [Outcome.ACCEPTED]
+    assert [f.outcome for f in await fetches_of(session, unsettled)] == [Outcome.ACCEPTED]
 
 
 async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
@@ -326,10 +308,10 @@ async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
     http_routes["https://a.example/protected-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     source = await _feed_source(session, "protected", "https://a.example/protected-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     assert await _publication(session, article) is None
-    fetches = await _fetches(session, article)
+    fetches = await fetches_of(session, article)
     assert [f.outcome for f in fetches] == [Outcome.BOT_PROTECTION] * settings.task_max_attempts
     fetch_decisions = [d for d in await _decisions(session, article) if d.stage == "fetch"]
     assert [d.outcome for d in fetch_decisions] == [
@@ -368,12 +350,12 @@ async def test_a_bulletin_published_only_as_pdf_is_not_destroyed_by_its_content_
     http_routes[article] = _Route(200, "application/pdf", body=b"%PDF-1.7\n" + b"x" * 200)
     source = await _feed_source(session, "pdf", "https://a.example/pdf-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     assert await _publication(session, article) is None, (
         "адрес закрыт публикацией по одному лишь заголовку типа содержимого"
     )
-    assert [f.outcome for f in await _fetches(session, article)] == [
+    assert [f.outcome for f in await fetches_of(session, article)] == [
         Outcome.TEXT_NOT_EXTRACTED
     ] * settings.task_max_attempts
     await session.refresh(source)
@@ -382,7 +364,7 @@ async def test_a_bulletin_published_only_as_pdf_is_not_destroyed_by_its_content_
     # Адрес не закрыт: следующий обход снова идёт в сеть, и ворота его не
     # объявляют ни дублем, ни разобранным.
     requested_once = _requested(recorded_requests, article)
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
     assert _requested(recorded_requests, article) > requested_once
     gate = [d for d in await _decisions(session, article) if d.stage == "gate"]
     assert [d.outcome for d in gate] == [], "ворота объявили адрес разобранным"
@@ -408,11 +390,11 @@ async def test_a_textless_stub_never_becomes_a_publication(
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("incapsula_textless_stub.html"))
     source = await _feed_source(session, "stub", "https://a.example/stub-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     url = "https://a.example/blog/incapsula"
     assert await _publication(session, url) is None, "заглушка легла на полку как статья"
-    assert [f.outcome for f in await _fetches(session, url)] == [
+    assert [f.outcome for f in await fetches_of(session, url)] == [
         Outcome.TEXT_NOT_EXTRACTED
     ] * settings.task_max_attempts
     await session.refresh(source)
@@ -445,7 +427,7 @@ async def test_a_textless_stub_at_a_sitemap_entry_point_is_refused_by_the_collec
     session.add(source)
     await session.flush()
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     collect = [d for d in await _decisions(session, entry) if d.stage == "collect"]
     assert Outcome.SOURCE_RULES_FAILED in {d.outcome for d in collect}, (
@@ -475,7 +457,7 @@ async def test_a_textless_stub_at_a_feed_entry_point_is_a_named_blind_spot(
     http_routes[entry] = _Route(200, _ATOM, body=_load_fixture("incapsula_textless_stub.html"))
     source = await _feed_source(session, "feed-stub", entry)
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     collect = [
         d for d in await _decisions(session, "https://a.example/feed-stub") if d.stage == "collect"
@@ -501,7 +483,7 @@ async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
     source = await _feed_source(session, "twice", "https://a.example/twice-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     tasks = await session.execute(
         select(func.count())
@@ -510,7 +492,7 @@ async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
     )
     assert tasks.scalar_one() == 1
     assert _requested(recorded_requests, article) == 1
-    assert len(await _fetches(session, article)) == 1
+    assert len(await fetches_of(session, article)) == 1
     # Сырьё при этом пишется на КАЖДУЮ запись ленты: `raw_item` — свидетельство
     # «ссылка появилась в листинге», а не решение (ответ 1, пункт 2).
     raw = await session.execute(
@@ -541,7 +523,7 @@ async def test_the_downloader_is_given_the_raw_address_not_the_normalized_one(
     http_routes[raw_ref] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
     source = await _feed_source(session, "raw", "https://a.example/raw-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     requested = {str(r.url) for r in recorded_requests}
     assert raw_slash in requested
@@ -558,7 +540,7 @@ async def test_the_downloader_is_given_the_raw_address_not_the_normalized_one(
         assert publication.outcome == Outcome.ACCEPTED
         assert publication.content_sha256
         assert publication.url_raw == raw
-        fetches = await _fetches(session, normalized)
+        fetches = await fetches_of(session, normalized)
         assert [f.final_url for f in fetches] == [raw]
 
 
@@ -588,7 +570,7 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     )
     source = await _feed_source(session, "relative", "https://a.example/relative-feed/")
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     assert _requested(recorded_requests, "https://a.example/relative/article/") == 1
     publication = await _publication(session, "https://a.example/relative/article")
@@ -635,7 +617,7 @@ async def test_a_moved_feed_resolves_its_relative_links_against_the_address_it_l
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
     source = await _feed_source(session, "moved-section", configured)
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     assert _requested(recorded_requests, article) == 1
     # Достройка от адреса из реестра дала бы вот это — раздел, которого больше
@@ -686,7 +668,7 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     )
     source = await _feed_source(session, "broken-links", feed)
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     rows = await session.execute(
         select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
@@ -729,7 +711,7 @@ async def test_an_unparsable_date_is_journalled_by_its_own_name_not_as_unknown(
     http_routes[feed] = _Route(200, _ATOM, body=_atom_feed_with_date("вчера вечером"))
     source = await _feed_source(session, "worded-date", feed)
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     rows = await session.execute(
         select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
@@ -758,7 +740,7 @@ async def test_a_feed_that_never_publishes_dates_writes_no_decision_at_all(
     http_routes[feed] = _Route(200, _ATOM, body=_atom_feed_with_date(None))
     source = await _feed_source(session, "dateless", feed)
 
-    await _crawl(pipeline, session, source)
+    await crawl_source(pipeline, session, source)
 
     rows = await session.execute(
         select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
