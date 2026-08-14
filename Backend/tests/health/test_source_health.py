@@ -10,7 +10,9 @@ from sqlalchemy.exc import DBAPIError
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup, group_of
+from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.health import HEALTH_EFFECT, RESPONDED, health_effect
+from orion_aggregator.models.source import Source
 
 # `pytestmark = pytest.mark.asyncio` здесь НЕ ставится, в отличие от соседнего
 # файла: половина проверок этого модуля синхронна (таблица влияния в базу не
@@ -219,6 +221,92 @@ async def test_failure_ratio_is_computed_over_the_last_fifty_observations(
     await session.refresh(source)
     assert source.failure_ratio == pytest.approx(0.0)
     assert source.failure_ratio_window_n == 50
+
+
+async def test_the_window_takes_the_fifty_newest_crawls_and_not_the_fifty_oldest(
+    session, source, health, make_observations, settings: Settings
+):
+    """ПЕРВЫЙ ключ порядка окна — `observed_at DESC` — сторожится ЗДЕСЬ, и
+    только здесь.
+
+    Соседний тест (`..._over_the_last_fifty_observations`) вытесняет старые
+    наблюдения новыми и выглядит сторожем этого же свойства, но им не является:
+    все его строки записаны одной транзакцией, а `observed_at` получает
+    умолчание `now()` = `transaction_timestamp()`, неподвижное внутри неё.
+    При РАВНЫХ метках `ORDER BY observed_at DESC, id DESC` и `... ASC, id DESC`
+    дают один и тот же ответ — сортирует фактически только `id`. Поэтому
+    мутация `DESC -> ASC`, превращающая окно пятидесяти ПОСЛЕДНИХ обходов в окно
+    пятидесяти САМЫХ СТАРЫХ, оставалась зелёной на всей сюите (воспроизведено,
+    1124 passed).
+
+    Здесь метки РАЗВЕДЕНЫ: пятьдесят неудач отправлены на сутки назад,
+    пятьдесят успехов записаны «сейчас». Правильное окно берёт успехи и даёт
+    ноль; перевёрнутое берёт неудачи и даёт единицу. Числа выбраны так, чтобы
+    обе стороны были крайними: промежуточное значение можно получить и
+    случайно.
+
+    Свойство, которое этим закреплено, — не стилистика запроса: доля неудач
+    отвечает на вопрос «как источник ведёт себя СЕЙЧАС». Окно самых старых
+    обходов отвечало бы на него состоянием источника в день его заведения, и
+    поднявшийся источник никогда бы не поднялся в глазах системы.
+    """
+    window = settings.failure_ratio_window
+    await make_observations(source, failures=window, successes=0, aged_by=timedelta(days=1))
+    await make_observations(source, failures=0, successes=window)
+
+    await session.refresh(source)
+    assert source.failure_ratio_window_n == window
+    assert source.failure_ratio == pytest.approx(0.0), (
+        "окно взяло САМЫЕ СТАРЫЕ обходы вместо последних: доля неудач стала бы "
+        "описывать источник в день его заведения, а не сейчас"
+    )
+
+
+async def test_the_failure_ratio_of_a_source_is_computed_over_its_own_observations(
+    session, source, health, make_observations
+):
+    """ДОЛЯ НЕУДАЧ — ВЕЛИЧИНА ИСТОЧНИКА, а не всего реестра. Условие
+    `WHERE source_id = :source_id` во внутреннем запросе `_FAILURE_RATIO_SQL` —
+    единственное, что это обеспечивает, и его снятие оставляло сюиту зелёной
+    (воспроизведено, 1124 passed).
+
+    ТЯЖЕСТЬ ЭТОЙ МУТАЦИИ В ЕЁ БЕЗМОЛВНОСТИ. Внешний `UPDATE ... WHERE s.id =
+    :source_id` остаётся адресным, поэтому ни ошибки, ни пустого поля не
+    возникает: каждый источник исправно получает число — просто одно и то же
+    на всех. В приёмочном прогоне это 72 одинаковых значения, и отличить их от
+    правды нечем, кроме как знать, что так быть не должно.
+
+    Почему сцены не было: во всей сюите доля неудач меряется на ОДНОМ источнике,
+    а на одном источнике общая доля и своя совпадают тождественно.
+
+    Проверяются ОБА источника, а не один: у того, чьи наблюдения записаны
+    первыми, общая доля случайно совпадает со своей (соседа в базе ещё нет), и
+    сцена из одного утверждения прошла бы при снятом условии.
+    """
+    neighbour = Source(
+        name="сосед по реестру",
+        home_url="https://neighbour.example/",
+        type=SourceType.FEED,
+        entry_point_url="https://neighbour.example/feed/",
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(neighbour)
+    await session.flush()
+
+    await make_observations(source, failures=3, successes=0)
+    await make_observations(neighbour, failures=0, successes=3)
+    # Ещё одна неудача первому — чтобы его доля считалась ПОСЛЕ появления
+    # чужих наблюдений, а не до.
+    await make_observations(source, failures=1, successes=0)
+
+    await session.refresh(source)
+    await session.refresh(neighbour)
+    assert (source.failure_ratio, source.failure_ratio_window_n) == (pytest.approx(1.0), 4), (
+        "доля неудач посчитана по наблюдениям всего реестра: окно вобрало чужие обходы"
+    )
+    assert (neighbour.failure_ratio, neighbour.failure_ratio_window_n) == (pytest.approx(0.0), 3), (
+        "исправный сосед получил долю неудач упавшего источника"
+    )
 
 
 async def test_failure_ratio_reports_how_many_observations_it_is_based_on(

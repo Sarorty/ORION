@@ -255,10 +255,25 @@ async def observe(
 ) -> None:
     """Наблюдение за обходом — ПРОД-ПУТЁМ (`SourceHealth.after_crawl`), а не
     своей вставкой: внутри него пересчитывается доля неудач, и фикстура,
-    кладущая строку мимо, проверяла бы SQL, которого в проде нет."""
+    кладущая строку мимо, проверяла бы SQL, которого в проде нет.
+
+    Метка времени у него всегда «сейчас» и внутри транзакции неподвижна. Сцене,
+    которой нужно РАССТАВИТЬ наблюдения во времени, нужен `observe_at` ниже."""
+    await _observe_one(session, source, outcome, uuid.uuid4(), unavailable_kind)
+
+
+async def _observe_one(
+    session: AsyncSession,
+    source: Source,
+    outcome: Outcome,
+    crawl_id: uuid.UUID,
+    unavailable_kind: UnavailableKind | None,
+) -> None:
+    """Один прод-путь на двух помощников: `crawl_id` назначает вызывающий,
+    потому что `observe_at` обязан потом найти по нему свою строку."""
     await SourceHealth(session, get_settings()).after_crawl(
         CrawlObservation(
-            crawl_id=uuid.uuid4(),
+            crawl_id=crawl_id,
             source_id=source.id,
             task_id=None,
             outcome=outcome,
@@ -275,6 +290,79 @@ async def observe(
             unavailable_kind=unavailable_kind,
         )
     )
+
+
+async def observe_at(
+    session: AsyncSession,
+    source: Source,
+    outcome: Outcome,
+    *,
+    observed_at: dt.datetime,
+    unavailable_kind: UnavailableKind | None = None,
+) -> None:
+    """Наблюдение, ПОСТАВЛЕННОЕ ВО ВРЕМЕНИ, — прод-путём плюс перенос метки.
+
+    ЗАЧЕМ ЭТО НУЖНО ОТДЕЛЬНЫМ ПОМОЩНИКОМ. `CrawlObservation` не несёт поля
+    времени вовсе: метку ставит база (`server_default now()`). `now()` в
+    PostgreSQL — `transaction_timestamp()`, неподвижный внутри транзакции, а
+    сессия тестов живёт в ОДНОЙ транзакции целиком. Значит через `observe`
+    сцена не может положить наблюдение НИКУДА, кроме «сейчас», и все наблюдения
+    прогона получают одну метку. Отсюда целый класс слепоты, найденный
+    мутационной кампанией: шесть мутаций, каждая из которых меняет обращение
+    ко ВРЕМЕНИ наблюдения (`ORDER BY observed_at DESC` -> `ASC`, снятое окно
+    `since <= observed_at < until`), оставляли сюиту зелёной — не потому, что
+    код верен, а потому, что при равных метках обе версии дают один ответ.
+
+    ПОЧЕМУ ИМЕННО ТАК, А НЕ ВСТАВКОЙ СВОЕЙ СТРОКИ. Внутри `after_crawl`
+    пересчитывается доля неудач, и фикстура, кладущая строку мимо, проверяла бы
+    SQL, которого в проде нет (см. `observe`). Поэтому строка пишется ПРОД-
+    ПУТЁМ, и только потом её метка переносится точечным `UPDATE` по `crawl_id`.
+    Переносится ДАННОЕ, а не поведение: ни один оператор, который сцена
+    проверяет, здесь не подменяется.
+
+    ЧТО ЭТО ЗНАЧИТ ДЛЯ ДОЛИ НЕУДАЧ. Пересчёт внутри `after_crawl` прошёл ДО
+    переноса метки, то есть посчитан на старом времени. Сцене, проверяющей саму
+    долю, надо после расстановки наблюдений во времени вызвать `observe` ещё
+    раз — последний пересчёт увидит уже расставленную картину.
+    """
+    crawl_id = uuid.uuid4()
+    await _observe_one(session, source, outcome, crawl_id, unavailable_kind)
+    await session.execute(
+        sa.text("UPDATE source_observation SET observed_at = :moment WHERE crawl_id = :crawl_id"),
+        {"moment": observed_at, "crawl_id": crawl_id},
+    )
+    await session.flush()
+
+
+async def decisions_at_stage_at(
+    session: AsyncSession,
+    source: Source | None,
+    stage: PipelineStage,
+    pairs: Sequence[tuple[dt.datetime, Outcome]],
+) -> None:
+    """Решения НЕ стадии загрузки с ЗАДАННЫМИ метками — пара к `attempts_at`,
+    которая умеет только стадию загрузки.
+
+    Нужна затем, что окно `decided_at` есть не только у знаменателя метрики:
+    отказы ворот на страницах (`page_refusals` в `metrics._subset_coverage`)
+    отбираются своим окном, и снятие этого окна сюита не замечала — все решения
+    прогона лежат внутри любого окна, каким его берут сцены.
+    """
+    config_snapshot_id = await _snapshot(session)
+    for step, (moment, outcome) in enumerate(pairs):
+        await ensure_decision_partition(session, moment.date().replace(day=1))
+        session.add(
+            _decision(
+                decided_at=moment,
+                stage=stage,
+                outcome=outcome,
+                reason=f"решение стадии {stage.value} #{step} на заданной метке: {outcome.value}",
+                source=source,
+                url_normalized=f"https://staged.example/{stage.value}/{step}",
+                config_snapshot_id=config_snapshot_id,
+            )
+        )
+    await session.flush()
 
 
 async def create_subset(

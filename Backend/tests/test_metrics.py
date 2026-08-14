@@ -23,6 +23,9 @@ from acceptance_data import (
     decisions_at_stage as _decisions_at_stage,
 )
 from acceptance_data import (
+    decisions_at_stage_at as _decisions_at_stage_at,
+)
+from acceptance_data import (
     failed_group_decisions as _failed_group_decisions,
 )
 from acceptance_data import (
@@ -33,6 +36,9 @@ from acceptance_data import (
 )
 from acceptance_data import (
     observe as _observe,
+)
+from acceptance_data import (
+    observe_at as _observe_at,
 )
 from acceptance_data import (
     same_instant_attempts as _same_instant_attempts,
@@ -1283,16 +1289,143 @@ async def test_coverage_classifies_by_the_last_observation_of_the_window(session
     """МОДЕЛЬ СЧЁТА НАЗВАНА: причина берётся по ПОСЛЕДНЕМУ наблюдению окна, тем
     же полным порядком (`observed_at DESC, id DESC`), что и «последнее решение»
     в самой метрике. Иначе источник, полдня лежавший и к вечеру поднявшийся,
-    вечно числился бы недоступным."""
+    вечно числился бы недоступным.
+
+    МЕТКИ РАЗВЕДЕНЫ ВО ВРЕМЕНИ, и это исправление, а не украшение. Прежняя
+    редакция ставила оба наблюдения обычным `observe`, то есть в одну и ту же
+    метку: `observed_at` получает умолчание `now()` = `transaction_timestamp()`,
+    неподвижное внутри транзакции, а сессия теста и есть одна транзакция.
+    Порядок тогда задавал только `id`, и мутация `observed_at.desc()` ->
+    `.asc()` — то есть «первое наблюдение вместо последнего» — оставляла сюиту
+    зелёной (воспроизведено, 1124 passed). Теперь недоступность записана утром,
+    подъём — вечером, и первый ключ порядка что-то значит."""
     recovered = await _source(session, "https://recovered.example/", name="поднявшийся")
     await subset_of("этап-1", reachable=[recovered])
-    await _observe(session, recovered, Outcome.ROBOTS_DISALLOWED, unavailable_kind="unreachable")
-    await _observe(session, recovered, Outcome.ACCEPTED)
+    morning = datetime(2026, 3, 1, 9, tzinfo=UTC)
+    evening = datetime(2026, 3, 1, 21, tzinfo=UTC)
+    await _observe_at(
+        session,
+        recovered,
+        Outcome.ROBOTS_DISALLOWED,
+        observed_at=morning,
+        unavailable_kind="unreachable",
+    )
+    await _observe_at(session, recovered, Outcome.ACCEPTED, observed_at=evening)
 
     coverage = (
         await download_success_rate(session, since=_WIDE_SINCE, until=_WIDE_UNTIL, subset="этап-1")
     ).coverage
     assert (coverage.unreachable, coverage.crawled_without_pages) == (0, 1)
+
+
+async def test_coverage_does_not_classify_a_source_by_an_observation_outside_the_window(
+    session, subset_of
+):
+    """ОКНО У ПОСЛЕДНЕГО НАБЛЮДЕНИЯ ЕСТЬ, и оно значит ровно то, что говорит:
+    наблюдение, сделанное ДО окна, о поведении источника В ОКНЕ не говорит
+    ничего. Источник, обойдённый в прошлом месяце и не обойдённый в этом, —
+    «не обходился», а не «недоступен».
+
+    Снятие условия `since <= observed_at < until` у `last_observation`
+    оставляло сюиту зелёной (воспроизведено, 1124 passed): во всех прежних
+    сценах наблюдения ставились «сейчас», а окна брались заведомо широкими
+    (2000-2100), поэтому наблюдение лежало внутри окна ВСЕГДА, и отличить
+    «внутри» от «где угодно» было нечем.
+
+    ОБЛАСТЬ ЭТОЙ ОШИБКИ У́ЖЕ, ЧЕМ КАЖЕТСЯ, и это стоит назвать, а не
+    промолчать: `last_observation` классифицирует ТОЛЬКО МОЛЧАВШИЕ источники —
+    те, у кого в окне нет ни одного решения стадии загрузки. Знаменатель
+    приёмочной метрики от него не зависит вовсе; едет РАЗБИВКА ПРИЧИН
+    МОЛЧАНИЯ, то есть третье публикуемое число. Оно и стережётся здесь.
+    """
+    stale = await _source(session, "https://stale.example/", name="обойдённый в прошлом месяце")
+    await subset_of("этап-1", reachable=[stale])
+    await _observe_at(
+        session, stale, Outcome.SOURCE_UNREACHABLE, observed_at=datetime(2026, 2, 1, tzinfo=UTC)
+    )
+
+    coverage = (
+        await download_success_rate(
+            session,
+            since=datetime(2026, 3, 1, tzinfo=UTC),
+            until=datetime(2026, 3, 2, tzinfo=UTC),
+            subset="этап-1",
+        )
+    ).coverage
+    assert (coverage.not_crawled, coverage.unreachable) == (1, 0), (
+        "источник отнесён к недоступным по наблюдению ЗА пределами окна: разбивка "
+        "причин молчания стала описывать не тот период, о котором её спросили"
+    )
+
+
+async def test_coverage_does_not_count_page_refusals_made_outside_the_window(session, subset_of):
+    """У ОТКАЗОВ ВОРОТ НА СТРАНИЦАХ СВОЁ ОКНО, и оно не декоративно. Снятие
+    условия `since <= decided_at < until` у `page_refusals` оставляло сюиту
+    зелёной (воспроизведено, 1124 passed) ровно по той же причине, что и у
+    соседа: все решения прогона лежали внутри любого окна, каким его брали
+    сцены.
+
+    Сцена: источник обойдён В окне и новых адресов не дал, а запреты его
+    страниц относятся к прошлому месяцу — тогда он был закрыт правилом, сейчас
+    уже нет. Правильный ответ — «обойдён, адресов не дал»; ответ без окна —
+    «запрещён правилом», то есть система объявила бы законным исключением
+    источник, который сегодня ничего не запрещает.
+    """
+    reopened = await _source(session, "https://reopened.example/", name="переставший запрещать")
+    await subset_of("этап-1", reachable=[reopened])
+    since = datetime(2026, 3, 1, tzinfo=UTC)
+    until = datetime(2026, 3, 2, tzinfo=UTC)
+    await _observe_at(
+        session, reopened, Outcome.ACCEPTED, observed_at=datetime(2026, 3, 1, 12, tzinfo=UTC)
+    )
+    await _decisions_at_stage_at(
+        session,
+        reopened,
+        PipelineStage.GATE,
+        [(datetime(2026, 2, 10, tzinfo=UTC), Outcome.ROBOTS_DISALLOWED)] * 3,
+    )
+
+    coverage = (
+        await download_success_rate(session, since=since, until=until, subset="этап-1")
+    ).coverage
+    assert (coverage.crawled_without_pages, coverage.robots_forbidden) == (1, 0), (
+        "прошлогодние отказы ворот объявили источник запрещённым сегодня"
+    )
+
+
+async def test_a_source_that_fell_after_its_pages_were_refused_is_unreachable_not_forbidden(
+    session, subset_of
+):
+    """ПОРЯДОК ВЕТВЕЙ РАЗБОРА ПРИЧИН МОЛЧАНИЯ СУЩЕСТВЕН, и до этой сцены его не
+    держало ничто: подъём ветки «отказы ворот на страницах» выше ветки
+    «недоступен» оставлял сюиту зелёной (воспроизведено, 1124 passed).
+
+    Различить их можно только на источнике, у которого истинны ОБА условия
+    сразу, а такого источника в сюите не было: сцена отказов ворот брала
+    источник с успешным обходом, сцена недоступности — источник вовсе без
+    отказов. Здесь источник сначала обходился и его страницы отвергались
+    воротами, а потом хост лёг.
+
+    ПОЧЕМУ ПОРЯДОК ИМЕННО ТАКОЙ. Причина берётся по ПОСЛЕДНЕМУ наблюдению —
+    то есть по тому, в каком состоянии источник находится СЕЙЧАС. Лежащий хост
+    это потерянный материал, и он обязан попасть в `unreachable`, где его
+    увидят; `robots_forbidden` означает «законное исключение, потери нет», и
+    источник, спрятанный туда, перестал бы требовать разбирательства. Отказы
+    ворот — свойство ПРОШЛЫХ страниц, недоступность — свойство источника
+    сейчас, и второе главнее.
+    """
+    fallen = await _source(session, "https://fallen.example/", name="упал после отказов")
+    await subset_of("этап-1", reachable=[fallen])
+    await _decisions_at_stage(session, fallen, PipelineStage.GATE, [Outcome.ROBOTS_DISALLOWED] * 2)
+    await _observe(session, fallen, Outcome.SOURCE_UNREACHABLE)
+
+    coverage = (
+        await download_success_rate(session, since=_WIDE_SINCE, until=_WIDE_UNTIL, subset="этап-1")
+    ).coverage
+    assert (coverage.unreachable, coverage.robots_forbidden) == (1, 0), (
+        "лежащий хост записан в «запрещён правилом»: потерянный материал спрятан "
+        "под ярлык законного исключения и разбирательства больше не требует"
+    )
 
 
 async def test_coverage_reasons_add_up_to_the_silent_sources(session, subset_of):

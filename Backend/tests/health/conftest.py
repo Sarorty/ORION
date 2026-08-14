@@ -231,27 +231,48 @@ def health(session: AsyncSession, settings: Settings) -> SourceHealth:
 
 @pytest.fixture
 def make_observations(
+    session: AsyncSession,
     health: SourceHealth,
 ) -> Callable[..., Awaitable[None]]:
     """Пачка наблюдений ПРОД-ПУТЁМ (`SourceHealth.after_crawl`), а не своей
     вставкой: доля неудач пересчитывается внутри него, и фикстура, кладущая
     строки мимо, проверяла бы SQL, которого в проде нет.
 
-    Неудачи идут ПЕРЕД успехами: окно считается по `observed_at DESC, id DESC`,
-    а `observed_at` внутри одной транзакции у всех строк одинаков (`now()`
-    неподвижен), поэтому порядок в окне задаёт именно `id` — и вытеснение
-    старых наблюдений новыми проверяется по-настоящему.
+    ПОРЯДОК В ОКНЕ ЗАДАЮТ ДВА КЛЮЧА, И ПРОВЕРЯЮТСЯ ОНИ РАЗНЫМИ СЦЕНАМИ. Окно
+    считается по `observed_at DESC, id DESC`. Внутри одной транзакции
+    `observed_at` у всех строк ОДИНАКОВ (`now()` — это
+    `transaction_timestamp()`, неподвижный), а сессия теста и есть одна
+    транзакция: значит без `aged_by` порядок задаёт ровно `id`, и такая сцена
+    сторожит ВТОРОЙ ключ.
+
+    ПЕРВЫЙ ключ без `aged_by` не сторожится вовсе, и это не мелочь: при равных
+    метках `observed_at DESC` и `observed_at ASC` дают ОДИН И ТОТ ЖЕ ответ,
+    поэтому мутация `DESC -> ASC` — то есть окно пятидесяти САМЫХ СТАРЫХ обходов
+    вместо пятидесяти последних — оставалась зелёной на всей сюите
+    (воспроизведено, 1124 passed). `aged_by` отправляет только что записанную
+    пачку в прошлое точечным `UPDATE` по её `crawl_id`, и первый ключ начинает
+    что-то значить. Переносится ДАННОЕ, а не поведение: пишет строки по-прежнему
+    прод-путь, подменять его нечем.
     """
 
-    async def make(observed: Source, *, failures: int, successes: int) -> None:
+    async def make(
+        observed: Source,
+        *,
+        failures: int,
+        successes: int,
+        aged_by: timedelta | None = None,
+    ) -> None:
+        written: list[uuid.UUID] = []
         for outcome, count in (
             (Outcome.SOURCE_UNREACHABLE, failures),
             (Outcome.ACCEPTED, successes),
         ):
             for _ in range(count):
+                crawl_id = uuid.uuid4()
+                written.append(crawl_id)
                 await health.after_crawl(
                     CrawlObservation(
-                        crawl_id=uuid.uuid4(),
+                        crawl_id=crawl_id,
                         source_id=observed.id,
                         task_id=None,
                         outcome=outcome,
@@ -271,6 +292,15 @@ def make_observations(
                         unavailable_kind=None,
                     )
                 )
+        if aged_by is not None:
+            await session.execute(
+                sa.text(
+                    "UPDATE source_observation SET observed_at = observed_at - CAST(:age AS interval) "
+                    "WHERE crawl_id = ANY(:ids)"
+                ),
+                {"age": aged_by, "ids": written},
+            )
+            await session.flush()
 
     return make
 
