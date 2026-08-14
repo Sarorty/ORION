@@ -6,7 +6,9 @@ import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 
-from orion_aggregator.collectors.feed import collect_feed
+from orion_aggregator.collectors.feed import FeedCollector, collect_feed
+from orion_aggregator.collectors.protocol import SkipReason
+from orion_aggregator.config import get_settings
 
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "http"
 
@@ -115,6 +117,38 @@ _ATOM_PUBLISHED_ONLY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 """Запись, у которой есть `<published>`, но НЕТ `<updated>`, — вход, на котором
 `FeedParserDict.__getitem__` тихо подставляет одно поле вместо другого."""
 
+_NO_DATE_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Записи без даты</title>
+  <id>https://a.example/feed/</id>
+  <updated>2026-08-01T12:00:00Z</updated>
+  <entry>
+    <title>Запись без единой метки времени</title>
+    <link href="https://a.example/blog/no-date/" rel="alternate"/>
+    <id>tag:a.example,2026:no-date</id>
+  </entry>
+</feed>
+""".encode()
+"""Ни `<published>`, ни `<updated>` у записи нет вовсе — у ленты они есть, но
+на уровне канала, и на запись feedparser их не переносит."""
+
+_UNPARSABLE_DATE_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Дата есть, разобрать нельзя</title>
+  <id>https://a.example/feed/</id>
+  <updated>2026-08-01T12:00:00Z</updated>
+  <entry>
+    <title>Дата словами</title>
+    <link href="https://a.example/blog/worded-date/" rel="alternate"/>
+    <id>tag:a.example,2026:worded-date</id>
+    <published>вчера вечером</published>
+  </entry>
+</feed>
+""".encode()
+"""Проверено прогоном на feedparser 6: ключ `published_parsed` у такой записи
+ПРИСУТСТВУЕТ со значением `None`, а сырой `published` несёт исходную строку.
+Ровно на этой разнице и держится различение «даты нет» и «дату не разобрали»."""
+
 _RSS_PUBDATE_ONLY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
   <channel>
@@ -134,7 +168,7 @@ _RSS_PUBDATE_ONLY_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 def test_three_entries_are_parsed_with_links_resolved_against_the_same_host() -> None:
     content = (_FIXTURES_DIR / "unit42_feed.xml").read_bytes()
     result = collect_feed(content, "https://a.example/feed/")
-    assert result.skipped == 0
+    assert result.skipped == {}
     # normalize_url снимает завершающий "/" (см. domain/url.py,
     # _normalize_path) — url_normalized НЕ совпадает с исходной ссылкой
     # из ленты побайтово, это ожидаемо и проверяется отдельно в domain/url.
@@ -162,7 +196,7 @@ def test_a_relative_link_is_resolved_against_the_final_url_not_the_feed_id() -> 
     редиректа на поддомен) явно ДРУГОЙ, чем `<id>` внутри самой ленты —
     и именно он обязан победить."""
     result = collect_feed(_RELATIVE_LINKS_FEED, "https://redirected.a.example/feed/")
-    assert result.skipped == 0
+    assert result.skipped == {}
     assert len(result.entries) == 1
     assert result.entries[0].url_normalized == "https://redirected.a.example/blog/relative-entry"
 
@@ -201,13 +235,20 @@ def test_entries_whose_link_does_not_normalize_are_skipped_and_counted() -> None
     чтобы зажурналировать их, а не потерять молча.
 
     Обе ветки отказа считаются в один и тот же `skipped`, и обе обязаны в нём
-    оказаться: первая запись фикстуры не имеет ссылки ВОВСЕ (ветка
-    `if not link`), вторая ведёт на неподдерживаемую схему (ветка
+    оказаться ПОД РАЗНЫМИ ИМЕНАМИ: первая запись фикстуры не имеет ссылки
+    ВОВСЕ (ветка `if not link`), вторая ведёт на неподдерживаемую схему (ветка
     `resolved is None`). Пока у первой записи стоял `<id>`, `feedparser`
     подставлял его в `entry.link`, и первая ветка не исполнялась — см.
-    докстринг фикстуры."""
+    докстринг фикстуры.
+
+    Третья запись фикстуры («Годная ссылка») даты не несёт, поэтому в том же
+    словаре стоит и `no_date`: она НЕ отброшена и осталась в `entries`."""
     result = collect_feed(_BROKEN_LINK_FEED, "https://a.example/feed/")
-    assert result.skipped == 2  # без ссылки вовсе + неподдерживаемая схема (ftp)
+    assert result.skipped == {
+        SkipReason.NO_LINK: 1,  # без ссылки вовсе
+        SkipReason.LINK_NOT_NORMALIZED: 1,  # неподдерживаемая схема (ftp)
+        SkipReason.NO_DATE: 1,  # у годной записи нет даты — но она не потеряна
+    }
     assert len(result.entries) == 1
     assert result.entries[0].url_normalized == "https://a.example/blog/valid"
 
@@ -225,7 +266,7 @@ def test_an_entry_with_an_empty_link_href_is_skipped_not_resolved_to_the_feed_it
     беззвучна."""
     result = collect_feed(_EMPTY_LINK_HREF_FEED, "https://a.example/feed/")
     assert result.entries == []
-    assert result.skipped == 1
+    assert result.skipped == {SkipReason.NO_LINK: 1}
 
 
 def test_payload_keeps_every_string_field_of_the_entry() -> None:
@@ -260,3 +301,43 @@ def test_payload_does_not_invent_a_field_the_entry_does_not_have() -> None:
     assert payload["published"] == "2026-05-01T08:00:00Z"
     assert "updated" not in payload
     assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
+
+
+def test_a_missing_date_and_an_unparsable_date_are_two_different_reasons() -> None:
+    """Р11 и весь смысл словаря причин: «даты нет» — молчание источника,
+    «дату не разобрали» — НАШ провал разбора. Действия у них противоположные
+    (идти к источнику против чинить разбор), и под одним именем они и слились у
+    предшественника в 3 162 одинаковых сообщения.
+
+    Обе половины проверяются рядом и на разных лентах: тест, знающий только
+    одну причину, зелен и тогда, когда вторая никогда не выставляется."""
+    unparsable = collect_feed(_UNPARSABLE_DATE_FEED, "https://a.example/feed/")
+    assert unparsable.skipped == {SkipReason.DATE_NOT_PARSED: 1}
+
+    missing = collect_feed(_NO_DATE_FEED, "https://a.example/feed/")
+    assert missing.skipped == {SkipReason.NO_DATE: 1}
+
+
+def test_an_entry_without_a_date_is_counted_but_not_thrown_away() -> None:
+    """Счётчик отражает КАЧЕСТВО РАЗБОРА, а не потерю материала: у записи без
+    даты есть адрес, по нему можно идти, и выбросить её значило бы потерять
+    статью из-за отсутствующей метки времени. Ровно этим отличается пропуск по
+    дате от пропуска по ссылке — по второй идти некуда."""
+    result = collect_feed(_NO_DATE_FEED, "https://a.example/feed/")
+    assert [entry.url_normalized for entry in result.entries] == ["https://a.example/blog/no-date"]
+    assert result.entries[0].published_at is None
+
+
+def test_the_feed_collector_answers_the_common_contract_and_ignores_the_rules() -> None:
+    """Обёртка сборщика обязана давать РОВНО ТО ЖЕ, что функция: таблица выбора
+    по типу источника не должна знать, что один из её сборщиков — функция.
+    `rules` лента игнорирует, и это проверяется непустыми правилами: молча
+    упавшая на них обёртка иначе была бы неотличима от работающей."""
+    content = (_FIXTURES_DIR / "unit42_feed.xml").read_bytes()
+    # Настройки лента не использует, но конструктор у всех сборщиков один:
+    # таблица выбора не должна знать, кому из них они нужны (см.
+    # `collectors.registry`).
+    collected = FeedCollector(get_settings()).collect(
+        content, "https://a.example/feed/", {"date_selector": ".published"}
+    )
+    assert collected == collect_feed(content, "https://a.example/feed/")

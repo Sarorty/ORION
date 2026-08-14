@@ -40,8 +40,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-import sqlalchemy as sa
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
@@ -51,9 +50,10 @@ from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
+from orion_aggregator.pipeline import RoundResult
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
 
-from .conftest import _load_fixture, _Route
+from .conftest import _load_fixture, _Route, advance_clock_to, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -119,7 +119,28 @@ async def _batch_of_five(session, http_routes, blob_store, poisoned_index: int) 
     return sources
 
 
+async def _refreshed(session, *sources: Source) -> None:
+    """Перечитать строки источников ЯВНО — после круга, в котором задача упала.
+
+    Откат транзакции упавшей задачи (`run_once`, докстринг `pipeline.py`, п.2)
+    ГАСИТ атрибуты всех объектов сессии. Раньше это ничего не значило: до задачи
+    8 отравленное хранилище бросало исключение раньше, чем круг успевал
+    обратиться к базе, транзакции не было вовсе, и `rollback()` был холостым.
+    Теперь круг читает строку реестра ДО похода в сеть — ворота вежливости
+    спрашивают у неё переопределение куратора, — поэтому откат стал настоящим.
+
+    Это свойство САВЕПОЙНТНОЙ сессии тестов, где конвейер и тест делят одну
+    сессию (см. `pipeline_session_factory` в `conftest.py`); в проде у них разные
+    соединения, и погасить объекты теста конвейеру нечем. Обращение к погашенному
+    атрибуту в асинхронном коде — не ленивая подгрузка, а `MissingGreenlet`,
+    поэтому перечитывание здесь явное.
+    """
+    for source in sources:
+        await session.refresh(source)
+
+
 async def _collect_task(session, source: Source) -> Task:
+    await _refreshed(session, source)
     row = await session.execute(
         select(Task)
         .where(Task.source_id == source.id, Task.kind == TaskKind.COLLECT_LIST)
@@ -129,6 +150,7 @@ async def _collect_task(session, source: Source) -> Task:
 
 
 async def _decisions_of(session, source: Source) -> list[Decision]:
+    await _refreshed(session, source)
     rows = await session.execute(select(Decision).where(Decision.source_id == source.id))
     return list(rows.scalars().all())
 
@@ -147,10 +169,14 @@ async def test_a_poisoned_task_does_not_kill_the_rest_of_the_batch(
     # Одна пачка — все пять задач: пять хостов, `_CLAIM_BATCH_SIZE = 8`.
     # До правки этот вызов бросал OSError отравленной задачи наружу.
     processed = await pipeline.run_once("w1")
-    assert processed == 5
+    assert processed.claimed == 5
+    # Четыре здоровых задачи очередь покинули, отравленная ушла в повтор —
+    # ровно та разница между `claimed` и `settled`, ради которой заведён
+    # второй счётчик (Р1).
+    assert processed.settled == 4
 
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
+    await _refreshed(session, *sources)
 
     # Хвост дошёл до полки: четыре здоровых источника дали по публикации.
     publications = await session.execute(select(Publication))
@@ -223,30 +249,112 @@ async def test_a_task_that_dies_writes_the_reason_to_the_journal(
     poisoned = sources[0]
     await pipeline.enqueue_source(poisoned)
 
-    for _ in range(settings.task_max_attempts):
-        assert await pipeline.run_once("w1") == 1
+    # Предпосылка теста, а не украшение: при нулевом пределе попыток цикл ниже
+    # не выполнится ни разу, и тест упал бы `NameError` на `last_round` вместо
+    # отказа по существу — `.env` разработчика превратил бы осмысленное
+    # падение в невнятное (та же болезнь, от которой стоит сторож на фикстуру
+    # `settings` в `test_round_result.py`).
+    assert settings.task_max_attempts > 0, (
+        "тест о смерти задачи по исчерпании попыток вакуумен при нулевом пределе попыток"
+    )
+    last_round: RoundResult | None = None
+    for attempt in range(1, settings.task_max_attempts + 1):
+        last_round = await pipeline.run_once("w1")
+        assert last_round.claimed == 1
+        assert last_round.settled == (1 if attempt == settings.task_max_attempts else 0), (
+            "очередь покидает только умершая задача, а не каждая упавшая"
+        )
+        if attempt == settings.task_max_attempts:
+            break
         # Время идёт: бэкофф, выставленный `fail()`, отодвигает `run_after` на
         # минуту вперёд, и следующий `claim()` иначе не нашёл бы задачу
-        # готовой. Двигаем именно `run_after`, а не системные часы.
-        await session.execute(
-            sa.update(Task)
-            .where(Task.status == TaskStatus.READY)
-            .values(run_after=sa.func.clock_timestamp())
-        )
+        # готовой. Двигаем именно срок, а не системные часы, — и ровно тот,
+        # который круг САМ назвал (прежний ручной `UPDATE` двигал все готовые
+        # задачи без разбора).
+        assert last_round.next_ready_at is not None
+        await advance_clock_to(session, last_round.next_ready_at)
         await session.commit()
+
+    # Задача умерла — будить больше некого, и это тоже часть контракта:
+    # `None` означает «готовых задач нет вовсе».
+    assert last_round is not None
+    assert last_round.next_ready_at is None
 
     task = await _collect_task(session, poisoned)
     assert task.status == TaskStatus.DEAD
     assert task.attempts == settings.task_max_attempts
 
-    deaths = [
-        d for d in await _decisions_of(session, poisoned) if d.details.get("task_status") == "dead"
-    ]
+    decisions = await _decisions_of(session, poisoned)
+    # Записи о ПОПЫТКАХ остаются на стадии задачи и в прежнем числе: это
+    # единственный след каждой из них, и вынести их из знаменателя Р9 значило
+    # бы улучшать метрику потерей материала (задача 4, шаг 6).
+    attempts_recorded = [d for d in decisions if d.stage == "collect"]
+    assert len(attempts_recorded) == settings.task_max_attempts
+
+    # Признак смерти по-прежнему `details["task_status"]`, а не текст причины
+    # (он для человека), — но с задачи 4 смерть пишется ОТДЕЛЬНОЙ записью
+    # стадии `queue`, и последняя попытка сообщает тот же фактический статус
+    # из `FailResult`. Стадия в фильтре разделяет эти две строки: «исход
+    # попытки» и «судьба задачи» — разные высказывания.
+    deaths = [d for d in decisions if d.details.get("task_status") == "dead" and d.stage == "queue"]
     assert len(deaths) == 1
     death = deaths[0]
     assert death.outcome == Outcome.UNKNOWN_FAILURE
     assert death.outcome_group == OutcomeGroup.EXTRACT_FAILED
-    assert death.stage == "collect"
     assert death.reason.strip()
     assert death.details["attempts"] == settings.task_max_attempts
     assert str(task.id) == death.details["task_id"]
+    # Адрес в записи о смерти берётся из колонки `task.url_raw` (Р4) — это
+    # ВТОРАЯ голова записи о смерти, путь `fail()`; первую (сторож аренды)
+    # сторожит `tests/queue`. Без этой строки задача, поставленная без
+    # `url_raw`, уезжала бы в журнал с `NULL` и молча выпадала из метрики
+    # повторных скачиваний, которая считается по журналу.
+    assert death.url_raw == poisoned.entry_point_url, (
+        f"в записи о смерти нет исходного адреса задачи: {death.url_raw!r}"
+    )
+
+
+async def test_a_failure_recorded_after_the_task_changed_hands_says_so(
+    session, pipeline, http_routes, blob_store, queue, monkeypatch
+):
+    """`_record_task_failure` пишет в журнал СУДЬБУ задачи. Когда `fail()`
+    отвечает `recorded is False`, написать «возвращена в очередь» значит
+    соврать журналу, по которому считаются метрики, — та самая болезнь
+    предшественника, ради которой журнал и заведён."""
+    sources = await _batch_of_five(session, http_routes, blob_store, poisoned_index=0)
+    poisoned = sources[0]
+    await pipeline.enqueue_source(poisoned)
+
+    # Перехват задачи другим воркером — между `claim()` и записью отказа.
+    # Точка врезки именно здесь, а не в хранилище: `run_once` откатывает
+    # транзакцию упавшей задачи целиком (докстринг `pipeline.py`, п.2), и
+    # смена владельца, сделанная ДО отката, откатилась бы вместе с записями
+    # задачи, то есть сцена бы не состоялась. Подмена делегирует настоящему
+    # `fail()` — сверка владельца исполняется по-настоящему, а не имитируется.
+    real_fail = queue.fail
+
+    async def hand_over_then_fail(task_id, worker_id, outcome, retry_after, *, error):
+        await session.execute(update(Task).where(Task.id == task_id).values(worker_id="w2"))
+        return await real_fail(task_id, worker_id, outcome, retry_after, error=error)
+
+    monkeypatch.setattr(queue, "fail", hand_over_then_fail)
+
+    round_result = await pipeline.run_once("w1")
+
+    assert round_result.claimed == 1
+    assert round_result.settled == 0, "отказ, который очередь не приняла, засчитан за уход из неё"
+
+    task = await _collect_task(session, poisoned)
+    assert task.status == TaskStatus.RUNNING, "чужая задача сброшена нашим отказом"
+    assert task.worker_id == "w2"
+    assert task.last_outcome is None, "исход нашего падения записан в чужую задачу"
+
+    decisions = await _decisions_of(session, poisoned)
+    assert len(decisions) == 1
+    recorded = decisions[0]
+    assert recorded.details["task_status"] == TaskStatus.RUNNING.value, (
+        "в журнале стоит не тот статус, который вернул FailResult"
+    )
+    assert "возвращена в очередь" not in recorded.reason, (
+        "журнал сообщает о возврате задачи в очередь, которого не было"
+    )

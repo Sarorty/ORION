@@ -11,9 +11,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-import sqlalchemy as sa
 from sqlalchemy import func, select
 
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
@@ -23,6 +23,8 @@ from orion_aggregator.models.raw_item import RawItem
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
 from orion_aggregator.queue.protocol import TaskKind, TaskStatus
+
+from .conftest import advance_clock_to, drain
 
 pytestmark = pytest.mark.asyncio
 
@@ -38,11 +40,12 @@ async def _all_decisions(session) -> list[Decision]:
 
 
 async def test_one_source_goes_through_the_whole_pipeline(session, queue, pipeline, source):
-    """Критерий готовности этапа 0."""
+    """Критерий готовности этапа 0, в честной форме цикла (Р1): круг, сон до
+    названного им `next_ready_at`, остановка только по `None`. Прежний
+    `while n := await run_once(...)` при боевом интервале ворот обрабатывал
+    одну задачу и останавливался, оставив полку пустой."""
     await pipeline.enqueue_source(source)
-    processed = 0
-    while n := await pipeline.run_once("w1"):
-        processed += n
+    await drain(pipeline, session)
     publications = await _all_publications(session)
     assert len(publications) == 3
     assert all(p.content_sha256 for p in publications)
@@ -74,8 +77,7 @@ async def test_a_publication_points_at_the_raw_item_it_came_from(session, pipeli
     Именно `payload` сырья — вход для переизвлечения на этапах 1-2, поэтому
     ссылка нужна точная."""
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
     publications = await _all_publications(session)
     assert publications
@@ -99,8 +101,7 @@ async def test_the_raw_item_keeps_the_payload_of_the_feed_entry_it_came_from(
     доносит его от `collect_feed` до строки сырья.
     """
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
     raw_items = list((await session.execute(select(RawItem))).scalars().all())
     assert raw_items  # непусто — иначе цикл ниже проходит вакуумно
@@ -127,12 +128,10 @@ async def test_every_step_writes_a_typed_outcome_to_the_journal(session, pipelin
     бы смысла ни при каком исходе.
     """
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
     decisions = await _all_decisions(session)
     assert decisions  # непусто — иначе проверка ниже проходит вакуумно
@@ -201,7 +200,7 @@ async def test_an_oversized_entry_point_is_journalled_with_the_specific_outcome(
 
     await pipeline.enqueue_source(oversized_source)
     processed = await pipeline.run_once("w1")
-    assert processed == 1
+    assert processed.claimed == 1
 
     decisions = await session.execute(
         select(Decision).where(Decision.source_id == oversized_source.id)
@@ -213,7 +212,7 @@ async def test_an_oversized_entry_point_is_journalled_with_the_specific_outcome(
 
 
 async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outcome(
-    session, pipeline
+    session, pipeline, settings: Settings
 ):
     """Тот же дефект (Finding 1), но на пути `FETCH_PAGE`:
     `Pipeline._process_fetch_page` пишет `result.outcome` не только в
@@ -227,7 +226,15 @@ async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outco
     исходом и пустым `content_sha256`, которую нельзя переписать
     (`upsert` умеет только `DO NOTHING`) и которая навсегда закрывала адрес
     для ворот. Проверка исхода никуда не делась, она переехала в `fetch` и
-    в журнал, где ей и место: полка хранит материал, а не следы неудач."""
+    в журнал, где ей и место: полка хранит материал, а не следы неудач.
+
+    ЧИСЛО СТРОК УТВЕРЖДАЕТСЯ, а не подразумевается. До задачи 4 здесь стоял
+    `scalar_one()` — «ровно одна строка», — и ослабление его до «хотя бы одна»
+    стоило теста: мутация `RESPONSE_TOO_LARGE: OutcomeRouting(False, False)` →
+    `(True, False)` теряет повторы ровно для того исхода, которым этот тест и
+    занят, и с «хотя бы одной» остаётся зелёной (измерено). Число названо через
+    `settings.task_max_attempts`: «сколько попыток» — вопрос к настройке,
+    «каждая попытка оставила строку своего исхода» — к слою загрузок."""
     source = Source(
         name="Oversized Article Source",
         home_url="https://a.example/oversized-article-source/",
@@ -239,15 +246,19 @@ async def test_an_oversized_article_produces_a_fetch_row_with_the_specific_outco
     await session.flush()
 
     await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
+    await drain(pipeline, session)
 
-    fetch_row = await session.execute(
+    # Строк ровно столько, сколько было попыток: с задачи 4 `response_too_large`
+    # (группа «взять не удалось») не закрывает задачу, а возвращает её в очередь
+    # до исчерпания попыток. Список, а не множество: множество исходов зелено и
+    # при одной строке, а потеря повторов — ровно та поломка, от которой стоит
+    # эта проверка.
+    fetch_rows = await session.execute(
         select(Fetch).where(Fetch.url_normalized == "https://a.example/huge")
     )
-    fetch = fetch_row.scalar_one()
-    assert fetch.outcome == "response_too_large"
-    assert fetch.content_sha256 is None  # ничего не сохранено в хранилище
+    fetches = list(fetch_rows.scalars().all())
+    assert [f.outcome for f in fetches] == ["response_too_large"] * settings.task_max_attempts
+    assert all(f.content_sha256 is None for f in fetches)  # ничего не сохранено в хранилище
 
     publication_row = await session.execute(
         select(Publication).where(Publication.url_normalized == "https://a.example/huge")
@@ -278,17 +289,29 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     возвращает упавшую задачу в очередь через `fail()`. Проверяемое
     свойство при этом то же самое и проверяется тем же способом — строка
     `fetch` на один адрес обязана остаться ровно одна.
+
+    «Одна задача за вызов, потому что ворота» больше не стоит комментарием, а
+    проверяется прямо — `RoundResult.claimed` плюс непустой `next_ready_at`
+    (Р1): круг взял одну задачу И знает, что остались другие, которых он не
+    взял. Комментарий этого различить не мог.
     """
     await pipeline.enqueue_source(source)
     # COLLECT_LIST: пишет 3 RawItem, ставит 3 FETCH_PAGE. Хранилище пока не
     # вооружено — загрузка ленты обязана пройти как обычно.
     first = await pipeline.run_once("w1")
-    assert first == 1
+    assert first.claimed == 1
+    assert first.next_ready_at is not None
+    await advance_clock_to(session, first.next_ready_at)
 
     blob_store.armed = True
+    crashed_round = await pipeline.run_once("w1")
     # Ровно одна задача за вызов: все три статьи на одном хосте, а claim()
     # выдаёт не больше одной задачи на хост (`DISTINCT ON (host)`).
-    assert await pipeline.run_once("w1") == 1
+    assert crashed_round.claimed == 1
+    assert crashed_round.settled == 0, "упавшая задача очередь не покинула"
+    assert crashed_round.next_ready_at is not None, (
+        "две невзятые задачи того же хоста ждут ворот, а круг отчитался о пустой очереди"
+    )
     # Обёртка срабатывает один раз и сама себя разоружает — следующая
     # попытка записи того же (или любого другого) содержимого обязана
     # пройти без исключения.
@@ -317,25 +340,17 @@ async def test_a_crash_between_fetch_and_commit_does_not_duplicate_the_download(
     # внутри обработки.
     assert crashed_task.status == TaskStatus.READY
     far_future = datetime.now(UTC) + timedelta(seconds=settings.task_lease_s + 3600)
-    assert await queue.reap_expired(far_future) == 0
+    reaped = await queue.reap_expired(far_future)
+    assert (reaped.requeued, reaped.dead) == (0, [])
 
-    # Бэкофф после отказа отодвинул `run_after` на минуту вперёд — двигаем
-    # его обратно, чтобы не ждать реального времени: тест про повторное
-    # скачивание, а не про длительность паузы.
-    await session.execute(
-        sa.update(Task)
-        .where(Task.status == TaskStatus.READY)
-        .values(run_after=sa.func.clock_timestamp())
-    )
-    processed = 0
-    while n := await pipeline.run_once("w2"):
-        processed += n
-        await session.execute(
-            sa.update(Task)
-            .where(Task.status == TaskStatus.READY)
-            .values(run_after=sa.func.clock_timestamp())
-        )
-    assert processed >= 1
+    # Ждать реального времени незачем — тест про повторное скачивание, а не
+    # про длительность паузы. Отматывается ровно тот срок, который круг САМ
+    # назвал (`advance_clock_to`): прежний ручной `UPDATE task SET run_after`
+    # двигал ВСЕ готовые задачи без разбора, в том числе отложенную бэкоффом
+    # упавшую, — то есть открывал её раньше, чем очередь разрешила.
+    await advance_clock_to(session, crashed_round.next_ready_at)
+    result = await drain(pipeline, session, "w2")
+    assert (result.claimed, result.settled) == (3, 3)
 
     # Число строк fetch НА ОДИН url_normalized остаётся 1 — для ВСЕХ
     # адресов, не только для того, что попал под падение (порядок захвата

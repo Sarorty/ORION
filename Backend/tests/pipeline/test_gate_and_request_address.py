@@ -18,23 +18,26 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import func, select
 
+from orion_aggregator.collectors.protocol import SkipReason
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, OutcomeGroup
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.decision import Decision
-from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication, PublicationRepository
 from orion_aggregator.models.raw_item import RawItem
 from orion_aggregator.models.source import Source
 from orion_aggregator.models.task import Task
+from orion_aggregator.pipeline import _SKIP_JOURNAL_OUTCOME
 from orion_aggregator.queue.protocol import TaskKind
 
-from .conftest import _load_fixture, _Route
+from .conftest import _load_fixture, _Route, advance_clock_to, crawl_source, fetches_of
 
 pytestmark = pytest.mark.asyncio
 
@@ -69,6 +72,30 @@ def _atom_feed(*links: str) -> bytes:
     ).encode()
 
 
+def _atom_feed_with_date(published: str | None) -> bytes:
+    """Лента из одной записи с ЗАДАННОЙ меткой даты — или вовсе без неё.
+
+    Отдельно от `_atom_feed` затем, что тот всегда ставит разбираемую
+    `<published>`: различить «даты нет» и «дату не разобрали» на нём нельзя, а
+    именно эта разница и решает, каким исходом пропуск попадёт в журнал.
+    """
+    date_tag = f"<published>{published}</published>" if published is not None else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>Лента, собранная тестом</title>"
+        "<id>https://a.example/dated-feed/</id>"
+        "<updated>2026-08-01T12:00:00Z</updated>"
+        "<entry>"
+        "<title>Запись с меткой даты</title>"
+        '<link href="https://a.example/blog/campaign-one/" rel="alternate"/>'
+        "<id>https://a.example/blog/campaign-one/#1</id>"
+        f"{date_tag}"
+        "</entry>"
+        "</feed>"
+    ).encode()
+
+
 async def _feed_source(session, name: str, entry_point_url: str) -> Source:
     """`home_url` у каждого источника свой: `home_url_normalized` — UNIQUE."""
     source = Source(
@@ -83,22 +110,11 @@ async def _feed_source(session, name: str, entry_point_url: str) -> Source:
     return source
 
 
-async def _crawl(pipeline, source: Source) -> None:
-    await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
-
-
 async def _publication(session, url_normalized: str) -> Publication | None:
     row = await session.execute(
         select(Publication).where(Publication.url_normalized == url_normalized)
     )
     return row.scalar_one_or_none()
-
-
-async def _fetches(session, url_normalized: str) -> list[Fetch]:
-    rows = await session.execute(select(Fetch).where(Fetch.url_normalized == url_normalized))
-    return list(rows.scalars().all())
 
 
 async def _decisions(session, url_normalized: str) -> list[Decision]:
@@ -117,28 +133,40 @@ def _requested(recorded: list[httpx.Request], url: str) -> int:
 
 
 async def test_a_transient_fetch_failure_does_not_lose_the_publication(
-    session, pipeline, http_routes, recorded_requests
+    session, pipeline, http_routes, recorded_requests, settings: Settings
 ):
     """Прогон из 3.1 сверки: статья отдаёт 503 на первом обходе и 200 на
     втором. До правки второй обход не доходил до сети вовсе — адрес уже был
     в `raw_item`, ворота отклоняли его как дубль, и на полке навсегда
     оставалась строка с исходом `source_unreachable` и пустым
-    `content_sha256`."""
+    `content_sha256`.
+
+    С задачи 4 первый обход стоит не одной попытки, а всех отпущенных:
+    `source_unreachable` больше не закрывает задачу, и она возвращается в
+    очередь с растущей задержкой, пока не умрёт по исчерпании попыток. Это и
+    есть ожившие повторы, поэтому числа ниже названы через
+    `settings.task_max_attempts`. Проверяемое свойство от этого не меняется:
+    ВТОРОЙ обход обязан снова дойти до сети — ворота не считают адрес
+    разобранным, пока на полке нет публикации.
+    """
     article = "https://a.example/flaky"
     http_routes["https://a.example/flaky-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     http_routes[article] = _Route(503, _HTML, body=_load_fixture("unit42_article_1.html"))
     source = await _feed_source(session, "flaky", "https://a.example/flaky-feed/")
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
-    first_attempt = await _fetches(session, article)
-    assert [f.outcome for f in first_attempt] == [Outcome.SOURCE_UNREACHABLE]
+    first_attempt = await fetches_of(session, article)
+    assert [f.outcome for f in first_attempt] == [
+        Outcome.SOURCE_UNREACHABLE
+    ] * settings.task_max_attempts
 
     # Сервер починился.
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
-    assert _requested(recorded_requests, article) == 2  # второй обход реально дошёл до сети
+    # Второй обход реально дошёл до сети: попытки первого плюс одна удачная.
+    assert _requested(recorded_requests, article) == settings.task_max_attempts + 1
     publication = await _publication(session, article)
     assert publication is not None
     assert publication.outcome == Outcome.ACCEPTED
@@ -164,11 +192,11 @@ async def test_an_address_settled_with_a_terminal_outcome_is_rejected_by_the_gat
     )
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     gate = [d for d in await _decisions(session, settled) if d.stage == "gate"]
     assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
-    assert await _fetches(session, settled) == []
+    assert await fetches_of(session, settled) == []
     assert not any("campaign-one" in str(r.url) for r in recorded_requests)
     # Соседние записи той же ленты при этом обработаны как обычно — ворота
     # отсекают адрес, а не обход.
@@ -193,12 +221,13 @@ async def test_the_gate_predicate_closes_an_address_only_on_a_terminal_outcome(
     Стражей у правила «неудача не закрывает адрес» два, и до этого теста оба
     соседних теста (`test_a_transient_fetch_failure_does_not_lose_the_publication`
     и `test_a_failed_fetch_writes_fetch_and_journal_but_no_publication`)
-    смотрели только на ВТОРОГО — на проверку группы в `_process_fetch_page`,
-    которая не даёт конвейеру создать публикацию на исходах групп 3-4. Пока
-    нетерминальной публикации в базе не возникает, предикат ворот с фильтром
-    по `_TERMINAL_OUTCOMES` и без него ведёт себя одинаково, поэтому снятие
-    фильтра не роняло ни одного теста: набор давал зелёный свет на удаление
-    «избыточной» проверки, возвращающее дефект 3.1 сверки.
+    смотрели только на ВТОРОГО — на вопрос `closes_the_address` в
+    `_process_fetch_page`, который не даёт конвейеру создать публикацию на
+    исходах групп 3-4. Пока нетерминальной публикации в базе не возникает,
+    предикат ворот с фильтром по `_ADDRESS_CLOSING_OUTCOMES` и без него ведёт
+    себя одинаково, поэтому снятие фильтра не роняло ни одного теста: набор
+    давал зелёный свет на удаление «избыточной» проверки, возвращающее дефект
+    3.1 сверки.
 
     Здесь публикация кладётся в базу НАПРЯМУЮ через репозиторий, мимо
     конвейера, — ровно так, как её может создать другой путь (более поздний
@@ -254,79 +283,190 @@ async def test_a_non_terminal_publication_does_not_close_the_address_at_the_gate
     )
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     gate = [d for d in await _decisions(session, unsettled) if d.stage == "gate"]
     assert [d.outcome for d in gate] == []
     # Обход реально дошёл до сети — по ИСХОДНОМУ адресу (сверка 3.2).
     assert _requested(recorded_requests, "https://a.example/blog/campaign-one/") == 1
-    assert [f.outcome for f in await _fetches(session, unsettled)] == [Outcome.ACCEPTED]
+    assert [f.outcome for f in await fetches_of(session, unsettled)] == [Outcome.ACCEPTED]
 
 
 async def test_a_failed_fetch_writes_fetch_and_journal_but_no_publication(
-    session, pipeline, http_routes
+    session, pipeline, http_routes, settings: Settings
 ):
     """Ответ 1, пункт 2: полка хранит материал, а не следы неудач. Строка
     `fetch` и решение в журнале пишутся всегда — теряться не должно ничего,
-    но на полку неудачная загрузка не попадает."""
+    но на полку неудачная загрузка не попадает.
+
+    Строк и решений столько, сколько было попыток (задача 4: `bot_protection`
+    не закрывает задачу, она возвращается в очередь до исчерпания попыток), —
+    и решения стадии `fetch` считаются ОТДЕЛЬНО от записи о смерти задачи,
+    которая живёт на стадии `queue` ровно затем, чтобы не раздувать величину
+    «попыток на страницу»."""
     article = "https://a.example/bot-protected"
     http_routes["https://a.example/protected-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     source = await _feed_source(session, "protected", "https://a.example/protected-feed/")
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     assert await _publication(session, article) is None
-    fetches = await _fetches(session, article)
-    assert [f.outcome for f in fetches] == [Outcome.BOT_PROTECTION]
+    fetches = await fetches_of(session, article)
+    assert [f.outcome for f in fetches] == [Outcome.BOT_PROTECTION] * settings.task_max_attempts
     fetch_decisions = [d for d in await _decisions(session, article) if d.stage == "fetch"]
-    assert [d.outcome for d in fetch_decisions] == [Outcome.BOT_PROTECTION]
+    assert [d.outcome for d in fetch_decisions] == [
+        Outcome.BOT_PROTECTION
+    ] * settings.task_max_attempts
     assert all(d.reason for d in fetch_decisions)
 
 
-async def test_a_terminal_not_material_outcome_reaches_the_shelf_under_its_own_name(
-    session, pipeline, http_routes, recorded_requests
+async def test_a_bulletin_published_only_as_pdf_is_not_destroyed_by_its_content_type(
+    session, pipeline, settings, http_routes, recorded_requests
 ):
-    """Вторая половина ответа 1, пункт 2: полка хранит МАТЕРИАЛ — а «материал
-    оказался не тем» это тоже решение о материале, а не неудача.
+    """БЮЛЛЕТЕНЬ В PDF НА ЖИВОМ КОНВЕЙЕРЕ: адрес остаётся открытым, отказ виден.
 
-    Единственный живой путь к ТЕРМИНАЛЬНОМУ, но не `accepted` исходу на этапе
-    0 — `NOT_AN_ARTICLE` по названному сервером типу содержимого
-    (`fetching/classify.py`, `_NOT_ARTICLE_CONTENT_TYPES`).
-    До этого теста ни один тест конвейера такой публикации не создавал: вся
-    ветка `not_material` проверялась ТОЛЬКО вручную вставленной через
-    репозиторий строкой, поэтому `Publication.outcome` можно было заменить на
-    жёсткий `ACCEPTED`, и набор оставался зелёным.
+    ЧТО ЗДЕСЬ БЫЛО. Сцена та же, а утверждения — обратные: она проверяла, что
+    ответ `application/pdf` кладёт на полку публикацию с `not_an_article`, и
+    что второй обход к адресу уже не идёт. Финальное ревью нашло цену этой
+    конструкции в корпусе второго приёмочного прогона: источник IC3 (ФБР) —
+    пять бюллетеней ФБР/CISA, публикуемых ТОЛЬКО в PDF, и все пять уничтожены
+    молча. Адрес закрыт навсегда (`upsert` умеет только `DO NOTHING`), тело не
+    сохранено (на полку кладётся только `ACCEPTED`), счётчик неудач ОБНУЛЁН
+    (группа «материал оказался не тем» не считается неудачей), метрика
+    обобщённых исходов молчит (исход назван). Сто процентов выпуска источника
+    уничтожено, и ни один сигнал не загорелся.
 
-    Цена этой подмены — максимальная по правилу `fetching/classify.py`:
-    двоичный файл уезжает на полку как ПРИНЯТАЯ статья, а `_is_settled`
-    закрывает адрес навсегда (`upsert` умеет только `DO NOTHING`) — снаружи
-    такая строка неотличима от взятого материала. Обратная мутация (создавать
-    публикацию только на `ACCEPTED`) стоит дешевле, но противоположна:
-    `not_material` не оседает нигде, и адрес перекачивается на каждом обходе
-    вечно. Оба направления сторожит один тест, потому что оба живут в одном
-    условии.
+    ЧТО ПРОВЕРЯЕТСЯ ТЕПЕРЬ — три свойства отказа, а не одно имя:
+    публикации нет (адрес откроется этапу 2 или 5), счётчик неудач источника
+    растёт (отказ виден), задача повторяется и на СЛЕДУЮЩИЙ обход адрес
+    запрашивается снова.
+
+    ЦЕНА НАЗВАНА ПРЯМО И ПРОВЕРЯЕТСЯ ЗДЕСЬ ЖЕ: отказ обратимый, значит задача
+    уходит в повтор, и попытки жгутся каждый обход. Это дешёвое направление
+    ошибки, но не бесплатное — ровно как у `page_not_found` и `address_moved`.
     """
     article = "https://a.example/report.pdf"
     http_routes["https://a.example/pdf-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
     http_routes[article] = _Route(200, "application/pdf", body=b"%PDF-1.7\n" + b"x" * 200)
     source = await _feed_source(session, "pdf", "https://a.example/pdf-feed/")
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
-    publication = await _publication(session, article)
-    assert publication is not None, "терминальный исход обязан оседать на полке"
-    assert publication.outcome == Outcome.NOT_AN_ARTICLE
-    # Тело не принято приёмкой и в хранилище не попадало — но строка на полке
-    # всё равно есть: она хранит РЕШЕНИЕ, а не содержимое.
-    assert publication.content_sha256 is None
-    assert [f.outcome for f in await _fetches(session, article)] == [Outcome.NOT_AN_ARTICLE]
+    assert await _publication(session, article) is None, (
+        "адрес закрыт публикацией по одному лишь заголовку типа содержимого"
+    )
+    assert [f.outcome for f in await fetches_of(session, article)] == [
+        Outcome.TEXT_NOT_EXTRACTED
+    ] * settings.task_max_attempts
+    await session.refresh(source)
+    assert source.consecutive_failures > 0, "отказ не виден здоровью источника"
 
-    # И этот исход терминален по-настоящему: второй обход не идёт в сеть.
+    # Адрес не закрыт: следующий обход снова идёт в сеть, и ворота его не
+    # объявляют ни дублем, ни разобранным.
     requested_once = _requested(recorded_requests, article)
-    await _crawl(pipeline, source)
-    assert _requested(recorded_requests, article) == requested_once
+    await crawl_source(pipeline, session, source)
+    assert _requested(recorded_requests, article) > requested_once
     gate = [d for d in await _decisions(session, article) if d.stage == "gate"]
-    assert [d.outcome for d in gate] == [Outcome.DUPLICATE_BY_URL]
+    assert [d.outcome for d in gate] == [], "ворота объявили адрес разобранным"
+
+
+async def test_a_textless_stub_never_becomes_a_publication(
+    session, pipeline, settings, http_routes
+):
+    """ЗАГЛУШКА БЕЗ ТЕКСТА НА ЖИВОМ КОНВЕЙЕРЕ — последняя ложная приёмка
+    приёмочного прогона этапа 1.
+
+    Тело настоящее, с полки: 212 байт Incapsula (`<meta name="robots">`, один
+    `<script src>`, пустой `<body>`), пришедшие кодом 200 с типом `text/html`
+    по адресу статьи Cato Networks. Ни подписи, ни маркера, ни тега обновления;
+    байтовый порог пустоты она перешагивает втрое. На полку легла публикация с
+    суммой заглушки, и адрес закрылся навсегда.
+
+    Юнит-сцена стоит в `tests/fetching/test_classify.py`; здесь проверяется то,
+    чего юнит проверить не может: что на прод-пути по такому телу НЕ создаётся
+    строка публикации и что здоровье источника видит неудачу."""
+    article = "https://a.example/blog/incapsula/"
+    http_routes["https://a.example/stub-feed/"] = _Route(200, _ATOM, body=_atom_feed(article))
+    http_routes[article] = _Route(200, _HTML, body=_load_fixture("incapsula_textless_stub.html"))
+    source = await _feed_source(session, "stub", "https://a.example/stub-feed/")
+
+    await crawl_source(pipeline, session, source)
+
+    url = "https://a.example/blog/incapsula"
+    assert await _publication(session, url) is None, "заглушка легла на полку как статья"
+    assert [f.outcome for f in await fetches_of(session, url)] == [
+        Outcome.TEXT_NOT_EXTRACTED
+    ] * settings.task_max_attempts
+    await session.refresh(source)
+    assert source.consecutive_failures > 0, "отказ не виден здоровью источника"
+
+
+async def test_a_textless_stub_at_a_sitemap_entry_point_is_refused_by_the_collector(
+    session, pipeline, http_routes, db_probe
+):
+    """ВТОРАЯ ПОЛОВИНА ПАРЫ, и ответ на неё даёт СБОРЩИК, а не приёмка.
+
+    Приёмка не спрашивает у листинга «есть ли тут текст»: у него пустое тело
+    бывает законным (пустая карта сайта — это «сегодня не публиковали»), и
+    отказ по ней объявил бы неудачей тихий день источника. Проверяется, что
+    из-за этого дыры не возникло: та же заглушка на точке входа карты сайта
+    получает НАЗВАННЫЙ отказ разбора — корень документа не `urlset`.
+
+    Сцена именно на карте сайта, а не на ленте, и это не случайный выбор: у
+    ленты сборщик такого отказа не даёт — см. названную границу в следующей
+    сцене этого файла."""
+    entry = "https://a.example/sitemap-stub.xml"
+    http_routes[entry] = _Route(200, _HTML, body=_load_fixture("incapsula_textless_stub.html"))
+    source = Source(
+        name="sitemap-stub",
+        home_url="https://a.example/sitemap-stub/",
+        type=SourceType.SITEMAP,
+        entry_point_url=entry,
+        next_crawl_at=datetime.now(UTC),
+    )
+    session.add(source)
+    await session.flush()
+
+    await crawl_source(pipeline, session, source)
+
+    collect = [d for d in await _decisions(session, entry) if d.stage == "collect"]
+    assert Outcome.SOURCE_RULES_FAILED in {d.outcome for d in collect}, (
+        "заглушка на точке входа карты сайта прошла как законный пустой листинг"
+    )
+    await session.refresh(source)
+    assert source.consecutive_failures > 0
+    assert all(o.counts_as_failure for o in await db_probe.observations(source.id))
+
+
+async def test_a_textless_stub_at_a_feed_entry_point_is_a_named_blind_spot(
+    session, pipeline, http_routes
+):
+    """НАЗВАННАЯ ГРАНИЦА, а не проверка починки: у ЛЕНТЫ та же заглушка
+    проходит как законный пустой листинг.
+
+    `feedparser` на чужой разметке не падает и не жалуется — он возвращает ноль
+    записей, а ноль записей есть законное «сегодня не публиковали». Отличить
+    одно от другого может только разбор (`parsed.version` пуст у тела, которое
+    лентой не является), то есть СБОРЩИК, у которого разбор есть; приёмка,
+    располагающая одной лишь длиной текста, отличить их не может, не объявив
+    заодно неудачей пустую карту сайта.
+
+    Сцена зафиксирована, чтобы слепота была видна и была подписана: когда её
+    закроют в `collectors/feed.py`, упадёт этот тест, а не прод."""
+    entry = "https://a.example/feed-stub/"
+    http_routes[entry] = _Route(200, _ATOM, body=_load_fixture("incapsula_textless_stub.html"))
+    source = await _feed_source(session, "feed-stub", entry)
+
+    await crawl_source(pipeline, session, source)
+
+    collect = [
+        d for d in await _decisions(session, "https://a.example/feed-stub") if d.stage == "collect"
+    ]
+    assert [d.outcome for d in collect] == [Outcome.ACCEPTED], (
+        "слепота ленты закрыта — обнови докстринг и перенеси сцену в починки"
+    )
+    await session.refresh(source)
+    assert source.consecutive_failures == 0, "сцена потеряла предмет: отказ уже виден"
 
 
 async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
@@ -343,7 +483,7 @@ async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
     source = await _feed_source(session, "twice", "https://a.example/twice-feed/")
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     tasks = await session.execute(
         select(func.count())
@@ -352,7 +492,7 @@ async def test_two_feed_entries_with_one_normalized_address_queue_a_single_task(
     )
     assert tasks.scalar_one() == 1
     assert _requested(recorded_requests, article) == 1
-    assert len(await _fetches(session, article)) == 1
+    assert len(await fetches_of(session, article)) == 1
     # Сырьё при этом пишется на КАЖДУЮ запись ленты: `raw_item` — свидетельство
     # «ссылка появилась в листинге», а не решение (ответ 1, пункт 2).
     raw = await session.execute(
@@ -383,7 +523,7 @@ async def test_the_downloader_is_given_the_raw_address_not_the_normalized_one(
     http_routes[raw_ref] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
     source = await _feed_source(session, "raw", "https://a.example/raw-feed/")
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     requested = {str(r.url) for r in recorded_requests}
     assert raw_slash in requested
@@ -400,7 +540,7 @@ async def test_the_downloader_is_given_the_raw_address_not_the_normalized_one(
         assert publication.outcome == Outcome.ACCEPTED
         assert publication.content_sha256
         assert publication.url_raw == raw
-        fetches = await _fetches(session, normalized)
+        fetches = await fetches_of(session, normalized)
         assert [f.final_url for f in fetches] == [raw]
 
 
@@ -413,7 +553,15 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     по такой строке ушёл бы в `httpx` без схемы и хоста и вернулся бы
     `source_unreachable` — сеть тут ни при чём. Поэтому в `payload` задачи
     кладётся исходный адрес, ДОСТРОЕННЫЙ от финального адреса ленты, и
-    ненормализованный."""
+    ненормализованный.
+
+    Тот же адрес обязан лечь и в КОЛОНКУ `task.url_raw` (Р4), и проверяются
+    обе стороны шва, а не одна: `payload` читает сам конвейер, поэтому его
+    разъезд роняет полтора десятка тестов сразу, а колонку читает только
+    запись о смерти задачи — её пропажа не видна нигде, кроме журнала
+    решений, по которому считаются приёмочные метрики. Относительная ссылка
+    здесь — самый строгий случай: в колонке обязан оказаться ДОСТРОЕННЫЙ
+    адрес, а не `/relative/article/` и не `NULL`."""
     http_routes["https://a.example/relative-feed/"] = _Route(
         200, _ATOM, body=_atom_feed("/relative/article/")
     )
@@ -422,12 +570,21 @@ async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     )
     source = await _feed_source(session, "relative", "https://a.example/relative-feed/")
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     assert _requested(recorded_requests, "https://a.example/relative/article/") == 1
     publication = await _publication(session, "https://a.example/relative/article")
     assert publication is not None
     assert publication.outcome == Outcome.ACCEPTED
+
+    queued = await session.execute(
+        select(Task).where(Task.kind == TaskKind.FETCH_PAGE, Task.source_id == source.id)
+    )
+    task = queued.scalar_one()
+    assert task.url_raw == "https://a.example/relative/article/", (
+        "колонка `task.url_raw` не получила достроенный исходный адрес: запись о смерти "
+        f"этой задачи уедет в журнал с {task.url_raw!r}"
+    )
 
 
 async def test_a_moved_feed_resolves_its_relative_links_against_the_address_it_landed_on(
@@ -460,7 +617,7 @@ async def test_a_moved_feed_resolves_its_relative_links_against_the_address_it_l
     http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
     source = await _feed_source(session, "moved-section", configured)
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     assert _requested(recorded_requests, article) == 1
     # Достройка от адреса из реестра дала бы вот это — раздел, которого больше
@@ -481,9 +638,9 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
 ):
     """Ссылки записей ленты, которые не удалось нормализовать, — это «мы не
     смогли разобрать», а не «материал оказался не тем». Записывались они с
-    `not_an_article` — исходом группы 2, той самой, которую
-    `pipeline._TERMINAL_GROUPS` считает окончательным разбором адреса, — а
-    приёмка ровно тот же случай («тип не назван, определить не смогли»)
+    `not_an_article` — исходом группы 2, той самой, которую таблица
+    маршрутизации (`domain.outcomes.closes_the_address`) считает окончательным
+    разбором адреса, — а приёмка ровно тот же случай («тип не назван, определить не смогли»)
     называет `unknown_failure` группы 4. Смысл групп расходился между двумя
     файлами.
 
@@ -497,10 +654,21 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     feed = "https://a.example/broken-links-feed/"
     # ftp:// не нормализуется (`domain.url`: схемы только http/https) — ровно
     # тот случай, который `collect_feed` считает в `skipped`.
-    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed("ftp://a.example/archive.zip"))
+    #
+    # ВТОРАЯ ЗАПИСЬ, ГОДНАЯ, — не украшение сцены. Лента, у которой НИ ОДНА
+    # запись не извлеклась, с задачи 10 означает сломанные правила разбора:
+    # конвейер пишет по ней `source_rules_failed`, задача уходит в повтор и
+    # приносит по такой же записи на каждую из пяти попыток. Тест не об этом —
+    # он о том, каким исходом называется ОДИН пропуск на исправном в остальном
+    # обходе, и лента из единственной битой ссылки подменяла бы предмет.
+    http_routes[feed] = _Route(
+        200,
+        _ATOM,
+        body=_atom_feed("ftp://a.example/archive.zip", "https://a.example/blog/campaign-one/"),
+    )
     source = await _feed_source(session, "broken-links", feed)
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     rows = await session.execute(
         select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
@@ -509,3 +677,165 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     assert [d.outcome for d in skipped] == [Outcome.UNKNOWN_FAILURE]
     assert [d.outcome_group for d in skipped] == [OutcomeGroup.EXTRACT_FAILED]
     assert "не нормализовались" in skipped[0].reason
+
+
+async def test_every_skip_reason_says_what_it_is_journalled_as() -> None:
+    """Сторож тотальности таблицы `_SKIP_JOURNAL_OUTCOME`: новая причина
+    пропуска обязана получить строку ЗДЕСЬ — с исходом или с явным `None`.
+
+    Объявлен `async` при том, что ничего не ждёт, и это не небрежность: у модуля
+    стоит `pytestmark = pytest.mark.asyncio`, поэтому синхронная функция получала
+    метку, которая для неё бессмысленна, и каждый прогон сюиты печатал
+    `PytestWarning`. Единственный шум за всю сюиту — и он делал «прогон зелёный»
+    неотличимым от «прогон зелёный и чистый». Утверждение теста от смены формы
+    не меняется.
+
+    Без него причина, добавленная более поздней задачей, молча не попадала бы в
+    журнал вовсе: чтение через `.get()` вернуло бы `None`, то есть «не
+    журналировать», и пропуск стал бы невидимым ровно тем способом, из-за
+    которого у предшественника полнота сбора ссылок была 21,4%. Тест не ходит в
+    базу намеренно: пропуск обязан называться одной строкой.
+    """
+    assert set(_SKIP_JOURNAL_OUTCOME) == set(SkipReason)
+
+
+async def test_an_unparsable_date_is_journalled_by_its_own_name_not_as_unknown(
+    session, pipeline, http_routes
+):
+    """Дата ЕСТЬ, разобрать её мы не смогли — у этого провала есть собственное
+    имя в словаре исходов, и обобщённым он быть не должен: доля обобщённых
+    исходов (порог 1%) заведена ровно для «не умеем назвать», а это мы назвать
+    умеем. Запись при этом остаётся в `entries` — материал не теряется,
+    страдало бы только имя причины."""
+    feed = "https://a.example/worded-date-feed/"
+    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed_with_date("вчера вечером"))
+    source = await _feed_source(session, "worded-date", feed)
+
+    await crawl_source(pipeline, session, source)
+
+    rows = await session.execute(
+        select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
+    )
+    skipped = list(rows.scalars().all())
+    assert [d.outcome for d in skipped] == [Outcome.DATE_NOT_PARSED]
+    assert [d.outcome_group for d in skipped] == [OutcomeGroup.EXTRACT_FAILED]
+
+
+async def test_a_feed_that_never_publishes_dates_writes_no_decision_at_all(
+    session, pipeline, http_routes
+):
+    """Даты нет вовсе — МОЛЧАНИЕ ИСТОЧНИКА, а не наш провал разбора, и записать
+    это исходом `date_not_parsed` значило бы приписать нам чужое поведение.
+
+    Цена не гипотетическая, она измерена: пока такой пропуск журналировался
+    (любым исходом группы «извлечь не удалось»), лента без дат давала долю
+    обобщённых исходов 1.0000 на ровном месте — при приёмочном пороге 1%.
+    Сегодня таких лент в подмножестве нет (все 48 разобранных имеют долю дат
+    1.0), а на источниках с программным интерфейсом отсутствующая дата — норма.
+
+    Факт при этом не теряется: он посчитан в `links_skipped` наблюдения за
+    источником. Не пишется именно РЕШЕНИЕ — потому что решения о материале
+    здесь никто не принимал."""
+    feed = "https://a.example/dateless-feed/"
+    http_routes[feed] = _Route(200, _ATOM, body=_atom_feed_with_date(None))
+    source = await _feed_source(session, "dateless", feed)
+
+    await crawl_source(pipeline, session, source)
+
+    rows = await session.execute(
+        select(Decision).where(Decision.source_id == source.id, Decision.url_normalized.is_(None))
+    )
+    assert list(rows.scalars().all()) == []
+
+
+# ---------------------------------------------------------------------------
+# Р4 (задача 3) — живая задача на адрес одна, и адрес есть у обоих видов
+# задач. Ворота конвейера при этом никуда не деваются: индекс — ВТОРАЯ линия,
+# та, что держит инвариант между разными проходами и разными воркерами.
+# ---------------------------------------------------------------------------
+
+
+async def test_a_crawl_task_carries_the_address_of_its_entry_point(session, pipeline, source):
+    """Задача обхода СТАВИТСЯ С АДРЕСОМ — на этом держится и её уникальность, и
+    вход задачи 10 во вложенные карты. Задача без адреса не накрывается ничем:
+    NULL в PostgreSQL различны, и частичный индекс её попросту не видит.
+
+    Тест живёт в пакете конвейера, а не очереди, по одной причине: адрес
+    точки входа кладёт `Pipeline.enqueue_source`, а фикстура `pipeline` есть
+    только здесь.
+    """
+    task_id = await pipeline.enqueue_source(source)
+
+    assert task_id is not None
+    row = await session.get(Task, task_id, populate_existing=True)
+    assert row is not None
+    assert row.url_normalized == "https://a.example/feed", (
+        "задача обхода поставлена без нормализованной точки входа: уникальность её не видит"
+    )
+    # Исходный адрес — КАК ЕСТЬ, в собственной колонке, а не только в payload.
+    assert row.url_raw == source.entry_point_url
+
+
+async def test_a_second_pass_over_the_same_listing_queues_nothing_new(session, pipeline, source):
+    """Р4 на уровне конвейера: повторный обход листинга, пока задачи первого
+    ещё живы, не ставит их вторично. У предшественника этого не было, и
+    страница качалась дважды — это же прямо работает на порог «повторных
+    скачиваний ≤ 1,05».
+
+    Пропущенная постановка обязана оставить след в ЖУРНАЛЕ: журнал ведётся по
+    увиденным адресам, а не по поставленным задачам, и молчаливый пропуск
+    сделал бы повторный обход листинга невидимым — ровно та слепота, из-за
+    которой у предшественника полнота сбора ссылок была 21,4%.
+    """
+    await pipeline.enqueue_source(source)
+    first = await pipeline.run_once("w1")
+    assert first.claimed == 1
+
+    queued = await _fetch_page_tasks(session, source)
+    assert len(queued) == 3, "первый круг не поставил задачи загрузки — сцены для теста нет"
+
+    # Задачи первого прохода остаются ЖИВЫМИ (`ready`), но не мешаются под
+    # ногами у второго обхода: круг выдаёт по одной задаче на хост, а все они
+    # живут на одном хосте с лентой. Срок сдвигается вперёд — статус не
+    # меняется, поэтому уникальность продолжает их видеть.
+    await session.execute(
+        sa.update(Task)
+        .where(Task.kind == TaskKind.FETCH_PAGE)
+        .values(run_after=datetime.now(UTC) + timedelta(hours=1))
+    )
+    await session.flush()
+
+    await pipeline.enqueue_source(source)
+    await advance_clock_to(session, datetime.now(UTC) + timedelta(minutes=1))
+    second = await pipeline.run_once("w1")
+    assert second.claimed == 1, "второй круг взял не задачу обхода — сцена собралась не та"
+
+    assert [t.id for t in await _fetch_page_tasks(session, source)] == [t.id for t in queued], (
+        "повторный обход листинга поставил задачи загрузки вторично"
+    )
+    gate = [
+        d
+        for d in await _decisions_of_source(session, source)
+        if d.stage == "gate" and d.outcome == Outcome.DUPLICATE_BY_URL
+    ]
+    assert len(gate) == 3, (
+        "пропущенная постановка не оставила следа в журнале: повторный обход листинга "
+        f"невидим, решений ворот записано {len(gate)}"
+    )
+    assert all("живая задача" in d.reason for d in gate), (
+        f"причина отказа ворот не названа: {[d.reason for d in gate]}"
+    )
+
+
+async def _fetch_page_tasks(session, source: Source) -> list[Task]:
+    rows = await session.execute(
+        select(Task)
+        .where(Task.kind == TaskKind.FETCH_PAGE, Task.source_id == source.id)
+        .order_by(Task.url_normalized)
+    )
+    return list(rows.scalars().all())
+
+
+async def _decisions_of_source(session, source: Source) -> list[Decision]:
+    rows = await session.execute(select(Decision).where(Decision.source_id == source.id))
+    return list(rows.scalars().all())

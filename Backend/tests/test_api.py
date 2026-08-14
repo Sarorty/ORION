@@ -18,7 +18,9 @@ lifespan-события, а обе зависимости приложения, 
 
 import asyncio
 import socket
+import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -26,6 +28,13 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import pytest
 import pytest_asyncio
+from acceptance_data import (
+    attempts,
+    create_subset,
+    failed_group_decisions,
+    make_source,
+    observe,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orion_aggregator.api.app import _probe_database, app, get_app_settings, get_session
@@ -35,6 +44,7 @@ from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal, PipelineStage
 from orion_aggregator.models.fetch import Fetch
+from orion_aggregator.models.reachable_subset import ReachableSubsetRepository
 from orion_aggregator.models.source import Source
 
 pytestmark = pytest.mark.asyncio
@@ -54,20 +64,54 @@ def _override_session(session: AsyncSession):
     return _get
 
 
-@pytest_asyncio.fixture
-async def client(session: AsyncSession, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
-    """`httpx.AsyncClient` поверх `ASGITransport(app=app)`. Переопределения
-    снимаются по завершении теста (`finally`), чтобы одно переопределение не
-    утекло в соседний тест этого модуля — все они используют общий объект
-    `app`."""
+@asynccontextmanager
+async def _client_over(
+    session: AsyncSession, settings: Settings
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Клиент поверх `ASGITransport(app=app)` с подменёнными зависимостями.
+
+    Одно тело на все фикстуры клиента: вторая копия этой обвязки разошлась бы с
+    первой в том, что именно подменено, — и тест ходил бы в базу, которую сам не
+    заполнял. Переопределения снимаются в `finally`, чтобы одно не утекло в
+    соседний тест: объект `app` у всех общий.
+    """
     app.dependency_overrides[get_session] = _override_session(session)
-    app.dependency_overrides[get_app_settings] = _override_settings(Settings(blob_root=tmp_path))
+    app.dependency_overrides[get_app_settings] = _override_settings(settings)
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def client(session: AsyncSession, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    """Клиент БЕЗ настроенной метки подмножества: `reachable_subset_label`
+    остаётся своим умолчанием `None`, то есть запрос без параметра `subset`
+    метрику Р9 не считает."""
+    async with _client_over(session, Settings(blob_root=tmp_path)) as ac:
+        yield ac
+
+
+@pytest_asyncio.fixture
+def client_with_label(session: AsyncSession, tmp_path: Path):
+    """Фабрика клиента, которому метка подмножества задана НАСТРОЙКОЙ.
+
+    Ветка запасной метки — единственный путь, по которому зелёный приёмочный
+    вердикт за весь этап выносится БЕЗ параметра в запросе, и направление
+    возможной ошибки здесь в сторону молчаливой приёмки. Фабрика, а не
+    фикстура-значение: сцены задают разные метки, включая заведомо
+    несуществующую.
+    """
+
+    @asynccontextmanager
+    async def make(label: str) -> AsyncIterator[httpx.AsyncClient]:
+        settings = Settings(blob_root=tmp_path, reachable_subset_label=label)
+        async with _client_over(session, settings) as ac:
+            yield ac
+
+    return make
 
 
 @pytest_asyncio.fixture
@@ -341,6 +385,7 @@ async def test_refetch_ratio_exactly_at_the_threshold_meets_it(
             url_normalized=f"https://a.example/threshold-{i}",
             final_url=f"https://a.example/threshold-{i}",
             outcome=Outcome.ACCEPTED,
+            stage=PipelineStage.FETCH,
             fetched_at=window_start + timedelta(minutes=i),
         )
         for i in range(20)
@@ -352,6 +397,7 @@ async def test_refetch_ratio_exactly_at_the_threshold_meets_it(
             url_normalized="https://a.example/threshold-0",
             final_url="https://a.example/threshold-0",
             outcome=Outcome.ACCEPTED,
+            stage=PipelineStage.FETCH,
             fetched_at=window_start + timedelta(minutes=30),
         )
     )
@@ -476,6 +522,7 @@ async def test_acceptance_metrics_narrow_window_selects_by_instant(
                 url_normalized="https://a.example/narrow",
                 final_url="https://a.example/narrow",
                 outcome=Outcome.ACCEPTED,
+                stage=PipelineStage.FETCH,
                 fetched_at=moment,
             )
             for moment in (inside, outside)
@@ -494,3 +541,415 @@ async def test_acceptance_metrics_narrow_window_selects_by_instant(
 
     assert response.status_code == 200
     assert response.json()["refetch_ratio"]["value"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Приёмочная метрика Р9: доля успешных скачиваний, попыток на страницу,
+# покрытие подмножества и обе разбивки по источникам.
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def ten_pages_of_one_subset(session: AsyncSession) -> Source:
+    """Девять взятых страниц из десяти у единственного источника подмножества —
+    ровно та картина, на которой порог 0,9 берётся с запасом в ноль."""
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    await create_subset(session, "этап-1", reachable=[inside])
+    for n in range(9):
+        await attempts(session, inside, f"https://in.example/{n}", [Outcome.ACCEPTED])
+    await attempts(session, inside, "https://in.example/paid", [Outcome.PAYWALL])
+    return inside
+
+
+_WIDE_WINDOW = {"since": "2000-01-01T00:00:00Z", "until": "2100-01-01T00:00:00Z"}
+
+
+async def test_acceptance_metrics_reports_download_success_rate_for_a_named_subset(
+    client, ten_pages_of_one_subset
+):
+    """Приёмочное число публикуется вместе со своим знаменателем и с меткой
+    подмножества, по которому посчитано: величина без названного состава
+    непроверяема, а Р9 требует, чтобы двое, считая независимо, получили одно
+    число."""
+    body = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+
+    assert body["download_success_rate"]["value"] == 0.9
+    assert body["download_success_rate"]["threshold"] == 0.9
+    assert body["download_success_rate"]["meets_threshold"] is True
+    assert body["download_success_rate"]["pages_taken"] == 9
+    assert body["download_success_rate"]["pages_settled"] == 10
+    assert body["download_success_rate"]["subset"]["label"] == "этап-1"
+    assert body["download_success_rate"]["subset"]["size"] == 1
+
+
+async def test_acceptance_metrics_publishes_attempts_per_page_without_a_threshold(
+    client, session: AsyncSession, ten_pages_of_one_subset
+):
+    """Вторая величина Р9 стоит рядом с первой и НЕ имеет порога: на этапе 1
+    его не на чем назначить, а назначенный наугад хуже отсутствующего.
+    Отсутствие порога — решение, поэтому оно видно в ответе явным `null`, а не
+    отсутствующим ключом, который читается как недоделка.
+
+    Два ПОВТОРА по одному из тех же десяти адресов (а не одиннадцатый адрес)
+    дают ровно 12 попыток на 10 страниц — 1.2. Знаменатель у обеих величин при
+    этом ОДИН: первая остаётся 0.9, потому что последнее решение повторяемого
+    адреса по-прежнему неудача."""
+    await attempts(
+        session,
+        ten_pages_of_one_subset,
+        "https://in.example/paid",
+        [Outcome.TIMEOUT, Outcome.PAYWALL],
+    )
+    body = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+
+    assert body["attempts_per_page"]["value"] == 1.2
+    assert body["attempts_per_page"]["threshold"] is None
+    assert "meets_threshold" not in body["attempts_per_page"]
+    assert body["download_success_rate"]["value"] == 0.9
+
+
+async def test_acceptance_metrics_publishes_the_coverage_of_the_subset(
+    client, session: AsyncSession, ten_pages_of_one_subset
+):
+    """ТРЕТЬЕ ЧИСЛО рядом с числителем и знаменателем. Метрика фильтрует по
+    стадии загрузки, поэтому источник, лёгший целиком, из знаменателя ИСЧЕЗАЕТ
+    и долю тем самым улучшает. Покрытие называет таких поимённо и с причиной, а
+    причины сходятся в сумме прямо в ответе."""
+    fallen = await make_source(session, "https://fallen.example/", name="упавший")
+    await create_subset(session, "этап-1-с-упавшим", reachable=[ten_pages_of_one_subset, fallen])
+    await observe(session, fallen, Outcome.ROBOTS_DISALLOWED, unavailable_kind="unreachable")
+
+    body = (
+        await client.get(
+            "/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1-с-упавшим"}
+        )
+    ).json()
+    coverage = body["download_success_rate"]["coverage"]
+
+    assert body["download_success_rate"]["value"] == 0.9  # доля не пострадала…
+    assert coverage["sources_silent"] == 1  # …а половина подмножества молчит
+    assert coverage["unreachable"] == 1
+    assert coverage["sources_settled"] + coverage["sources_silent"] == coverage["subset_size"] == 2
+    assert (
+        coverage["robots_forbidden"]
+        + coverage["unreachable"]
+        + coverage["not_crawled"]
+        + coverage["crawled_without_pages"]
+        == coverage["sources_silent"]
+    )
+
+
+async def test_acceptance_metrics_without_a_subset_reports_no_verdict_not_a_pass(client):
+    """Не названное подмножество — не повод показать зелёное. Непосчитанная
+    метрика никогда не считается взятой."""
+    body = (await client.get("/metrics/acceptance", params=_WIDE_WINDOW)).json()
+
+    assert body["download_success_rate"]["value"] is None
+    assert body["download_success_rate"]["meets_threshold"] is False
+    assert "подмножество не названо" in body["download_success_rate"]["reason"]
+    assert body["attempts_per_page"]["value"] is None
+    assert body["attempts_per_page"]["threshold"] is None
+
+
+async def test_acceptance_metrics_of_an_empty_window_names_the_empty_denominator(
+    client, session: AsyncSession
+):
+    """Метка есть, решений в окне нет: `value = null`, вердикт отрицательный и
+    причина названа. `0.0` здесь означал бы вердикт по данным, которых нет, а
+    `1.0` — молчаливую приёмку непроведённого прогона."""
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    await create_subset(session, "этап-1", reachable=[inside])
+
+    body = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+
+    assert body["download_success_rate"]["value"] is None
+    assert body["download_success_rate"]["meets_threshold"] is False
+    assert "знаменатель пуст" in body["download_success_rate"]["reason"]
+
+
+async def test_acceptance_metrics_rejects_an_unknown_subset(client):
+    """422, а не нули: опечатка в запросе не должна выглядеть как факт о
+    системе."""
+    response = await client.get(
+        "/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "нет-такого"}
+    )
+    assert response.status_code == 422
+
+
+async def test_acceptance_metrics_marks_refetch_ratio_as_not_enforced_on_stage_1(client):
+    """Порог 1,05 недостижим до отрицательного кэша этапа 3 и на этапе 1 не
+    предъявляется. Значение печатается честным, но помечено — иначе красную
+    строку в отчёте о приёмке придётся объяснять устно."""
+    body = (await client.get("/metrics/acceptance", params=_WIDE_WINDOW)).json()
+
+    assert body["refetch_ratio"]["enforced"] is False
+    assert body["refetch_ratio"]["enforced_from_stage"] == 3
+    # Значение и вердикт при этом остаются на месте: пометка снимает
+    # предъявление порога, а не прячет число.
+    assert "value" in body["refetch_ratio"]
+    assert "meets_threshold" in body["refetch_ratio"]
+
+
+async def test_generic_outcome_share_by_source_endpoint_lists_every_source_with_counts(
+    client, session: AsyncSession
+):
+    """Разбивка возвращает СЧЁТЧИКИ, а не только долю, и блок `overall`,
+    совпадающий с общей метрикой на том же окне: два числа в одном ответе
+    обязаны сходиться прямо в ответе."""
+    broken = await make_source(session, "https://broken.example/", name="кривой")
+    healthy = await make_source(session, "https://healthy.example/", name="здоровый")
+    await failed_group_decisions(session, broken, generic=8, specific=2)
+    await failed_group_decisions(session, healthy, generic=0, specific=40)
+
+    body = (
+        await client.get("/metrics/generic-outcome-share/by-source", params=_WIDE_WINDOW)
+    ).json()
+
+    assert [(r["source_name"], r["generic"], r["total"]) for r in body["sources"]] == [
+        ("кривой", 8, 10),
+        ("здоровый", 0, 40),
+    ]
+    assert body["overall"]["share"] == 0.16
+    assert body["overall"]["generic"] == sum(r["generic"] for r in body["sources"])
+    assert body["overall"]["total"] == sum(r["total"] for r in body["sources"])
+
+
+async def test_download_success_by_source_endpoint_ranks_sources_by_their_share(
+    client, session: AsyncSession
+):
+    """Приёмочное число без разбивки публиковать нельзя: по фактическим данным
+    один источник даёт 40% знаменателя. Эндпоинт отдаёт долю каждого, а не
+    оставляет читателя вычислять её самому."""
+    dominant = await make_source(session, "https://dominant.example/", name="доминирующий")
+    modest = await make_source(session, "https://modest.example/", name="скромный")
+    await create_subset(session, "этап-1", reachable=[dominant, modest])
+    for n in range(8):
+        await attempts(session, dominant, f"https://dominant.example/{n}", [Outcome.ACCEPTED])
+    for n in range(2):
+        await attempts(session, modest, f"https://modest.example/{n}", [Outcome.ACCEPTED])
+
+    body = (
+        await client.get(
+            "/metrics/download-success/by-source", params={**_WIDE_WINDOW, "subset": "этап-1"}
+        )
+    ).json()
+
+    assert [r["source_name"] for r in body["sources"]] == ["доминирующий", "скромный"]
+    assert body["sources"][0]["share_of_denominator"] == 0.8
+    assert body["overall"]["pages_settled"] == sum(r["pages_settled"] for r in body["sources"])
+
+
+async def test_download_success_by_source_endpoint_rejects_an_unknown_subset(client):
+    """Тот же отказ, что и у приёмочного эндпоинта: неизвестная метка — 422, а
+    не пустой список источников, который читается как «никто ничего не дал»."""
+    response = await client.get(
+        "/metrics/download-success/by-source", params={**_WIDE_WINDOW, "subset": "нет-такого"}
+    )
+    assert response.status_code == 422
+
+
+async def test_reachable_subset_endpoint_shows_both_included_and_excluded_sources(
+    client, session: AsyncSession
+):
+    """Знаменатель проверяем только тогда, когда его можно прочитать: Р9
+    требует, чтобы двое, считая независимо, получили одно число."""
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    outside = await make_source(session, "https://out.example/", name="снаружи")
+    await create_subset(session, "этап-1", reachable=[inside], unreachable=[outside])
+
+    body = (await client.get("/sources/reachable-subset/этап-1")).json()
+
+    assert body["probed_at"] and body["network"] and body["document_path"]
+    assert [(m["name"], m["reachable"]) for m in body["members"]] == [
+        ("внутри", True),
+        ("снаружи", False),
+    ]
+    # Причина вердикта едет вместе с ним: «почему источника нет в знаменателе»
+    # обязано отвечаться базой, а не документом, который к моменту вопроса уже
+    # разойдётся с ней.
+    assert all(m["probe_reason"] for m in body["members"])
+    assert [m["probe_outcome"] for m in body["members"]] == ["accepted", "bot_protection"]
+
+
+async def test_reachable_subset_endpoint_answers_404_for_an_unknown_label(client):
+    """Неизвестная метка — 404, а не пустой снимок: пустой снимок читался бы
+    как «замер сделан, достижимых нет»."""
+    response = await client.get("/sources/reachable-subset/нет-такого")
+    assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Запасная метка подмножества из настройки — ветка, по которой выносится
+# зелёный приёмочный вердикт БЕЗ параметра в запросе.
+#
+# Направление возможной ошибки здесь в сторону молчаливой приёмки, поэтому
+# сцены поимённо перебирают все три исхода ветки: метка есть в настройке,
+# метка запроса её перекрывает, метка настройки неизвестна.
+# ---------------------------------------------------------------------------
+
+
+async def test_the_subset_label_from_the_settings_is_used_when_the_request_omits_it(
+    client_with_label, session: AsyncSession
+):
+    """Развёрнутый стенд приёмки называет свой снимок ОДИН раз в окружении, а
+    не в каждом запросе. Ответ обязан назвать метку, по которой посчитал, — без
+    неё величина непроверяема (Р9: двое, считая независимо, обязаны получить
+    одно число)."""
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    await create_subset(session, "этап-1", reachable=[inside])
+    await attempts(session, inside, "https://in.example/a", [Outcome.ACCEPTED])
+
+    async with client_with_label("этап-1") as client:
+        body = (await client.get("/metrics/acceptance", params=_WIDE_WINDOW)).json()
+
+    assert body["download_success_rate"]["subset"]["label"] == "этап-1"
+    assert body["download_success_rate"]["value"] == 1.0
+    assert body["download_success_rate"]["meets_threshold"] is True
+    assert "reason" not in body["download_success_rate"]
+
+
+async def test_an_explicit_subset_parameter_beats_the_one_from_the_settings(
+    client_with_label, session: AsyncSession
+):
+    """Параметр запроса ПОБЕЖДАЕТ настройку, и ответ называет победившую метку.
+    Иначе стенд, настроенный на одно подмножество, молча отвечал бы по нему на
+    вопрос о другом — то есть публиковал бы число под чужим именем."""
+    configured = await make_source(session, "https://configured.example/", name="из настройки")
+    asked = await make_source(session, "https://asked.example/", name="из запроса")
+    await create_subset(session, "этап-1", reachable=[configured])
+    await create_subset(session, "этап-1-другой", reachable=[asked])
+    await attempts(session, configured, "https://configured.example/a", [Outcome.ACCEPTED])
+    await attempts(session, asked, "https://asked.example/a", [Outcome.TIMEOUT])
+
+    async with client_with_label("этап-1") as client:
+        body = (
+            await client.get(
+                "/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1-другой"}
+            )
+        ).json()
+
+    assert body["download_success_rate"]["subset"]["label"] == "этап-1-другой"
+    # Числа тоже от запрошенного подмножества, а не от настроенного: совпадение
+    # одной лишь метки прошло бы и при ответе по чужим данным.
+    assert body["download_success_rate"]["value"] == 0.0
+    assert body["download_success_rate"]["meets_threshold"] is False
+
+
+async def test_an_unknown_subset_label_in_the_settings_is_refused_not_zeroed(client_with_label):
+    """Опечатка в ОКРУЖЕНИИ судится так же, как опечатка в запросе: 422, а не
+    нули. Настройка читается из `ORION_REACHABLE_SUBSET_LABEL`, то есть
+    опечатка в ней достижима ровно так же, — а нули читались бы как «ничего не
+    скачали», то есть как факт о системе."""
+    async with client_with_label("нет-такого") as client:
+        response = await client.get("/metrics/acceptance", params=_WIDE_WINDOW)
+
+    assert response.status_code == 422
+
+
+async def test_download_success_rate_exactly_at_the_threshold_meets_it(
+    client, session: AsyncSession
+):
+    """Порог записан как «≥ 0,9»: значение РОВНО 0.9 — сдано, а не провалено.
+
+    Сцена названа по образцу соседней метрики
+    (`test_refetch_ratio_exactly_at_the_threshold_meets_it`): у неё граница
+    подписана именем, у этой была закреплена лишь попутно — и асимметрия
+    читается как недоделка. Подмена `>=` на `>` здесь ложный ОТКАЗ (дешёвый,
+    виден сразу), но объявлять несданным ровно то значение, которое Р9
+    объявляет сданным, — это расхождение кода с критерием приёмки.
+
+    Девять взятых страниц из десяти дают ровно 0.9 в двоичной арифметике без
+    округления; одиннадцатая, невзятая, уводит долю ниже порога — так сцена
+    различает обе стороны сравнения, а не одну.
+    """
+    inside = await make_source(session, "https://in.example/", name="внутри")
+    await create_subset(session, "этап-1", reachable=[inside])
+    for n in range(9):
+        await attempts(session, inside, f"https://in.example/{n}", [Outcome.ACCEPTED])
+    await attempts(session, inside, "https://in.example/paid", [Outcome.PAYWALL])
+
+    body = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+    assert body["download_success_rate"]["value"] == 0.9
+    assert body["download_success_rate"]["threshold"] == 0.9
+    assert body["download_success_rate"]["meets_threshold"] is True
+
+    await attempts(session, inside, "https://in.example/gone", [Outcome.PAGE_NOT_FOUND])
+    below = (
+        await client.get("/metrics/acceptance", params={**_WIDE_WINDOW, "subset": "этап-1"})
+    ).json()
+    assert below["download_success_rate"]["value"] < 0.9
+    assert below["download_success_rate"]["meets_threshold"] is False
+
+
+async def test_both_readings_of_a_snapshot_agree_on_the_order(client, session: AsyncSession):
+    """Два чтения одного снимка — репозиторий и эндпоинт — обязаны дать ОДНУ
+    последовательность.
+
+    Р10 требует сверять два носителя состава подмножества командой, а не
+    глазами (это делает задача 13), и расхождение порядков сделает сверку либо
+    ложноположительной, либо ложноотрицательной.
+
+    Имена намеренно расставлены ПРОТИВ адресов: «Аврора» живёт на `z.example`,
+    «Ярость» — на `a.example`. Сортировка по адресу точки входа и сортировка по
+    имени дают на этих данных противоположные последовательности, поэтому
+    совпадение двух чтений здесь — факт, а не совпадение по построению.
+    """
+    aurora = await make_source(session, "https://z.example/", name="Аврора")
+    fury = await make_source(session, "https://a.example/", name="Ярость")
+    excluded = await make_source(session, "https://m.example/", name="Бездна")
+    await create_subset(session, "этап-1", reachable=[aurora, fury], unreachable=[excluded])
+
+    from_repository = [
+        m.source_id for m in await ReachableSubsetRepository(session).members("этап-1")
+    ]
+    body = (await client.get("/sources/reachable-subset/этап-1")).json()
+    from_endpoint = [uuid.UUID(m["source_id"]) for m in body["members"]]
+
+    assert from_repository == from_endpoint
+    # И порядок именно тот, что обещан обоими докстрингами: достижимые первыми,
+    # затем по имени. Утверждение поимённое — совпадение двух чтений само по
+    # себе прошло бы и при двух ОДИНАКОВО неверных порядках.
+    assert [m["name"] for m in body["members"]] == ["Аврора", "Ярость", "Бездна"]
+
+
+async def test_the_overall_block_describes_the_window_even_when_the_list_is_cut_by_limit(
+    client, session: AsyncSession
+):
+    """`limit` режет СПИСОК, а не окно: блок `overall` обязан остаться общей
+    метрикой всего окна.
+
+    Сцена заведена по измерению, а не по опасению. Мутация «считать `overall`
+    сложением урезанной выдачи» ВЫЖИЛА на первом круге починки: ни один тест не
+    передавал `limit` этому эндпоинту, и свойство, обещанное докстрингом,
+    держалось одним лишь докстрингом. Цена молчания прямая — приёмочный отчёт,
+    в котором общая доля посчитана по верхушке списка, то есть по самым кривым
+    источникам, и потому завышена.
+
+    Числа различают обе реализации: у кривого 8 из 10, у здорового 0 из 40,
+    вместе 8 из 50 = 0.16. Сложение одной лишь первой строки дало бы 0.8.
+    """
+    broken = await make_source(session, "https://broken.example/", name="кривой")
+    healthy = await make_source(session, "https://healthy.example/", name="здоровый")
+    await failed_group_decisions(session, broken, generic=8, specific=2)
+    await failed_group_decisions(session, healthy, generic=0, specific=40)
+
+    body = (
+        await client.get(
+            "/metrics/generic-outcome-share/by-source", params={**_WIDE_WINDOW, "limit": 1}
+        )
+    ).json()
+
+    assert [r["source_name"] for r in body["sources"]] == ["кривой"]
+    assert (body["overall"]["generic"], body["overall"]["total"]) == (8, 50)
+    assert body["overall"]["share"] == 0.16
+    # И сумма урезанного списка с ним НЕ сходится — это не дефект, а смысл
+    # `limit`: обрезан список, окно не тронуто.
+    assert sum(r["total"] for r in body["sources"]) != body["overall"]["total"]

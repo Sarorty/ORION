@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /private/
+
+Sitemap: https://a.example/sitemap-index.xml
+Sitemap: https://a.example/news-sitemap.xml

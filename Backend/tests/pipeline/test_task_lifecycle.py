@@ -101,6 +101,7 @@ async def test_enqueue_source_commits_the_task_before_it_returns(
     committed_source: Source,
     blob_store: BlobStore,
     downloader: Downloader,
+    robots,
     settings: Settings,
 ) -> None:
     """Задача, поставленная `enqueue_source`, видна ДРУГОМУ соединению.
@@ -125,7 +126,15 @@ async def test_enqueue_source_commits_the_task_before_it_returns(
         async def factory() -> AsyncIterator[AsyncSession]:
             yield writer
 
-        pipeline = Pipeline(factory, queue, blob_store, downloader, snapshot_id, settings)
+        pipeline = Pipeline(
+            factory,
+            lambda _session: queue,
+            robots,
+            blob_store,
+            downloader,
+            snapshot_id,
+            settings,
+        )
         task_id = await pipeline.enqueue_source(committed_source)
 
         # `reader` — отдельное соединение и отдельная транзакция: незакоммиченной
@@ -192,7 +201,7 @@ async def test_a_crash_after_the_fetch_row_leaves_no_half_written_task(
     monkeypatch.setattr(blob_store, "get", refuses_to_read)
 
     await pipeline.enqueue_source(source)
-    assert await pipeline.run_once("w1") == 1
+    assert (await pipeline.run_once("w1")).claimed == 1
 
     assert await _rows(session, Fetch) == [], (
         "строка слоя загрузок упавшей задачи осталась зафиксированной — "
@@ -225,13 +234,13 @@ async def test_a_failure_to_complete_the_task_rolls_back_the_rows_it_wrote(
     которую этап 0 обязан удержать.
     """
 
-    async def refuses_to_complete(task_id) -> None:
+    async def refuses_to_complete(task_id, worker_id) -> None:
         raise RuntimeError("симулированный отказ очереди при завершении задачи")
 
     monkeypatch.setattr(queue, "complete", refuses_to_complete)
 
     await pipeline.enqueue_source(source)
-    assert await pipeline.run_once("w1") == 1
+    assert (await pipeline.run_once("w1")).claimed == 1
 
     assert await _rows(session, Fetch) == []
     assert await _rows(session, RawItem) == []

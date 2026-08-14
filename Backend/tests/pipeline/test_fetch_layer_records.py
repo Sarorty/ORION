@@ -32,13 +32,14 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy import select
 
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.models.fetch import Fetch
 from orion_aggregator.models.publication import Publication
 from orion_aggregator.models.source import Source
 
-from .conftest import _load_fixture, _Route
+from .conftest import _load_fixture, _Route, crawl_source, fetches_of
 
 pytestmark = pytest.mark.asyncio
 
@@ -53,25 +54,14 @@ _FEED_NORMALIZED = "https://a.example/feed"
 _ARTICLE_NORMALIZED = "https://a.example/blog/campaign-one"
 
 
-async def _crawl(pipeline, source: Source) -> None:
-    await pipeline.enqueue_source(source)
-    while await pipeline.run_once("w1"):
-        pass
-
-
-async def _fetches(session, url_normalized: str) -> list[Fetch]:
-    rows = await session.execute(select(Fetch).where(Fetch.url_normalized == url_normalized))
-    return list(rows.scalars().all())
-
-
 async def test_the_entry_point_download_leaves_a_fetch_row(session, pipeline, source, blob_store):
     """Находка 5.1: у тела ленты, лежащего в хранилище копий, обязан быть
     владелец в БД. Проверяется не только существование строки, но и то, что
     её `content_sha256` реально разрешается в хранилище: строка `fetch` без
     этого — не ссылка на тело, а обещание."""
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
-    rows = await _fetches(session, _FEED_NORMALIZED)
+    rows = await fetches_of(session, _FEED_NORMALIZED)
     assert len(rows) == 1
     row = rows[0]
     assert row.source_id == source.id
@@ -110,21 +100,39 @@ async def test_the_entry_point_fetch_row_records_where_the_request_really_went(
     session.add(source)
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
-    rows = await _fetches(session, "https://a.example/moved-feed")
+    rows = await fetches_of(session, "https://a.example/moved-feed")
     assert len(rows) == 1
     # Ключ — адрес из реестра, значение — адрес, куда запрос реально пришёл.
     assert rows[0].final_url == settled
     assert rows[0].outcome == Outcome.ACCEPTED
 
 
-async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(session, pipeline):
+async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(
+    session, pipeline, settings: Settings
+):
     """Строка слоя загрузок пишется ВСЕГДА — до и независимо от исхода,
     ровно как на стадии FETCH_PAGE. Слой загрузок хранит попытки, а не
     успехи: `elapsed_ms` и заголовки неудавшейся загрузки ленты для здоровья
     источника значат не меньше удавшейся, а «писать только при успехе»
-    вернуло бы слепоту ровно там, где отказ и надо видеть."""
+    вернуло бы слепоту ровно там, где отказ и надо видеть.
+
+    Строк здесь СТОЛЬКО ЖЕ, СКОЛЬКО ПОПЫТОК, и это следствие задачи 4: исход
+    группы «взять не удалось» больше не закрывает задачу через `complete()`, а
+    возвращает её в очередь с растущей задержкой, пока не исчерпаются попытки.
+    До той правки строка была ровно одна — не потому, что слой загрузок так
+    устроен, а потому, что повтора не случалось вовсе. Число названо через
+    `settings.task_max_attempts`, а не константой: «сколько попыток» — вопрос к
+    настройке, а «каждая попытка оставила строку» — к слою загрузок.
+
+    Содержательные поля проверяются У КАЖДОЙ строки, а не у первой из пяти, и
+    это выбор, а не инерция: находка 7.5 в том и состояла, что содержимое
+    строки `fetch` не проверял никто, — а полупроверенный набор строк, где
+    сторожится только первая, воспроизводит ту же слепоту на всех остальных
+    попытках. Каждая попытка — полноценная запись, и требовать от неё меньшего
+    не за что.
+    """
     protected = "https://a.example/bot-protected"
     source = Source(
         name="Protected Entry Point",
@@ -136,15 +144,16 @@ async def test_a_failed_entry_point_download_also_leaves_a_fetch_row(session, pi
     session.add(source)
     await session.flush()
 
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
-    rows = await _fetches(session, protected)
-    assert [row.outcome for row in rows] == [Outcome.BOT_PROTECTION]
-    assert rows[0].content_sha256 is None  # тело не принято — в хранилище ничего нет
-    assert rows[0].status_code == 403
-    assert rows[0].response_headers
-    assert rows[0].elapsed_ms is not None
-    assert rows[0].cascade_step == "plain"
+    rows = await fetches_of(session, protected)
+    assert [row.outcome for row in rows] == [Outcome.BOT_PROTECTION] * settings.task_max_attempts
+    # Тело не принято ни на одной попытке — в хранилище ничего нет.
+    assert all(row.content_sha256 is None for row in rows)
+    assert [row.status_code for row in rows] == [403] * settings.task_max_attempts
+    assert all(row.response_headers for row in rows)
+    assert all(row.elapsed_ms is not None for row in rows)
+    assert {row.cascade_step for row in rows} == {"plain"}
 
 
 async def test_a_publication_points_at_the_fetch_that_produced_it(session, pipeline, source):
@@ -164,7 +173,7 @@ async def test_a_publication_points_at_the_fetch_that_produced_it(session, pipel
     в строке загрузки и на полке — одна и та же, то есть публикация ссылается на
     ТУ загрузку, из которой выросла, а не на любую строку подходящего типа.
     """
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     publications = list((await session.execute(select(Publication))).scalars().all())
     assert publications  # непусто — иначе цикл ниже проходит вакуумно
@@ -187,7 +196,7 @@ async def test_both_stages_keep_the_headers_elapsed_and_cascade_step(session, pi
     честное значение — ноль. Мутацию это ловит всё равно: незаполненное
     поле остаётся NULL, а не нулём.
     """
-    await _crawl(pipeline, source)
+    await crawl_source(pipeline, session, source)
 
     rows = list((await session.execute(select(Fetch))).scalars().all())
     by_url = {row.url_normalized: row for row in rows}

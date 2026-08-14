@@ -1,4 +1,14 @@
-"""`Downloader` — единственная ступень загрузки этапа 0 (простой GET).
+"""`Downloader` — единственная включённая ступень загрузки (простой GET).
+
+Вторая ступень — headless-браузер — по итогам этапа 1 **объявлена и не
+включена**: решение заказчика от 12.08.2026 (Р12). Работа по сайтам со
+стабильным отказом в объём проекта не заложена, и это не разовая работа —
+защита обновляется, и решение ломается молча. Здесь раньше стояло, что вторая
+ступень «появится этапом 1»; этап 1 закрыт, ступени нет, и обещание в
+докстринге было бы неверным утверждением о текущем состоянии. Что конструкция
+всё же заложена, видно по `cascade_step`: имя сработавшей ступени пишется в
+строку загрузки ВСЕГДА, а не остаётся пустым, иначе на этапе 2 не отличить
+«ступень была одна» от «поле не заполняли».
 
 Три измеримых провала предшественника определяют эту реализацию (Task 9
 brief, §Context):
@@ -8,9 +18,9 @@ brief, §Context):
    попадает только код ответа, потоковая проверка потолка размера и
    определение конечного адреса.
 2. Пятисекундный таймаут покрывал и получение ответа, и рендеринг браузером
-   разом, из-за чего в 27.6% случаев результат не возвращался вовсе. Этап 0
-   не содержит браузерной ступени эскалации (`cascade_step` всегда
-   `"plain"`) — она появится этапом 1; таймаут на HTTP-запрос задаётся
+   разом, из-за чего в 27.6% случаев результат не возвращался вовсе.
+   Браузерной ступени эскалации здесь нет (`cascade_step` всегда
+   `"plain"`) — см. Р12 выше; таймаут на HTTP-запрос задаётся
    `settings.http_timeout_s` и выставляется на клиенте в
    `fetching.client.make_http_client` — ЕДИНСТВЕННОМ месте, где клиент
    собирается. Раньше здесь стояло «вызывающий код обязан сконфигурировать
@@ -45,12 +55,32 @@ import httpx
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome
 from orion_aggregator.domain.url import normalize_url
-from orion_aggregator.fetching.classify import classify_body
+from orion_aggregator.fetching.classify import BodyExpectation, classify_body
 from orion_aggregator.storage.protocol import BlobRef, BlobStore
 
 _PLAIN_CASCADE_STEP = "plain"
-"""Единственная ступень эскалации этапа 0 — ступень headless-браузера
-появится этапом 1 (решение 2 задачи: «в стадии 0 нет второй ступени»)."""
+"""Единственная включённая ступень эскалации. Ступень headless-браузера
+объявлена и не включена решением заказчика от 12.08.2026 (Р12); имя ступени
+пишется в строку загрузки всегда, чтобы «ступень была одна» и «поле не
+заполняли» различались."""
+
+
+@dataclass(frozen=True, slots=True)
+class Validators:
+    """Валидаторы прошлого ответа сервера — то, что уезжает в условный запрос.
+
+    Обе строки хранятся и пересылаются ДОСЛОВНО, как их выдал сервер: без
+    переформатирования даты, без снятия кавычек и префикса `W/`. Любое
+    приведение рискует не совпасть с тем, что сервер СРАВНИВАЕТ, а цена
+    несовпадения — полное тело вместо 304, то есть ровно та работа, ради
+    отказа от которой всё это и делается.
+
+    Читает и пишет их `Pipeline` (таблица `http_validator`); загрузчик их
+    только принимает и возвращает — сессии он по-прежнему не видит.
+    """
+
+    etag: str | None
+    last_modified: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +101,65 @@ class FetchResult:
     blob: BlobRef | None
     elapsed_ms: int
     cascade_step: str
+    etag: str | None = None
+    """Валидаторы ОТВЕТА, вынутые отдельными полями, — и они не дублируют
+    `headers` бесполезно: там лежит всё, что сказал сервер, а здесь ровно то,
+    что уедет в условный запрос следующего обхода. Заполняются при ЛЮБОМ
+    ответе, включая 304: RFC 9110 §15.4.5 разрешает серверу прислать в 304
+    новый `ETag`, и потерять его значило бы получить на следующем обходе полное
+    тело вместо второго 304.
+
+    Умолчание `None` означает «ответа не было вовсе либо сервер валидаторов не
+    назвал» — и это НЕ пустая строка: пустой строкой условный запрос отправить
+    можно, отсутствием — нельзя."""
+    last_modified: str | None = None
+    body_size: int | None = None
+    """СКОЛЬКО БАЙТ ТЕЛА МЫ РЕАЛЬНО ПРОЧИТАЛИ — и это не то же, что `blob.size`
+    и не то же, что заголовок `content-length`.
+
+    `blob` есть только у принятого содержимого, поэтому размер тела, которое
+    приёмка ОТКЛОНИЛА, до этой правки не сохранялся нигде: ни в `FetchResult`,
+    ни в строке `fetch` (её `content_size` — размер СОХРАНЁННОГО тела и таким
+    остаётся). Между тем именно он различает два совершенно разных отказа под
+    одним исходом `unknown_failure`: «тело пришло, а мы не смогли его назвать»
+    и «тела не было вовсе». В приёмочном прогоне этапа 1 семь мёртвых задач
+    Check Point — второй случай (интерстишиал AWS WAF: код 202, тип `text/html`,
+    `content-length: 0`), и по одному лишь исходу он неотличим от первого.
+
+    Число НАШЕ, а не серверное: `content-length` из `headers` — обещание
+    сервера, которое он вправе не сдержать, а на превышении потолка размера
+    чтение обрывается посреди потока и заголовок разошёлся бы с
+    действительностью на порядок.
+
+    `None` — ответа не было вовсе (сетевая ошибка, таймаут): ноль означал бы
+    пустое тело, то есть состоявшийся ответ, а его не было. Единственный
+    потребитель сегодня — текст отказа в `task.last_error`
+    (`pipeline._response_facts`)."""
 
 
 def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
+
+
+def _conditional_headers(validators: Validators | None) -> dict[str, str]:
+    """Заголовки условного запроса — ТОЛЬКО по непустым значениям.
+
+    Если известны оба валидатора, отправляются оба: RFC 9110 §13.1.3
+    предписывает получателю игнорировать `If-Modified-Since` при наличии
+    `If-None-Match`, так что это законно и безопасно, а сервер, который
+    поддерживает лишь один из двух, получает тот, который понимает.
+
+    Пустой словарь означает ровно одно — запрос безусловный, и ответ 304 на
+    него будет нарушением протокола (см. ветку 304 в `fetch`).
+    """
+    if validators is None:
+        return {}
+    headers: dict[str, str] = {}
+    if validators.etag is not None:
+        headers["If-None-Match"] = validators.etag
+    if validators.last_modified is not None:
+        headers["If-Modified-Since"] = validators.last_modified
+    return headers
 
 
 def _no_response_result(outcome: Outcome, url: str, elapsed_ms: int) -> FetchResult:
@@ -101,10 +186,31 @@ class Downloader:
         self._settings = settings
         self._blobs = blobs
 
-    async def fetch(self, url: str) -> FetchResult:
+    async def fetch(
+        self,
+        url: str,
+        validators: Validators | None = None,
+        *,
+        expecting: BodyExpectation = BodyExpectation.ARTICLE,
+    ) -> FetchResult:
+        """Одна попытка скачивания. `validators` — то, что сервер выдал в
+        прошлый раз по ЭТОМУ ЖЕ адресу; их наличие делает запрос условным.
+
+        `expecting` — ЧЕГО ЖДУТ ОТ ТЕЛА, и загрузчик этого знать не может:
+        `Downloader` — общая ступень для точки входа источника и для отдельной
+        страницы, а из ответа роль адреса не выводится ничем. Единственное, на
+        что параметр влияет, — приёмка содержимого (`classify_body`); сам
+        запрос от него не зависит ни одним заголовком. Умолчание — вопрос
+        страницы, то есть более строгий из двух (см. докстринг `classify`).
+
+        `Cache-Control: max-age=0` не отправляется никогда и заводить его здесь
+        нельзя: у предшественника он стоял в заголовках, то есть кэш
+        отключался НАМЕРЕННО, и ценой были 10 635 ответов «такая статья уже
+        есть» против 405 новых. Сторож — `test_cache_control_max_age_zero_is_never_sent`.
+        """
         started = time.monotonic()
         requested = normalize_url(url)
-        headers = {"User-Agent": self._settings.user_agent}
+        headers = {"User-Agent": self._settings.user_agent, **_conditional_headers(validators)}
         try:
             async with self._client.stream("GET", url, headers=headers) as response:
                 body = bytearray()
@@ -120,6 +226,11 @@ class Downloader:
                 elapsed_ms = _elapsed_ms(started)
                 final_url = str(response.url)
                 response_headers = dict(response.headers)
+                # Регистронезависимо: `httpx.Headers` — сам по себе
+                # регистронезависимое отображение, и разбирать `dict` выше по
+                # ключам было бы второй, ошибающейся копией того же чтения.
+                etag = response.headers.get("etag")
+                last_modified = response.headers.get("last-modified")
 
                 if exceeded:
                     # Ревью задачи 9 (Finding 1): раньше здесь стоял
@@ -141,9 +252,17 @@ class Downloader:
                         blob=None,
                         elapsed_ms=elapsed_ms,
                         cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
+                        body_size=len(body),
                     )
 
                 final_normalized = normalize_url(final_url)
+                moved = (
+                    requested is not None
+                    and final_normalized is not None
+                    and final_normalized.value != requested.value
+                )
                 if (
                     requested is not None
                     and final_normalized is not None
@@ -163,10 +282,110 @@ class Downloader:
                         blob=None,
                         elapsed_ms=elapsed_ms,
                         cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
+                        body_size=len(body),
+                    )
+
+                if moved and expecting is BodyExpectation.ARTICLE:
+                    # РЕДИРЕКТ В ПРЕДЕЛАХ ХОСТА — ГЛАВНАЯ ДЫРА ПЕРВОГО
+                    # ПРОГОНА ЭТАПА 1 (до починок): 148 адресов из 4300
+                    # принятых на стадии загрузки. Раньше сравнивался
+                    # только ХОСТ, поэтому `/blog/<статья>` -> `/blog/`
+                    # проходил молча, а `classify_body` про адрес не знает
+                    # вовсе — её вход это код, заголовки и тело. Индекс блога
+                    # валидный HTML без маркеров, значит `ACCEPTED`: 143 адреса
+                    # Cato Networks получили одно и то же пятимегабайтное тело
+                    # (одна сумма sha256 на 96 адресов), и все они закрыты
+                    # публикациями навсегда.
+                    #
+                    # ПОЧЕМУ ЗДЕСЬ НЕ РАЗЛИЧАЮТСЯ ПЕРЕЕЗД И ПОДМЕНА. Из 148
+                    # редиректов 13 вели на настоящую переехавшую статью
+                    # (сменился slug), 135 — на индекс, главную или продуктовую
+                    # страницу. По одному лишь адресу они не различаются ничем,
+                    # и правило этапа требует при сомнении выбирать видимый
+                    # отказ. Ответ поэтому один на оба случая: тело НЕ
+                    # принимается под запрошенным адресом — и всё. За конечным
+                    # адресом конвейер НЕ ИДЁТ, хотя первая редакция шла;
+                    # почему счёт по корпусу это запретил, разобрано у
+                    # `Outcome.ADDRESS_MOVED`.
+                    #
+                    # ВОПРОС ЗАДАЁТСЯ ТОЛЬКО СТРАНИЦЕ (`expecting`). У точки
+                    # входа конечный адрес — БАЗА достройки ссылок
+                    # (`urljoin(final_url, href)`), и редирект на ней
+                    # (`/feed` -> `/feed/atom.xml`) норма: чем оказалось тело,
+                    # решает сборщик разбором, а не мы сравнением адресов. Объяви
+                    # переезд и здесь — источник, отвечающий редиректом на своей
+                    # точке входа, не обошёлся бы ни разу.
+                    #
+                    # СРАВНИВАЮТСЯ НОРМАЛИЗОВАННЫЕ ЗНАЧЕНИЯ ЦЕЛИКОМ, а не пути:
+                    # `normalize_url` уже сводит `http` -> `https`, `www.`,
+                    # хвостовой слэш и метки рассылки, то есть «тот же адрес в
+                    # другой записи» сюда не доходит. На корпусе прогона
+                    # проверено: расхождение по значению дало ровно те же 148
+                    # строк, что и сравнение по путям, — расхождений только в
+                    # параметрах запроса нет ни одного. Значит защищаться
+                    # приходится от БУДУЩЕГО, и сторож заведён именно на это
+                    # различие (`test_a_redirect_that_only_changes_a_query_
+                    # parameter_is_another_address`): без него замена сравнения
+                    # значений на сравнение путей проходила молча — найдено
+                    # мутацией в ревью.
+                    return FetchResult(
+                        outcome=Outcome.ADDRESS_MOVED,
+                        final_url=final_url,
+                        status_code=response.status_code,
+                        headers=response_headers,
+                        blob=None,
+                        elapsed_ms=elapsed_ms,
+                        cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
+                        body_size=len(body),
+                    )
+
+                if response.status_code == 304:
+                    # ВЕТКА ПЕРЕЕЗДА СТОИТ ВЫШЕ ЭТОЙ, и сегодня это ничего не
+                    # решает: условные запросы шлёт только обход листинга
+                    # (`_process_collect_list`), а листингу вопрос о переезде не
+                    # задаётся вовсе. Как только условные запросы дойдут до
+                    # страниц (докстринг `NOT_MODIFIED` прямо это обещает),
+                    # порядок станет решающим: переехавшая страница ответит
+                    # `ADDRESS_MOVED`, а не `NOT_MODIFIED`. Это и есть верный
+                    # ответ — валидаторы хранятся ПО АДРЕСУ, и «не изменилось»
+                    # про чужой адрес было бы утверждением о том, чего мы не
+                    # проверяли, — но написано это здесь затем, чтобы порядок
+                    # не выглядел случайным.
+                    #
+                    # ВЕТКА СТОИТ ПЕРЕД `classify_body` — иначе 304 как не-2xx
+                    # стал бы `source_unreachable`, то есть исправно работающий
+                    # кэш выглядел бы недоступным источником и растил счётчик
+                    # неудач. Тела здесь нет по определению, поэтому потолок
+                    # размера выше сработать не мог, а хранилище копий не
+                    # трогается вовсе: скачивать нечего.
+                    #
+                    # 304 БЕЗ ОТПРАВЛЕННЫХ НАМИ ВАЛИДАТОРОВ — нарушение
+                    # протокола (304 бывает только ответом на условный запрос).
+                    # Закрыть по нему задачу терминально значило бы принять
+                    # мусор; при сомнении решение смещается в сторону видимого
+                    # отказа. Условие спрашивает про ОТПРАВЛЕННЫЕ заголовки, а
+                    # не про `validators is None`: `Validators(None, None)` —
+                    # тоже безусловный запрос.
+                    conditional = bool(_conditional_headers(validators))
+                    return FetchResult(
+                        outcome=(Outcome.NOT_MODIFIED if conditional else Outcome.UNKNOWN_FAILURE),
+                        final_url=final_url,
+                        status_code=response.status_code,
+                        headers=response_headers,
+                        blob=None,
+                        elapsed_ms=elapsed_ms,
+                        cascade_step=_PLAIN_CASCADE_STEP,
+                        etag=etag,
+                        last_modified=last_modified,
+                        body_size=len(body),
                     )
 
                 content = bytes(body)
-                outcome = classify_body(response.status_code, response_headers, content)
+                outcome = classify_body(response.status_code, response_headers, content, expecting)
                 blob: BlobRef | None = None
                 if outcome is Outcome.ACCEPTED:
                     blob = await self._blobs.put(content)
@@ -178,6 +397,9 @@ class Downloader:
                     blob=blob,
                     elapsed_ms=elapsed_ms,
                     cascade_step=_PLAIN_CASCADE_STEP,
+                    etag=etag,
+                    last_modified=last_modified,
+                    body_size=len(body),
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # `ConnectTimeout` — подкласс `TimeoutException` (httpx._exceptions:

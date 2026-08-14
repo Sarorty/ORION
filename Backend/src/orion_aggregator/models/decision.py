@@ -151,5 +151,20 @@ class Decision(Base):
     config_snapshot_id: Mapped[int] = mapped_column(
         sa.BigInteger, sa.ForeignKey("config_snapshot.id"), nullable=False
     )
-    source_rules_version: Mapped[int] = mapped_column(nullable=False, default=1)
-    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    # У ОБЕИХ колонок умолчание СЕРВЕРНОЕ, и модель теперь это ГОВОРИТ. Ревизия
+    # 0004 создала их как `NOT NULL DEFAULT 1` и `NOT NULL DEFAULT '{}'::jsonb`,
+    # а модель объявляла только `default=` — умолчание SQLAlchemy, живущее на
+    # ORM-пути и ничего не знающее про прямой `INSERT` из psql или из миграции.
+    # Значения совпадали, поэтому расхождение ничего не ломало; невидимым его
+    # делало другое — сверка схемы шла без `compare_server_default`. Как только
+    # сверку включили (`db/autogenerate.py`), расхождение стало видно, и оно
+    # ровно двойное, ровно здесь. Убрано не исключением из сверки, а тем, что
+    # модель перестала умалчивать: `server_default` в схеме уже есть, миграции
+    # для этого не нужно, поведение вставок не меняется (Python-умолчание
+    # по-прежнему выигрывает на ORM-пути).
+    source_rules_version: Mapped[int] = mapped_column(
+        nullable=False, default=1, server_default=sa.text("1")
+    )
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sa.text("'{}'::jsonb")
+    )

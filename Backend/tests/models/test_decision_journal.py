@@ -4,14 +4,19 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 import sqlalchemy.exc
+from acceptance_run import ACCEPTANCE_RUN_LABEL
 from sqlalchemy import text
 
+from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.outcomes import Outcome, group_of
 from orion_aggregator.domain.source_state import SourceType
 from orion_aggregator.journal import (
+    CONFIG_SNAPSHOT_ABSENT_FIELDS,
+    CONFIG_SNAPSHOT_FIELDS,
     ConfigSnapshotRegistry,
     DecisionJournal,
     PipelineStage,
+    config_snapshot_payload,
     ensure_decision_partition,
 )
 from orion_aggregator.models.decision import Decision
@@ -60,6 +65,137 @@ async def test_different_configurations_get_different_snapshots(session):
     a = await registry.ensure({"dictionary": "v3"})
     b = await registry.ensure({"dictionary": "v4"})
     assert a != b
+
+
+def _other_value(value: object) -> object:
+    """Другое значение того же типа — «настройку поменяли», без разбора того,
+    какая это настройка. `bool` проверяется ДО `int` (в Python `bool` —
+    подкласс `int`, и `True + 1` дало бы `2`, то есть уже не булево)."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return value + "-другое"
+    if isinstance(value, int):
+        return value + 1
+    if isinstance(value, float):
+        return value + 1.0
+    raise AssertionError(f"неизвестный тип настройки: {type(value).__name__}")
+
+
+async def test_every_setting_is_either_in_the_config_snapshot_or_named_as_absent():
+    """РАЗБИЕНИЕ ВСЕХ НАСТРОЕК НА ДВЕ ЧАСТИ ПОЛНО, и полноту проверяет машина.
+
+    Слепок конфигурации несёт семь полей `Settings` из тридцати. До этого
+    сторожа перечень жил двумя копиями (воркер и приёмочный прогон) и не
+    сторожился ничем: удаление ключа `"user_agent"` из воркерской оставляло
+    сюиту зелёной на 1124 passed — воспроизведено. Теперь перечень один
+    (`journal.CONFIG_SNAPSHOT_FIELDS`), а настройка, заведённая завтра,
+    обязана попасть либо в него, либо в `CONFIG_SNAPSHOT_ABSENT_FIELDS` с
+    названной причиной. Молча не попасть никуда она больше не может.
+
+    Это сторож ПОЛНОТЫ, а не правильности разбиения: он не судит, верно ли
+    настройка отнесена к отсутствующим. Часть причин в
+    `CONFIG_SNAPSHOT_ABSENT_FIELDS` названа прописными и означает ДОЛГ, а не
+    решение (потолки карты сайта, сроки кэша ворот, параметры штрафа
+    расписания — всё это влияет на исход решения). Расширение состава слепка
+    меняет содержимое хеша и делает уже снятые приёмочные корпуса
+    несопоставимыми с будущими, поэтому здесь оно не делается; но и умолчано
+    не будет.
+
+    ЧИСЛА ОБЕИХ ЧАСТЕЙ ЗАКРЕПЛЕНЫ ЛИТЕРАЛАМИ, и это не дублирование, а ЯКОРЬ —
+    тем же приёмом, что `assert len(Outcome) == 26` у соседей. Без него
+    соседний сторож (`test_each_field_of_the_config_snapshot_earns_its_own_row`)
+    защищён только от падения, но не от ИСЧЕЗНОВЕНИЯ: он параметризован по
+    `CONFIG_SNAPSHOT_FIELDS`, поэтому поле, ПЕРЕЕХАВШЕЕ из одного списка в
+    другой, уносит с собой и свой прогон. Воспроизведено: переезд `user_agent`
+    в список отсутствующих даёт `20 passed` -> `19 passed`, обе половины
+    защиты при этом ЗЕЛЕНЫ, а разницу видно только в числе собранного.
+
+    Сторож, ПРОПАВШИЙ из сбора, хуже упавшего: упавший кричит, пропавший
+    молчит, а итог прогона выглядит почти прежним — на единицу меньше в
+    строке, которую никто не сверяет. Литералы делают такой переезд красным:
+    у него нет способа изменить один список, не изменив другой.
+
+    Числа обязаны меняться ОСОЗНАННО — вместе со строкой в одном из списков и
+    вместе с ответом на вопрос, входит ли новая настройка в подпись под
+    решениями.
+    """
+    assert (len(CONFIG_SNAPSHOT_FIELDS), len(CONFIG_SNAPSHOT_ABSENT_FIELDS)) == (7, 23), (
+        "состав списков изменился. Если настройка ПЕРЕЕХАЛА между ними, соседний "
+        "параметризованный сторож молча потерял или приобрёл прогон; если настройка "
+        "новая — решите, входит ли она в подпись под решениями, и поправьте числа здесь"
+    )
+    covered = set(CONFIG_SNAPSHOT_FIELDS) | set(CONFIG_SNAPSHOT_ABSENT_FIELDS)
+    declared = set(Settings.model_fields)
+    assert covered == declared, (
+        "разбиение настроек на «в слепке» и «сознательно вне слепка» неполно. "
+        f"Ни в одном списке: {sorted(declared - covered)}; "
+        f"в списках, но не в Settings: {sorted(covered - declared)}"
+    )
+    assert not (set(CONFIG_SNAPSHOT_FIELDS) & set(CONFIG_SNAPSHOT_ABSENT_FIELDS)), (
+        "настройка объявлена одновременно и входящей в слепок, и отсутствующей в нём"
+    )
+    assert all(reason.strip() for reason in CONFIG_SNAPSHOT_ABSENT_FIELDS.values()), (
+        "у отсутствия настройки в слепке обязана быть НАЗВАННАЯ причина, а не пустая строка"
+    )
+
+
+@pytest.mark.parametrize("field", CONFIG_SNAPSHOT_FIELDS)
+async def test_each_field_of_the_config_snapshot_earns_its_own_row(session, field: str):
+    """КАЖДЫЙ ключ слепка НЕСЁТ ВЕС: две конфигурации, различающиеся ровно
+    этим полем, обязаны получить РАЗНЫЕ строки слепка.
+
+    Это вторая половина сторожа, и без неё первая была бы сверкой перечня с
+    перечнем. Здесь проверяется само СВОЙСТВО, ради которого слепок
+    существует, и проверяется настоящим реестром, а не пересчётом хеша своими
+    руками.
+
+    ЧЕМ ОПАСЕН ВЫПАВШИЙ КЛЮЧ — не дыркой в отчёте, а СКЛЕЙКОЙ: слепки
+    дедуплицируются по SHA-256 содержимого, поэтому конфигурация без ключа не
+    выглядит неполной — она выглядит СОВПАДАЮЩЕЙ с другой, от которой на самом
+    деле отличается. Монитор дрейфа после этого отвечает «конфигурация не
+    менялась» на вопрос, поставленный ровно затем, чтобы отличить изменение
+    системы от изменения входного потока. Этот тест и краснеет именно этим
+    равенством.
+    """
+    registry = ConfigSnapshotRegistry(session)
+    settings = get_settings()
+    changed = settings.model_copy(update={field: _other_value(getattr(settings, field))})
+    assert getattr(changed, field) != getattr(settings, field), "сцена не поменяла настройку"
+
+    before = await registry.ensure(config_snapshot_payload(settings))
+    after = await registry.ensure(config_snapshot_payload(changed))
+
+    assert before != after, (
+        f"настройка {field!r} не входит в слепок конфигурации: две РАЗНЫЕ конфигурации "
+        "получили одну строку на двоих, и монитор дрейфа ответит «не менялось»"
+    )
+
+
+async def test_the_acceptance_snapshot_differs_from_the_workers_by_the_run_label_alone():
+    """Слепок приёмочного прогона отличается от воркерского РОВНО одним ключом.
+
+    Обе половины утверждения существенны и обе проверяются. Отличие ДОЛЖНО
+    быть: без него решения приёмочного прогона неотличимы от решений обычного
+    воркера, шедшего с теми же настройками, и на вопрос «какой конфигурацией
+    получено это число» слепок отвечает «такой же, как у всего остального».
+    Отличие должно быть ЕДИНСТВЕННЫМ: копий сборки было две, и разъехаться
+    любым другим ключом они могли молча — теперь сборка одна, и этот тест
+    закрепляет, что параметр `run` ничего, кроме себя, не добавляет и не
+    отнимает.
+
+    `run=None` не кладёт ключ ВОВСЕ, а не кладёт `None`: `{"run": None}` — это
+    другое содержимое и другой хеш, то есть воркер получил бы новый слепок от
+    одного лишь появления параметра.
+    """
+    settings = get_settings()
+    worker = config_snapshot_payload(settings)
+    acceptance = config_snapshot_payload(settings, run=ACCEPTANCE_RUN_LABEL)
+
+    assert "run" not in worker
+    assert set(acceptance) - set(worker) == {"run"}
+    assert not set(worker) - set(acceptance)
+    assert {k: v for k, v in acceptance.items() if k != "run"} == worker
 
 
 async def test_a_decision_without_a_reason_is_rejected_by_the_schema(session, source):

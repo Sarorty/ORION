@@ -11,12 +11,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
 import feedparser
 
+from orion_aggregator.collectors.protocol import CollectedEntry, CollectionResult, SkipReason
+from orion_aggregator.config import Settings
 from orion_aggregator.domain.url import resolve_link
 
 _ENTRY_PAYLOAD_STRING_FIELDS: tuple[str, ...] = (
@@ -32,30 +34,8 @@ _ENTRY_PAYLOAD_STRING_FIELDS: tuple[str, ...] = (
 есть. `feedparser` возвращает и объекты вроде `time.struct_time`
 (`published_parsed`), которые не сериализуются напрямую в JSONB
 (`RawItem.payload`) — такие поля здесь осознанно не сохраняются: типизированное
-значение (`FeedEntry.published_at`) уже посчитано отдельно в
+значение (`CollectedEntry.published_at`) уже посчитано отдельно в
 `_published_at`."""
-
-
-@dataclass(frozen=True, slots=True)
-class FeedEntry:
-    """Одна запись ленты, приведённая к общему виду."""
-
-    url_normalized: str
-    url_raw: str
-    title: str | None
-    published_at: datetime | None
-    payload: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class FeedCollectionResult:
-    """Итог разбора ленты. Именованный dataclass, а не голый кортеж
-    (ревью задачи 9, минорное замечание) — тот же приём, что и у
-    `FetchResult`/`TaskSpec`/`ClaimedTask`/`NormalizedUrl` в этом же
-    кодовом стиле."""
-
-    entries: list[FeedEntry]
-    skipped: int
 
 
 _DATE_FIELDS_IN_PREFERENCE_ORDER: tuple[str, ...] = ("published_parsed", "updated_parsed")
@@ -73,8 +53,21 @@ _DATE_FIELDS_IN_PREFERENCE_ORDER: tuple[str, ...] = ("published_parsed", "update
 ленты теряла дату целиком, хотя дата в ленте есть."""
 
 
-def _published_at(entry: Any) -> datetime | None:
-    """`*_parsed` — 9-элементный `struct_time`, который feedparser
+_RAW_DATE_FIELDS: tuple[str, ...] = ("published", "updated")
+"""Те же две метки в СЫРОМ, ещё не разобранном виде. Нужны ровно для того,
+чтобы отличить «даты нет вовсе» от «дата есть, и разобрать её мы не смогли»:
+у первого действие — идти к источнику, у второго — чинить разбор, и под одним
+именем они и слились у предшественника в 3 162 одинаковых сообщения. Проверено
+прогоном на feedparser 6: у записи с неразбираемой датой ключ
+`published_parsed` в словаре ПРИСУТСТВУЕТ со значением `None`, а сырой
+`published` несёт исходную строку; у записи без даты нет ни одного из
+четырёх."""
+
+
+def _published_at(entry: Any) -> tuple[datetime | None, SkipReason | None]:
+    """Дата записи и, если её нет, ПРИЧИНА — по которой её нет.
+
+    `*_parsed` — 9-элементный `struct_time`, который feedparser
     уже приводит к UTC при разборе (см. docs/date-parsing.md проекта
     feedparser: «Universal Feed Parser automatically detects and parses
     various date formats ... into a standard Python 9-tuple in UTC»).
@@ -97,13 +90,18 @@ def _published_at(entry: Any) -> datetime | None:
             if struct is not None:
                 break
     if struct is None:
-        return None
+        has_raw_date = any(
+            field in entry and isinstance(entry.get(field), str) and entry.get(field).strip()
+            for field in _RAW_DATE_FIELDS
+        )
+        return None, (SkipReason.DATE_NOT_PARSED if has_raw_date else SkipReason.NO_DATE)
     # Индексация по отдельности, а не распаковка `*struct[:6]`: срез
     # неизвестной статически длины (feedparser не имеет типовых заглушек —
     # `struct` типизирован как `Any`) не позволяет mypy убедиться, что
     # позиционных значений ровно шесть и они не конфликтуют с
     # именованным `tzinfo` ниже.
-    return datetime(struct[0], struct[1], struct[2], struct[3], struct[4], struct[5], tzinfo=UTC)
+    moment = datetime(struct[0], struct[1], struct[2], struct[3], struct[4], struct[5], tzinfo=UTC)
+    return moment, None
 
 
 def _entry_payload(entry: Any) -> dict[str, Any]:
@@ -125,40 +123,83 @@ def _entry_payload(entry: Any) -> dict[str, Any]:
     return payload
 
 
-def collect_feed(content: bytes, base_final_url: str) -> FeedCollectionResult:
+def collect_feed(content: bytes, base_final_url: str) -> CollectionResult:
     """Разбирает Atom/RSS-содержимое в список записей.
 
-    `skipped` — число записей, чья ссылка не нормализовалась (решение 4 из
-    брифа задачи): пустая, битая или ведущая на неподдерживаемую схему. Эта
-    функция не пишет в БД и не журналирует ничего сама — `skipped`
-    существует именно для того, чтобы вызывающий код (`pipeline.Pipeline`)
-    мог записать typed-исход в журнал решений, а не молча потерять эти
-    записи, как это происходило с ошибками разбора у предшественника.
+    `skipped` — пропуски ПО ПРИЧИНАМ (`SkipReason`), а не одно число: запись
+    без ссылки, ссылка, не прошедшая нормализацию, запись без даты и запись с
+    неразобранной датой суть четыре разных состояния, и под одним числом они
+    сливаются ровно так же, как слились у предшественника под одним сообщением
+    об ошибке. Эта функция не пишет в БД и не журналирует ничего сама —
+    `skipped` существует именно для того, чтобы вызывающий код
+    (`pipeline.Pipeline`) записал их в журнал решений и в наблюдение за
+    источником, а не молча потерял.
+
+    ПО ДАТЕ ЗАПИСЬ НЕ ОТБРАСЫВАЕТСЯ: она остаётся в `entries` с
+    `published_at=None`, а счётчик отражает КАЧЕСТВО РАЗБОРА, а не потерю
+    материала. Отбрасывается только запись без пригодной ссылки — по ней
+    некуда идти.
 
     Каждая ссылка достраивается через `resolve_link(base_final_url, ...)`
     — от ФИНАЛЬНОГО адреса загрузки ленты, а не от адреса её конфигурации
     (см. докстринг модуля).
     """
     parsed = feedparser.parse(content)
-    entries: list[FeedEntry] = []
-    skipped = 0
+    entries: list[CollectedEntry] = []
+    skipped: dict[str, int] = {}
     for entry in parsed.entries:
         link = getattr(entry, "link", None)
         if not link:
-            skipped += 1
+            _count(skipped, SkipReason.NO_LINK)
             continue
         resolved = resolve_link(base_final_url, link)
         if resolved is None:
-            skipped += 1
+            _count(skipped, SkipReason.LINK_NOT_NORMALIZED)
             continue
         title = getattr(entry, "title", None)
+        published_at, no_date_because = _published_at(entry)
+        if no_date_because is not None:
+            _count(skipped, no_date_because)
         entries.append(
-            FeedEntry(
-                url_normalized=resolved,
+            CollectedEntry(
                 url_raw=link,
+                url_normalized=resolved,
                 title=title if isinstance(title, str) else None,
-                published_at=_published_at(entry),
+                published_at=published_at,
                 payload=_entry_payload(entry),
             )
         )
-    return FeedCollectionResult(entries=entries, skipped=skipped)
+    return CollectionResult(entries=entries, skipped=skipped)
+
+
+def _count(skipped: dict[str, int], reason: SkipReason) -> None:
+    """Плюс один к причине. Ключи с нулевым значением не заводятся вовсе:
+    пустой словарь значит «пропусков не было», а `{"no_date": 0}` значило бы
+    «мы считали и не нашли» — разница видна тому, кто по этим числам судит о
+    деградации источника."""
+    skipped[reason] = skipped.get(reason, 0) + 1
+
+
+class FeedCollector:
+    """Лента (Atom/RSS) в общем контракте сборщиков.
+
+    `rules` игнорируются, и это не заглушка: у ленты формат задан стандартом,
+    специфичных для источника правил разбора у неё нет. Параметр есть в
+    контракте ради тех сборщиков, у которых они будут, а обёртка существует,
+    чтобы таблица выбора по типу источника не знала, что один из её сборщиков
+    — функция, а остальные классы.
+
+    `settings` лента тоже не использует, и конструктор берёт их по той же
+    причине, по которой `collect` берёт `rules`: сборщики СТРОЯТСЯ ОДИНАКОВО,
+    и таблица выбора (`collectors.registry`) не должна знать, кому из них
+    настройки нужны. Знай она это — выбор перестал бы быть таблицей и стал бы
+    условием по типу источника, то есть ровно тем, от чего таблица заводилась.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def collect(
+        self, content: bytes, base_final_url: str, rules: Mapping[str, Any]
+    ) -> CollectionResult:
+        return collect_feed(content, base_final_url)

@@ -1,0 +1,949 @@
+{
+  "subset": "этап-1",
+  "started_at": "2026-08-13T23:05:49.163481+00:00",
+  "finished_at": "2026-08-14T00:24:10.269430+00:00",
+  "duration_s": 4701.105949,
+  "memory_limit_bytes": 2147483648,
+  "rss_samples": [
+    {
+      "elapsed_s": 59.99939571499999,
+      "rss_bytes": 180191232
+    },
+    {
+      "elapsed_s": 120.00208058700082,
+      "rss_bytes": 184631296
+    },
+    {
+      "elapsed_s": 180.002086434004,
+      "rss_bytes": 184631296
+    },
+    {
+      "elapsed_s": 240.00412087400036,
+      "rss_bytes": 184631296
+    },
+    {
+      "elapsed_s": 300.00532106199535,
+      "rss_bytes": 184868864
+    },
+    {
+      "elapsed_s": 360.0078231780062,
+      "rss_bytes": 184868864
+    },
+    {
+      "elapsed_s": 420.0100849500013,
+      "rss_bytes": 184868864
+    },
+    {
+      "elapsed_s": 480.0101233769965,
+      "rss_bytes": 184868864
+    },
+    {
+      "elapsed_s": 540.0114249540056,
+      "rss_bytes": 184868864
+    },
+    {
+      "elapsed_s": 600.0132389560022,
+      "rss_bytes": 184868864
+    },
+    {
+      "elapsed_s": 660.0153675190086,
+      "rss_bytes": 186171392
+    },
+    {
+      "elapsed_s": 720.0178708540043,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 780.0202642310032,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 840.0238906750019,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 900.0263713800086,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 960.0286008580006,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1020.0315320109949,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1080.0325100640039,
+      "rss_bytes": 186720256
+    },
+    {
+      "elapsed_s": 1140.0356878589955,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1200.0383775880036,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1260.0408087870019,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1320.0435613040027,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1380.0456886549946,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1440.048880287999,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1500.0496735899942,
+      "rss_bytes": 186720256
+    },
+    {
+      "elapsed_s": 1560.0521463850018,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1620.0548020940041,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1680.0578618610016,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1740.0605049169972,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1800.0643328300066,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1860.0670486150048,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1920.0696594519977,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 1980.073645726996,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2040.0780365480023,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2100.081485497998,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2160.084826453007,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2220.0874977149942,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2280.0895784640015,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2340.091192124004,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2400.0944858590083,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2460.0987897260056,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2520.1016447,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2580.105037046,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2640.1074277139996,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2700.1105386929994,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2760.112334063,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2820.1167085299967,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2880.1217250180052,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 2940.125119607008,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3000.1296334350045,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3060.1322070110036,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3120.1340521210077,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3180.136430836006,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3240.139290642008,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3300.143161126005,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3360.1464073749958,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3420.149296938005,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3480.1512668159994,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3540.1541300170065,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3600.156410338008,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3660.1592173420067,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3720.161275865001,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3780.162689359,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3840.1624977320025,
+      "rss_bytes": 186720256
+    },
+    {
+      "elapsed_s": 3900.166408154997,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 3960.1691830540076,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4020.1714656060067,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4080.1743445600005,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4140.176468003003,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4200.179282669997,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4260.186275672997,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4320.193153572996,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4380.199693689006,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4440.206592408998,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4500.2133708330075,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4560.219503057,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4620.2263166030025,
+      "rss_bytes": 186716160
+    },
+    {
+      "elapsed_s": 4680.2324502010015,
+      "rss_bytes": 186716160
+    }
+  ],
+  "memory_watchdog_available": true,
+  "rounds": 5302,
+  "claimed": 5077,
+  "settled": 4497,
+  "quiet_rounds": 3,
+  "converged": true,
+  "ceiling": null,
+  "window": {
+    "since": "2026-08-13T23:04:49.449582+00:00",
+    "until": "2026-08-14T00:24:59.588513+00:00"
+  },
+  "decisions_by_stage": {
+    "collect": 72,
+    "fetch": 5005,
+    "gate": 248,
+    "queue": 143
+  },
+  "fetch_outcomes": {
+    "accepted": 4138,
+    "paywall": 600,
+    "address_moved": 154,
+    "bot_protection": 98,
+    "redirect_offsite": 10,
+    "not_an_article": 5
+  },
+  "generic_outcome_share": 0.0,
+  "generic_outcome_share_by_source": [
+    {
+      "source_id": "3b0e4781-7ccd-4979-a64b-ff23e4e491b2",
+      "source_name": "SecurityLab.ru",
+      "generic": 0,
+      "total": 720,
+      "share": 0.0
+    },
+    {
+      "source_id": "82e860d6-9680-467b-a2b4-31efcc35d8d3",
+      "source_name": "Cato Networks",
+      "generic": 0,
+      "total": 145,
+      "share": 0.0
+    },
+    {
+      "source_id": "362511ea-0304-4bac-bbc9-e470fce9154e",
+      "source_name": "Cyble",
+      "generic": 0,
+      "total": 60,
+      "share": 0.0
+    },
+    {
+      "source_id": "a19460b7-52cd-4cec-900f-d4ab83482637",
+      "source_name": "Check Point Research",
+      "generic": 0,
+      "total": 56,
+      "share": 0.0
+    },
+    {
+      "source_id": "a12f9571-4684-4f33-9709-7c688515332c",
+      "source_name": "Habr - Information Security",
+      "generic": 0,
+      "total": 40,
+      "share": 0.0
+    },
+    {
+      "source_id": "d130c225-7722-465d-8edd-5d2c9559b216",
+      "source_name": "Snyk",
+      "generic": 0,
+      "total": 15,
+      "share": 0.0
+    },
+    {
+      "source_id": "2194a48b-448a-44d2-a7de-4a4bbefb03d3",
+      "source_name": "Sekoia",
+      "generic": 0,
+      "total": 6,
+      "share": 0.0
+    },
+    {
+      "source_id": "95b79444-098a-497a-bff5-06095fed7e65",
+      "source_name": "SecureWorks",
+      "generic": 0,
+      "total": 6,
+      "share": 0.0
+    },
+    {
+      "source_id": "aae81911-cf98-4628-a5f6-0be863e9f876",
+      "source_name": "Industrial Cyber",
+      "generic": 0,
+      "total": 6,
+      "share": 0.0
+    },
+    {
+      "source_id": "8871c85f-d06a-4083-8e12-b5399a94e7c3",
+      "source_name": "Arctic Wolf",
+      "generic": 0,
+      "total": 4,
+      "share": 0.0
+    },
+    {
+      "source_id": "9453691f-372d-47a6-935f-0614f48ab830",
+      "source_name": "Qualys",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    },
+    {
+      "source_id": "b9e77b54-0644-4ea0-94eb-54b9d0790608",
+      "source_name": "Elastic Security Labs",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    }
+  ],
+  "refetch_ratio": 1.1280144241604688,
+  "download_success_rate": {
+    "value": 0.9326121253098941,
+    "threshold": 0.9,
+    "pages_taken": 4138,
+    "pages_settled": 4437,
+    "attempts": 5005,
+    "attempts_per_page": 1.1280144241604688,
+    "subset_size": 60,
+    "coverage": {
+      "subset_size": 60,
+      "sources_settled": 55,
+      "sources_silent": 5,
+      "robots_forbidden": 1,
+      "unreachable": 3,
+      "not_crawled": 0,
+      "crawled_without_pages": 1
+    }
+  },
+  "by_source": [
+    {
+      "source_id": "d130c225-7722-465d-8edd-5d2c9559b216",
+      "source_name": "Snyk",
+      "pages_taken": 1657,
+      "pages_settled": 1662,
+      "value": 0.9969915764139591,
+      "attempts": 1670,
+      "share_of_denominator": 0.3745774171737661
+    },
+    {
+      "source_id": "82e860d6-9680-467b-a2b4-31efcc35d8d3",
+      "source_name": "Cato Networks",
+      "pages_taken": 652,
+      "pages_settled": 797,
+      "value": 0.8180677540777918,
+      "attempts": 797,
+      "share_of_denominator": 0.17962587333784089
+    },
+    {
+      "source_id": "a75ab150-4ea0-4fd1-b33b-d90b4e17720e",
+      "source_name": "www.intel471.com",
+      "pages_taken": 569,
+      "pages_settled": 569,
+      "value": 1.0,
+      "attempts": 569,
+      "share_of_denominator": 0.12823980166779356
+    },
+    {
+      "source_id": "1af23391-3ceb-4bd1-89d4-fcc0329065cb",
+      "source_name": "Wiz",
+      "pages_taken": 224,
+      "pages_settled": 224,
+      "value": 1.0,
+      "attempts": 224,
+      "share_of_denominator": 0.05048456164074825
+    },
+    {
+      "source_id": "3b0e4781-7ccd-4979-a64b-ff23e4e491b2",
+      "source_name": "SecurityLab.ru",
+      "pages_taken": 0,
+      "pages_settled": 120,
+      "value": 0.0,
+      "attempts": 600,
+      "share_of_denominator": 0.027045300878972278
+    },
+    {
+      "source_id": "43670a62-cdaf-49cb-bbd4-85175ad20aad",
+      "source_name": "ESET WeLiveSecurity",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.022537750732476897
+    },
+    {
+      "source_id": "b2d05836-ec24-453d-bf81-8cf6cd76a21c",
+      "source_name": "Endor Labs",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.022537750732476897
+    },
+    {
+      "source_id": "d02c9590-004b-4dca-84dd-d6cec2735aa7",
+      "source_name": "CloudSEK",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.022537750732476897
+    },
+    {
+      "source_id": "ee1bb836-3afe-448a-a724-26e027090e88",
+      "source_name": "Opensource malware",
+      "pages_taken": 62,
+      "pages_settled": 62,
+      "value": 1.0,
+      "attempts": 62,
+      "share_of_denominator": 0.013973405454135676
+    },
+    {
+      "source_id": "00b70bd9-c271-4a0e-96cc-191490af3e6f",
+      "source_name": "ReversingLabs",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.011268875366238449
+    },
+    {
+      "source_id": "64e15fa2-c6b4-41f3-831d-40cada4a1936",
+      "source_name": "Alyac Blog",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.011268875366238449
+    },
+    {
+      "source_id": "b5a2f6e5-b14f-4ad0-b04f-da8f225e28b8",
+      "source_name": "Recorded Future",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.011268875366238449
+    },
+    {
+      "source_id": "b9e77b54-0644-4ea0-94eb-54b9d0790608",
+      "source_name": "Elastic Security Labs",
+      "pages_taken": 39,
+      "pages_settled": 40,
+      "value": 0.975,
+      "attempts": 40,
+      "share_of_denominator": 0.00901510029299076
+    },
+    {
+      "source_id": "f74a6da4-01cd-4bef-a3e9-23e2bd70da0b",
+      "source_name": "Derp Research",
+      "pages_taken": 34,
+      "pages_settled": 34,
+      "value": 1.0,
+      "attempts": 34,
+      "share_of_denominator": 0.007662835249042145
+    },
+    {
+      "source_id": "3219991d-628d-48c9-99da-3b64af7ea71d",
+      "source_name": "Claroty Team82",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0067613252197430695
+    },
+    {
+      "source_id": "81158cde-d19c-444d-85e2-66aaf1fe4e14",
+      "source_name": "NCSC UK",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.00450755014649538
+    },
+    {
+      "source_id": "de02d1b8-d437-4f28-8e10-cf0a7cf0172a",
+      "source_name": "AWS Security",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.00450755014649538
+    },
+    {
+      "source_id": "ed78c5b4-6f34-4498-b997-55939413aa80",
+      "source_name": "ZDI Blog",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.00450755014649538
+    },
+    {
+      "source_id": "c2e1d3ef-bc7b-4f1b-83a2-f9bd62cf7650",
+      "source_name": "Abuse.ch",
+      "pages_taken": 19,
+      "pages_settled": 19,
+      "value": 1.0,
+      "attempts": 19,
+      "share_of_denominator": 0.00428217263917061
+    },
+    {
+      "source_id": "2de81cc2-dfb3-4a13-bb44-69b0bd6dff9a",
+      "source_name": "Bleeping Computer",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0033806626098715348
+    },
+    {
+      "source_id": "91ca7589-082e-4275-bd96-88b8788d0e18",
+      "source_name": "Talos Intelligence",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0033806626098715348
+    },
+    {
+      "source_id": "a19460b7-52cd-4cec-900f-d4ab83482637",
+      "source_name": "Check Point Research",
+      "pages_taken": 7,
+      "pages_settled": 15,
+      "value": 0.4666666666666667,
+      "attempts": 55,
+      "share_of_denominator": 0.0033806626098715348
+    },
+    {
+      "source_id": "d84ed021-492d-48db-b747-41a6e96b4969",
+      "source_name": "Bitdefender Business Insights",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0033806626098715348
+    },
+    {
+      "source_id": "ec155a0b-9c4b-465b-8bfa-d08f193bc2a9",
+      "source_name": "Bitdefender Labs",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0033806626098715348
+    },
+    {
+      "source_id": "fa682129-d604-45a2-9a8a-e7223c81a6b7",
+      "source_name": "Unit 42",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0033806626098715348
+    },
+    {
+      "source_id": "2deeaa86-dd2d-4b13-94f5-e3dc2e9de69e",
+      "source_name": "Cofense",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.002704530087897228
+    },
+    {
+      "source_id": "6b2c4ac2-9f01-4c31-9745-7931e294a1af",
+      "source_name": "Eclypsium",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.002704530087897228
+    },
+    {
+      "source_id": "0036a7b6-f5de-4c9d-b8de-118494a4072e",
+      "source_name": "Microsoft Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "05700f70-f78a-4ad0-a9de-9a6bb41e4a39",
+      "source_name": "Red Canary",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "068df803-9ba8-4a76-b37f-87a6dfe38c7d",
+      "source_name": "Xakep.ru",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "1ce15433-6b12-45bd-a5e2-4faffc387b7c",
+      "source_name": "WithSecure Labs",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "362511ea-0304-4bac-bbc9-e470fce9154e",
+      "source_name": "Cyble",
+      "pages_taken": 0,
+      "pages_settled": 10,
+      "value": 0.0,
+      "attempts": 50,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "4535656f-e944-476a-b6d3-5dbb23624e77",
+      "source_name": "Genians Blog",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "4d0a0d34-d938-449c-98f5-c9e4afabfab0",
+      "source_name": "SentinelOne",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "4e0b5581-296d-44e1-894f-0d1ffb7471aa",
+      "source_name": "Aqua Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "51d6172d-9984-413a-9b37-70928518cd5e",
+      "source_name": "Permiso",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "58a16b4f-564d-4e43-a7b5-dbc1250885dd",
+      "source_name": "ThreatFabric",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "5d5aaf42-a349-4d5a-a987-7c93731f3a71",
+      "source_name": "Krebs on Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "75e1a7c4-c1a6-4808-9f41-97a213eb1696",
+      "source_name": "The DFIR Report",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "7a945b88-70d7-474a-988e-b1c68a9f3458",
+      "source_name": "Point Wild",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "7c8119c7-a52b-41af-81f3-5c510e95fefe",
+      "source_name": "Kaspersky Daily",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "84d528ba-6273-408d-bee9-71848f532641",
+      "source_name": "Malwarebytes Labs",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "85821233-1a31-4c3e-a4c7-691ddab73b77",
+      "source_name": "Fox-IT Blog",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "8871c85f-d06a-4083-8e12-b5399a94e7c3",
+      "source_name": "Arctic Wolf",
+      "pages_taken": 6,
+      "pages_settled": 10,
+      "value": 0.6,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "8e3e57c8-dd3c-411f-a695-6589f357aeaa",
+      "source_name": "Anti-Malware.ru",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "ba13941a-8bee-4bc1-888f-942842a36c8c",
+      "source_name": "Orca Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "bab4b273-8e66-4dbb-abed-d8ae96fe10e8",
+      "source_name": "Ctrl Alt Intel",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "bde559aa-318d-4eea-adc1-98e3504ef1fd",
+      "source_name": "NVISO Labs",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "c738a6e8-bd0f-48a7-9f48-65265d323bad",
+      "source_name": "Synaptic Systems",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "cbcae40e-d9cf-48d3-b974-537e71716a9c",
+      "source_name": "Flare IO",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "cff3b24b-007e-4cd0-9e6d-0ac34c78998b",
+      "source_name": "Volexity",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.00225377507324769
+    },
+    {
+      "source_id": "36508004-60a5-4fec-9438-aa8296f37430",
+      "source_name": "Sophos News",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.002028397565922921
+    },
+    {
+      "source_id": "ca5b381a-df59-48ea-919a-cdf405a61088",
+      "source_name": "IC3 (FBI)",
+      "pages_taken": 0,
+      "pages_settled": 5,
+      "value": 0.0,
+      "attempts": 5,
+      "share_of_denominator": 0.001126887536623845
+    },
+    {
+      "source_id": "9453691f-372d-47a6-935f-0614f48ab830",
+      "source_name": "Qualys",
+      "pages_taken": 0,
+      "pages_settled": 1,
+      "value": 0.0,
+      "attempts": 1,
+      "share_of_denominator": 0.000225377507324769
+    },
+    {
+      "source_id": "af00ebda-fbd9-43b3-afd1-cbba01c8ded2",
+      "source_name": "ZDI Upcoming Advisories",
+      "pages_taken": 1,
+      "pages_settled": 1,
+      "value": 1.0,
+      "attempts": 1,
+      "share_of_denominator": 0.000225377507324769
+    }
+  ]
+}

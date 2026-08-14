@@ -15,6 +15,7 @@ import pytest
 
 from orion_aggregator.config import get_settings
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching.classify import BodyExpectation
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.storage.filesystem import FilesystemBlobStore
@@ -51,15 +52,27 @@ async def test_client_is_built_with_the_parameters_the_downloader_depends_on() -
 
 
 async def test_a_permanent_redirect_is_followed_and_yields_the_final_url(tmp_path) -> None:
-    """Урок §3.5 на поведении: с клиентом фабрики 301 доводит до статьи, и
-    `final_url` — адрес ПОСЛЕ редиректа, от которого достраиваются ссылки."""
+    """Урок §3.5 на поведении: с клиентом фабрики 301 доводит до тела, и
+    `final_url` — адрес ПОСЛЕ редиректа, от которого достраиваются ссылки.
+
+    СПРАШИВАЕТСЯ ДВАЖДЫ, и это не дублирование. У страницы редирект в пределах
+    хоста означает «адрес переехал» (`ADDRESS_MOVED`, см.
+    `test_downloader_redirects.py`), поэтому тело под запрошенным адресом не
+    принимается и по одному исходу не видно, доехало ли оно вообще. Второй
+    вопрос — тот же ответ, но о ЛИСТИНГЕ, которому вопрос об адресе не
+    задаётся: `ACCEPTED` здесь и означает «редирект пройден, тело получено и
+    приёмку прошло». Без флага фабрики оба вопроса дают
+    `SOURCE_UNREACHABLE` — см. тест ниже."""
     settings = get_settings()
     async with make_http_client(settings, transport=_redirecting_transport()) as client:
         downloader = Downloader(client, settings, FilesystemBlobStore(tmp_path))
-        result = await downloader.fetch(_MOVED_FROM)
+        as_page = await downloader.fetch(_MOVED_FROM)
+        as_listing = await downloader.fetch(_MOVED_FROM, expecting=BodyExpectation.LISTING)
 
-    assert result.outcome is Outcome.ACCEPTED
-    assert result.final_url == _MOVED_TO
+    assert as_page.outcome is Outcome.ADDRESS_MOVED
+    assert as_page.final_url == _MOVED_TO
+    assert as_listing.outcome is Outcome.ACCEPTED, "редирект не довёл до тела вовсе"
+    assert as_listing.final_url == _MOVED_TO
 
 
 async def test_without_the_flag_the_same_redirect_becomes_source_unreachable(tmp_path) -> None:

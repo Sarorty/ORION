@@ -27,6 +27,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from orion_aggregator.db.base import Base
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.journal import PipelineStage
 
 _ENUM_LENGTH = 32
 """Тот же запас, что в models/source.py, models/task.py, models/decision.py:
@@ -56,7 +57,12 @@ class Fetch(Base):
     нормализованному адресу — независимо от того, чем она закончилась."""
 
     __tablename__ = "fetch"
-    __table_args__ = (sa.Index("ix_fetch_url_normalized", "url_normalized"),)
+    __table_args__ = (
+        sa.Index("ix_fetch_url_normalized", "url_normalized"),
+        sa.Index("ix_fetch_crawl_id", "crawl_id"),
+        # Горячий запрос `metrics.refetch_ratio`: строки одной стадии за окно.
+        sa.Index("ix_fetch_stage_fetched_at", "stage", "fetched_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     # NULL допустим и означает то же, что и в decision.source_id
@@ -67,6 +73,16 @@ class Fetch(Base):
         Uuid, sa.ForeignKey("sources.id", ondelete="SET NULL"), nullable=True
     )
     url_normalized: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    # Обход, СТРАНИЦЕЙ которого является эта загрузка. Не внешний ключ:
+    # собственной таблицы обходов в системе нет (обход — событие, а не
+    # сущность). NULL законен и означает три разных вещи разом: загрузка не
+    # принадлежит обходу (ручной прогон), задача поставлена до появления
+    # `crawl_id` в payload — очередь переживает выкатку, — либо это загрузка
+    # САМОЙ ТОЧКИ ВХОДА. Последнее намеренно: точка входа уже описана строкой
+    # наблюдения (`source_observation`: код ответа, объём, хэш, длительность),
+    # и пометив её ещё и здесь, мы удвоили бы знаменатель величины «доля
+    # принятых публикаций от числа скачанных за обход» — она про СТРАНИЦЫ.
+    crawl_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     # См. докстринг модуля: финальный адрес ПОСЛЕ всех редиректов, а не тот,
     # с которого загрузка была начата. Без этого поля относительные ссылки
     # на скачанной странице достраиваются от неверной базы и целый источник
@@ -87,6 +103,28 @@ class Fetch(Base):
     # более поздней задачи.
     cascade_step: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
     outcome: Mapped[Outcome] = mapped_column(_enum_column(Outcome), nullable=False)
+    stage: Mapped[PipelineStage] = mapped_column(_enum_column(PipelineStage), nullable=False)
+    """КАКАЯ СТАДИЯ ПОРОДИЛА ЭТУ СТРОКУ — проставляется в момент записи, а не
+    выводится потом.
+
+    Область допустимых значений уже перечисления: в `fetch` осмысленны только
+    `COLLECT` (опрос точки входа) и `FETCH` (скачивание страницы) — остальные
+    стадии строк слоя загрузок не порождают вовсе. Перечисление при этом взято
+    ОБЩЕЕ (`journal.PipelineStage`), чтобы не заводить второй словарь стадий,
+    который разойдётся с первым: `models/decision.py` уже импортирует его же и
+    по той же причине.
+
+    БЕЗ ЭТОЙ КОЛОНКИ МЕТРИКА ПОВТОРНЫХ СКАЧИВАНИЙ ЛОЖНА. Обе точки записи слоя
+    загрузок зовут один `pipeline._fetch_row`, поэтому источник, опрошенный 24
+    раза за сутки, давал +24 в числитель `refetch_ratio` и +1 в знаменатель:
+    метрика показывала 24 повторных скачивания там, где ни одна СТРАНИЦА не
+    скачивалась дважды.
+
+    Вычислять принадлежность на лету — соединять `fetch` с `sources` по
+    нормализованной точке входа — отвергнуто: точка входа переезжает (урок
+    §3.5, из-за него же существует `final_url`), и после переезда старые строки
+    молча меняли бы смысл.
+    """
     fetched_at: Mapped[dt.datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     )

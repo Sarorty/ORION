@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.fetching.classify import BodyExpectation
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.storage.filesystem import FilesystemBlobStore
@@ -66,7 +67,13 @@ async def make_downloader(
 
 async def test_final_url_reflects_a_same_host_redirect(make_downloader) -> None:
     """`final_url` — адрес ПОСЛЕ редиректа, не адрес запроса. Это поле, ради
-    которого существует вся задача (см. докстринг downloader.py, п.3)."""
+    которого существует вся задача (см. докстринг downloader.py, п.3).
+
+    Исход при этом `ADDRESS_MOVED`, а не `ACCEPTED`, и это ровно та правка,
+    которую потребовал приёмочный прогон этапа 1: тело, полученное по другому
+    адресу, под запрошенным не принимается. Само поле `final_url` от этого
+    стало НУЖНЕЕ, а не декоративнее — по нему конвейер ставит задачу на
+    конечный адрес."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == "https://a.example/old-path":
@@ -83,7 +90,162 @@ async def test_final_url_reflects_a_same_host_redirect(make_downloader) -> None:
     downloader = make_downloader(handler)
     result = await downloader.fetch("https://a.example/old-path")
     assert result.final_url == "https://a.example/new-path"
+    assert result.outcome is Outcome.ADDRESS_MOVED
+
+
+async def test_a_redirect_to_another_address_of_the_same_host_is_not_the_page_we_asked_for(
+    make_downloader,
+) -> None:
+    """ГЛАВНАЯ ДЫРА ПЕРВОГО ПРОГОНА ЭТАПА 1, до починок: 148 адресов из 4300
+    принятых на стадии загрузки. Корпус назван, потому что выгрузок две.
+
+    Сравнивался только ХОСТ, поэтому редирект `/blog/<статья>` -> `/blog/`
+    проходил молча, а `classify_body` про адрес не знает вовсе: индекс блога —
+    валидный HTML без маркеров, значит `ACCEPTED`. 143 адреса Cato Networks
+    получили один и тот же пятимегабайтный индекс блога (одна сумма sha256 на
+    96 адресов), и все они записаны принятыми статьями НАВСЕГДА.
+
+    Тело здесь — настоящая статья (`_ARTICLE_BODY`), то есть проверка стоит
+    ДО приёмки по содержанию и цена ошибки максимальная: приёмка, отработав
+    первой, положила бы это тело на полку под ЧУЖИМ адресом."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/blog/an-article":
+            return httpx.Response(302, headers={"location": "https://a.example/blog/"})
+        return httpx.Response(
+            200, content=_ARTICLE_BODY, headers={"content-type": "text/html; charset=utf-8"}
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/blog/an-article")
+
+    assert result.outcome is Outcome.ADDRESS_MOVED
+    assert result.blob is None, "тело чужого адреса легло в хранилище"
+    assert result.final_url == "https://a.example/blog/", (
+        "конечный адрес потерян: он единственная запись о том, КУДА увело, — "
+        "по ней разбирают, подмена это или переезд (`Fetch.final_url`)"
+    )
+
+
+async def test_a_redirect_that_only_changes_a_query_parameter_is_another_address(
+    make_downloader,
+) -> None:
+    """СТОРОЖ НА СРАВНЕНИЕ ЗНАЧЕНИЙ, А НЕ ПУТЕЙ, которого не было: ревью
+    показало мутацией, что сравнение можно заменить на сравнение путей
+    (`.split("?")[0]`) и вся сюита останется зелёной — ни одна фикстура
+    редиректа не меняла ТОЛЬКО параметр запроса.
+
+    Различие не косметическое: `url_normalized` — ключ дедупликации И ключ
+    публикации, и параметры запроса в него входят (снимаются только метки
+    рассылки). Тело, полученное по `?id=2`, положенное на полку под `?id=1`, —
+    это ровно та ложная приёмка, которую чинит вся задача, только в мелком
+    масштабе.
+
+    На корпусе прогона таких расхождений ноль — значит сторож защищает от
+    будущей регрессии, а не от прошлой."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/p?id=1":
+            return httpx.Response(302, headers={"location": "https://a.example/p?id=2"})
+        return httpx.Response(
+            200, content=_ARTICLE_BODY, headers={"content-type": "text/html; charset=utf-8"}
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/p?id=1")
+
+    assert result.outcome is Outcome.ADDRESS_MOVED, (
+        "тело адреса ?id=2 принято под адресом ?id=1: сравниваются пути, а не адреса"
+    )
+    assert result.blob is None
+
+
+async def test_a_redirect_that_ends_on_a_missing_page_is_still_called_a_move(
+    make_downloader,
+) -> None:
+    """НАЗВАННОЕ СЛЕДСТВИЕ ПОРЯДКА ВЕТОК, а не случайность: адрес сравнивается
+    ДО приёмки тела, поэтому редирект, приведший на 404, называется переездом, а
+    не «страница не найдена». Так же ведёт себя и соседняя проверка чужого
+    хоста, и по той же причине: ответ описывает ДРУГОЙ адрес, каким бы ни был
+    его код, а про запрошенный мы по-прежнему не знаем ничего.
+
+    Цена — одно имя вместо другого, и не более: за конечным адресом конвейер
+    не идёт вовсе, а оба исхода АДРЕС не закрывают, поэтому запрошенный адрес
+    берётся на следующем обходе в обоих случаях. Код конечного ответа при этом
+    сохранён в строке загрузки — по нему видно, что там было 404."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/blog/an-article":
+            return httpx.Response(302, headers={"location": "https://a.example/blog/gone"})
+        return httpx.Response(
+            404,
+            content=b"<html><head><title>404 Not Found</title></head><body></body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/blog/an-article")
+
+    assert result.outcome is Outcome.ADDRESS_MOVED
+    assert result.status_code == 404, "код конечного ответа потерян — разбирать будет нечем"
+
+
+async def test_a_redirect_that_only_normalisation_undoes_is_the_same_address(
+    make_downloader,
+) -> None:
+    """ЛОЖНЫХ ОТКАЗОВ БЫТЬ НЕ ДОЛЖНО на том, что и так один адрес: `http` ->
+    `https`, `www.` <-> без него, хвостовой слэш, метка рассылки в параметрах.
+    Все четыре различия `normalize_url` сводит сама, и сравнение идёт по её
+    результату, а не по строке ответа."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://a.example/blog/an-article":
+            return httpx.Response(
+                301,
+                headers={"location": "https://www.a.example/blog/an-article/?utm_source=rss"},
+            )
+        return httpx.Response(
+            200, content=_ARTICLE_BODY, headers={"content-type": "text/html; charset=utf-8"}
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("http://a.example/blog/an-article")
+
+    assert result.outcome is Outcome.ACCEPTED, (
+        "тот же самый адрес в другой записи объявлен переехавшим — это ложный отказ "
+        "на каждой странице каждого источника, который отвечает редиректом на https"
+    )
+    assert result.blob is not None
+
+
+async def test_a_listing_that_redirects_within_its_host_is_still_collected(
+    make_downloader,
+) -> None:
+    """ВОПРОС ЗАДАЁТСЯ ТОЛЬКО СТРАНИЦЕ. У точки входа конечный адрес — это
+    БАЗА для достройки ссылок (`urljoin(result.final_url, ...)`), и редирект
+    `/sitemap.xml` -> `/sitemap_index.xml` для неё норма, а не подмена: чем
+    оказалось тело, решает сборщик разбором. Объяви переезд и здесь — и
+    источник, отвечающий редиректом на своей точке входа, не обошёлся бы ни
+    разу, а разбор ленты не начался бы вовсе."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://a.example/feed":
+            return httpx.Response(302, headers={"location": "https://a.example/feed/atom.xml"})
+        return httpx.Response(
+            200,
+            content=(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom"><title>Лента</title>'
+                "<id>https://a.example/feed/atom.xml</id></feed>"
+            ).encode(),
+            headers={"content-type": "application/atom+xml; charset=utf-8"},
+        )
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/feed", expecting=BodyExpectation.LISTING)
+
     assert result.outcome is Outcome.ACCEPTED
+    assert result.final_url == "https://a.example/feed/atom.xml"
 
 
 async def test_a_redirect_to_a_different_host_is_flagged_offsite(make_downloader) -> None:
@@ -261,6 +423,76 @@ async def test_a_body_of_exactly_the_size_cap_is_accepted(make_downloader) -> No
     assert result.outcome is Outcome.ACCEPTED
     assert result.blob is not None
     assert result.blob.size == settings.max_response_bytes
+
+
+async def test_the_production_size_cap_is_ten_mebibytes_and_it_stops_a_body_of_that_size(
+    make_downloader,
+) -> None:
+    """БОЕВОЙ потолок тела — 10 МиБ, и здесь он и назван числом, и проверен
+    прогоном НА СЕБЕ САМОМ, без подстановки настроек.
+
+    ЗАЧЕМ ОТДЕЛЬНЫЙ СТОРОЖ. Все прежние упоминания `max_response_bytes` в
+    сюите подставляли своё значение (4096) либо считали тело относительно
+    него, поэтому боевое умолчание не держало ничто: мутация
+    `10_485_760 -> 65_536` в `config.py` оставляла сюиту зелёной —
+    воспроизведено, 1122 passed. Соседние умолчания того же файла своего
+    теста не требуют, их числа входят в ожидания сцен: `task_max_attempts`
+    5 -> 2 даёт 2 failed, `default_host_interval_ms` 2000 -> 0 — 7,
+    `sitemap_max_urls` 50000 -> 1 — 27. Этому числу до сих пор не был должен
+    никто.
+
+    ПОЧЕМУ НЕ СВЕРКА ЛИТЕРАЛА С ЛИТЕРАЛОМ. `assert settings.max_response_bytes
+    == 10_485_760` мутацию поймал бы, но доказывал бы ровно одно: число
+    написано дважды. Поэтому вторая половина теста берёт настройки как есть
+    (`get_settings()`, ни одного `model_copy`) и получает исход НА ЭТОМ
+    потолке. `RESPONSE_TOO_LARGE` на боевом потолке до сих пор не был получен
+    НИ РАЗУ И НИГДЕ — ни разведкой (она читала тело до своих 4 МиБ и на них
+    усекла Cato Networks), ни моделью приёмочного прогона (её страницы
+    двухкилобайтные); это записано открытым пробелом в
+    `docs/приёмочный-прогон-этапа-1.md` §10, пункт 7. Пробел закрывается
+    ровно наполовину: пункт называет две незамеренные вещи, и вторая —
+    поведение ПАМЯТИ на десятимегабайтном теле — здесь по-прежнему не
+    меряется.
+
+    ЦЕНА И ФОРМА СЦЕНЫ. Сервер отдаёт тело ПОТОКОМ по мегабайту, а не одним
+    куском, и это не украшение: тело одним куском проверяло бы потолок, но не
+    проверяло бы, что он работает НА ПОТОКЕ — а от этого зависит память. Здесь
+    сервер готов отдать 64 МиБ, загрузчик забирает одиннадцать кусков и
+    обрывается; число забранных кусков сцена считает сама. Именно эта половина
+    и есть довод против `await response.aread()`, о котором говорит докстринг
+    `downloader.py`. Проверка занимает доли секунды: до приёмки содержимого
+    дело не доходит вовсе, тело до конца не дочитывается.
+    """
+    settings = get_settings()
+    assert settings.max_response_bytes == 10 * 1024 * 1024, (
+        "боевой потолок тела перестал быть 10 МиБ. Это решение, а не удобство: "
+        "число объявлено в .env.example, на него опирается расчёт памяти "
+        "приёмочного прогона (docs/приёмочный-прогон-этапа-1.md §2 и §10) и оценка "
+        "числа страниц у источников, усечённых чужим потолком разведки"
+    )
+    chunk = b"x" * (1024 * 1024)
+    offered_chunks = 64
+    taken: list[int] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        for number in range(offered_chunks):
+            taken.append(number)
+            yield chunk
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body(), headers={"content-type": "text/html"})
+
+    downloader = make_downloader(handler)
+    result = await downloader.fetch("https://a.example/ten-mebibytes")
+
+    assert result.outcome is Outcome.RESPONSE_TOO_LARGE
+    assert result.blob is None, "тело, превысившее потолок, не имеет права попасть в хранилище"
+    # Одиннадцать кусков по мегабайту, а не шестьдесят четыре: десять дают
+    # ровно потолок (он превышается строго), одиннадцатый его превышает, и на
+    # нём цикл обрывается. Утверждение о ПАМЯТИ: сервер, готовый отдать 64 МиБ,
+    # не заставляет нас их удержать.
+    assert len(taken) == 11
+    assert result.body_size == 11 * 1024 * 1024
 
 
 async def test_an_unparsable_port_does_not_escape_as_an_exception(make_downloader) -> None:

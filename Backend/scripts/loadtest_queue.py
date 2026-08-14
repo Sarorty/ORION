@@ -491,6 +491,13 @@ _INSERT_TASKS_SQL_TEMPLATE = """
         now(),
         0
     FROM generate_series(1, :n) AS gs
+    -- Ревизия 0008 (Р4) завела частичный уникальный индекс «живая задача
+    -- загрузки на адрес — одна». Адреса внутри одного посева различны, но
+    -- ВТОРОЙ прогон с `--keep` (задачи предыдущего остались `ready`) без этой
+    -- строки умирал бы необработанным IntegrityError до всякого замера:
+    -- посев — один атомарный оператор, `_retry_on_deadlock` в этот путь не
+    -- входит. Пропуск уже стоящих адресов — ровно то, чего `--keep` и просит.
+    ON CONFLICT DO NOTHING
 """
 """Одна `INSERT ... SELECT generate_series(...)` вместо `--tasks` отдельных
 круговых поездок (решение 3 брифа: `COPY` или один многострочный
@@ -814,9 +821,13 @@ async def _worker(
             queue = PostgresTaskQueue(session, settings)
 
             async def _do_claim(q: PostgresTaskQueue = queue) -> list[ClaimedTask]:
+                # `claim()` возвращает `ClaimResult` (задача 1 этапа 1, Р1):
+                # прогон меряет пропускную способность выдачи, поэтому берёт
+                # из него список задач и не спрашивает `next_ready_at` —
+                # холостой цикл здесь и так закрыт `_EMPTY_CLAIM_BACKOFF_S`.
                 claimed_inner = await q.claim(worker_id, kinds, limit=batch, lease=lease)
                 await session.commit()
-                return claimed_inner
+                return claimed_inner.tasks
 
             deadlocks_before_this_call = result.claim_deadlocks
             t0 = time.perf_counter()
@@ -836,7 +847,17 @@ async def _worker(
                 async def _do_complete(
                     q: PostgresTaskQueue = queue, task_id: uuid.UUID = claimed_task.id
                 ) -> None:
-                    await q.complete(task_id)
+                    # `complete()` сверяет владельца задачи (задача 2 этапа 1,
+                    # Р2) и возвращает `False`, если задача уже не наша.
+                    # Прогон меряет пропускную способность, а не поведение
+                    # очереди при перехвате: воркеры здесь захватывают задачи
+                    # под честную аренду и падений не симулируют, так что
+                    # `False` означал бы поломку самой очереди, а не сценарий.
+                    if not await q.complete(task_id, worker_id):
+                        raise AssertionError(
+                            f"complete() отказался закрыть задачу {task_id}: "
+                            f"воркер {worker_id} перестал быть её владельцем"
+                        )
                     await session.commit()
 
                 tc0 = time.perf_counter()
