@@ -517,6 +517,86 @@ async def test_retired_and_quarantined_sources_are_never_scheduled(
     assert [s.source_id for s in scheduled] == [alive.id]
 
 
+async def test_the_batch_takes_the_most_overdue_first_across_all_schedulable_states(
+    session: AsyncSession,
+    scheduler: CrawlScheduler,
+    make_source: Callable[..., Awaitable[Source]],
+) -> None:
+    """ПАЧКА ОТБИРАЕТСЯ ПО СРОКУ ЦЕЛИКОМ, а не по сроку ВНУТРИ СОСТОЯНИЯ.
+    `ORDER BY next_crawl_at` в CTE `due` оператора `_CLAIM_DUE_SQL` —
+    единственное, что это обеспечивает, и до этого теста его снятие оставляло
+    сюиту зелёной (воспроизведено, 1123 passed).
+
+    МЕХАНИЗМ ИЗМЕРЕН, А НЕ ВЫВЕДЕН, и измерение исправило две ошибки в
+    рассуждении — обе стоит назвать, потому что обе выглядели убедительно.
+
+    ОШИБКА ПЕРВАЯ: «без сортировки читается физический порядок». Неверно.
+    `EXPLAIN` на этой самой сцене показывает `Index Scan using
+    ix_sources_state_next_crawl_at` даже на пяти строках, то есть выдача и без
+    `ORDER BY` идёт в порядке ИНДЕКСА. Сцена, построенная на обратном порядке
+    строк в куче, проходила при снятом `ORDER BY` — то есть была бы сторожем,
+    который не сторожит. Индекс покрывает `(state, next_crawl_at)`, а
+    `ORDER BY` добавляет в план узел `Sort` — вот его настоящая работа.
+
+    ОШИБКА ВТОРАЯ: «при `scheduler_batch_size = 64` против 72 машинных
+    источников оставшиеся восемь могут не попасть в следующий тик». Тоже
+    неверно: взятые источники тем же оператором получают `next_crawl_at` в
+    будущем и просроченными быть перестают, так что при одном воркере ровно те
+    восемь и составят всё просроченное множество следующего тика — с
+    сортировкой и без неё.
+
+    ЧТО НА САМОМ ДЕЛЕ ПОКУПАЕТСЯ. Индекс ведёт по `state` ПЕРВЫМ, а состояния
+    сравниваются как текст: `active` < `degraded` < `dormant`. Значит без
+    `ORDER BY` выдача — это «сначала ВСЕ активные по сроку, потом деградировавшие,
+    потом спящие», и просроченный на двадцать минут DORMANT стоит позади
+    активного, просроченного на одну. Пока просроченных не больше пачки, это
+    незаметно; как только больше — а это реестр после простоя или источники с
+    интервалом короче периода тика — деградировавшие и спящие голодают за
+    активными СИСТЕМАТИЧЕСКИ, а не по случайности. Голодают ровно те, кто уже
+    сбоил: DEGRADED и DORMANT — состояния лестницы деградации (этапы 7-8), и
+    отставание, по которому о них будут судить, накапливалось бы у них от
+    самого механизма отбора. Это тот же класс поломки, за который
+    предшественник платил 57 штурмами одного молчащего источника за проход,
+    только с обратным знаком.
+
+    Отсюда и форма сцены: самые просроченные — НЕ активные.
+    """
+    now = datetime.now(UTC)
+    lag_of_state = {
+        SourceState.ACTIVE: 1,
+        SourceState.DEGRADED: 10,
+        SourceState.DORMANT: 20,
+    }
+    sources = {
+        state: await make_source(
+            home_url=f"https://{state.value}.example/",
+            state=state,
+            next_crawl_at=now - timedelta(minutes=lag),
+        )
+        for state, lag in lag_of_state.items()
+    }
+    # Ещё два активных, чтобы «первые два по индексу» были именно активными:
+    # без них пачка из двух захватила бы деградировавший и по ошибке прошла бы.
+    for extra in (2, 3):
+        await make_source(
+            home_url=f"https://active-{extra}.example/",
+            next_crawl_at=now - timedelta(minutes=extra),
+        )
+
+    taken = await scheduler.schedule_due(session, now=now, limit=2)
+
+    assert [crawl.source_id for crawl in taken] == [
+        sources[SourceState.DORMANT].id,
+        sources[SourceState.DEGRADED].id,
+    ], (
+        "пачка взята по сроку ВНУТРИ состояния, а не по сроку целиком: "
+        "деградировавшие и спящие источники голодают за активными"
+    )
+    # То же утверждение числом, которое уезжает в payload задачи и в
+    # наблюдение за источником: отставание убывает вдоль пачки.
+    assert [round(crawl.overdue_s) for crawl in taken] == [20 * 60, 10 * 60]
+
+
 async def test_a_failed_enqueue_rolls_back_the_advanced_deadline(
     session: AsyncSession,
     scheduler_with_broken_queue: CrawlScheduler,
