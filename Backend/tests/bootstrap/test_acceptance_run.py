@@ -2158,11 +2158,19 @@ async def test_the_decisions_of_the_run_are_signed_by_the_configuration_it_ran_u
     двух прогонов, то есть тогда, когда переснять первый уже нельзя (§5: база
     больше не свежая).
 
-    Проверяются оба конца: что записано ТО, что собирает
-    `_config_snapshot_payload` из настроек прогона, и что решения журнала
-    ссылаются именно на эту строку, а не на чью-то ещё. Ключ `run` проверяется
-    отдельным утверждением: он и есть то единственное, чем слепок приёмочного
-    прогона отличается от воркерского, и слепки дедуплицируются по содержимому.
+    Проверяются оба конца: что записано ТО, чем прогон шёл, и что решения
+    журнала ссылаются именно на эту строку, а не на чью-то ещё. Ключ `run` и
+    есть то единственное, чем слепок приёмочного прогона отличается от
+    воркерского, и слепки дедуплицируются по содержимому.
+
+    ОЖИДАЕМОЕ СОДЕРЖИМОЕ ВЫПИСАНО ЗДЕСЬ ПОИМЁННО, а не берётся у той же
+    функции, которая его записала. Раньше строка в базе сверялась вызовом
+    `acceptance_run._config_snapshot_payload(scene.settings)` — то есть сама с
+    собой: выпавший ключ пропадал одновременно с обеих сторон равенства, и
+    сюита оставалась зелёной. Состав слепка целиком (полнота перечня и вес
+    каждого ключа) сторожится `tests/models/test_decision_journal.py`; здесь
+    закреплено то, чего тот сторож не видит, — что боевой путь приёмочного
+    прогона доносит этот состав до базы вместе с меткой `run`.
     """
     run = await _run_main(scene, monkeypatch, capsys, *CONVERGING)
     assert run.code == EXIT_OK, f"прогон не дошёл до конца: {run.printed}"
@@ -2180,15 +2188,19 @@ async def test_the_decisions_of_the_run_are_signed_by_the_configuration_it_ran_u
         )
 
     assert len(snapshots) == 1, f"слепков конфигурации записано {len(snapshots)}, а не один"
-    assert snapshots[0]["payload"] == acceptance_run._config_snapshot_payload(scene.settings), (
+    assert snapshots[0]["payload"] == {
+        "run": "acceptance",
+        "user_agent": scene.settings.user_agent,
+        "http_timeout_s": scene.settings.http_timeout_s,
+        "max_response_bytes": scene.settings.max_response_bytes,
+        "default_host_interval_ms": scene.settings.default_host_interval_ms,
+        "task_lease_s": scene.settings.task_lease_s,
+        "task_max_attempts": scene.settings.task_max_attempts,
+        "worker_batch_size": scene.settings.worker_batch_size,
+    }, (
         "решения прогона подписаны не той конфигурацией, которой он шёл: "
         f"в базе {snapshots[0]['payload']}"
     )
-    assert snapshots[0]["payload"]["run"] == "acceptance", (
-        "слепок приёмочного прогона неотличим от воркерского: на вопрос «какой "
-        "конфигурацией получено число» он ответит «такой же, как у всего остального»"
-    )
-    assert snapshots[0]["payload"]["user_agent"] == scene.settings.user_agent
     assert list(signed_by) == [snapshots[0]["id"]], (
         f"решения журнала ссылаются на слепки {list(signed_by)}, а записан {snapshots[0]['id']}"
     )

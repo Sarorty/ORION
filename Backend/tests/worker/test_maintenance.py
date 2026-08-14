@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from orion_aggregator.config import Settings
+from orion_aggregator.queue.protocol import TaskStatus
 
 pytestmark = pytest.mark.asyncio
 
@@ -197,6 +198,61 @@ async def test_a_dead_task_is_recorded_with_its_last_known_outcome_at_stage_queu
     assert decision.outcome == "source_unreachable"
     assert decision.details["task_status"] == "dead"
     assert decision.reason
+
+
+async def test_the_death_of_a_task_is_recorded_even_when_the_month_has_no_partition_yet(
+    maintenance_factory, db_probe, exhausted_task
+):
+    """ПОРЯДОК ДЕЛ ТАКТА: партиции ПЕРЕД сторожем аренды. Докстринг `run_due`
+    объявляет этот порядок существенным («писать их некуда, если партиции
+    текущего месяца нет»), и до этой сцены обещание держали одни слова:
+    перестановка блока сторожа аренды выше блока партиций оставляла сюиту
+    зелёной.
+
+    ПОЧЕМУ СЦЕНЫ НЕ БЫЛО. Обе её половины по отдельности уже стояли рядом —
+    `test_a_failed_reap_does_not_erase_the_partition_the_same_tick_created`
+    сносит партицию, `test_a_dead_task_is_recorded_with_its_last_known_outcome_
+    at_stage_queue` заводит задачу с исчерпанными попытками, — но вместе они
+    не встречались ни разу, а порядок дел значит что-то только при их
+    КОНЪЮНКЦИИ. Во всей остальной сюите партиция текущего месяца есть всегда.
+
+    ЧТО ИЗМЕРЕНО ПЕРЕСТАНОВКОЙ (сначала сторож аренды, потом партиции) — три
+    следствия, и ни одно из них не видно снаружи как отказ:
+
+    * `report.dead == 0` при задаче, которая на самом деле умерла: `record`
+      делает `flush()` сразу за `add`, поэтому `IntegrityError` («no partition
+      of relation "decision" found for row») поднимается ВНУТРИ `_reap`, а
+      `_in_own_transaction` его перехватывает и возвращает `if_it_failed`;
+    * записи о смерти в журнале НЕТ — откат снял вместе с ней и `UPDATE`,
+      которым очередь уже пометила задачу мёртвой;
+    * задача остаётся в `running` с истёкшей арендой.
+
+    ПОТЕРЯ НЕ ВЕЧНАЯ, И ЭТО СКАЗАНО ЧЕСТНО: следующий такт идёт уже по
+    созданной партиции и хоронит задачу как положено, то есть цена
+    перестановки — один интервал сторожа аренды молчания плюс отчёт, который
+    в этот такт соврал. Соврал он ровно тому, кто по нему судит: `dead` —
+    величина, публикуемая обслуживанием наружу.
+
+    Сцена — не выдумка: воркер без API на базе, мигрированной в прошлом
+    месяце, запускается ровно в этом состоянии, и `force=True` на старте
+    существует именно ради него.
+    """
+    await db_probe.drop_partition(months_ago=0)
+    maintenance = await maintenance_factory()
+
+    report = await maintenance.run_due(force=True)
+
+    assert report.partitions_ensured_for == await db_probe.month(0)
+    assert report.dead == 1, (
+        "сторож аренды отработал РАНЬШЕ партиций: запись о смерти писать некуда, "
+        "IntegrityError перехвачен `_in_own_transaction`, и отчёт назвал ноль там, "
+        "где задача умерла"
+    )
+    decision = await db_probe.single_decision_for(exhausted_task.url_normalized)
+    assert decision.stage == "queue"
+    assert decision.details["task_status"] == "dead"
+    assert await db_probe.count_tasks(status=TaskStatus.DEAD) == 1
+    assert await db_probe.count_tasks(status=TaskStatus.RUNNING) == 0
 
 
 async def test_a_task_that_died_without_ever_reporting_an_outcome_is_the_generic_one(

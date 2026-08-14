@@ -91,7 +91,11 @@ from orion_aggregator.db.session import make_engine, make_sessionmaker
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.fetching.robots import RobotsGate
-from orion_aggregator.journal import ConfigSnapshotRegistry, PipelineStage
+from orion_aggregator.journal import (
+    ConfigSnapshotRegistry,
+    PipelineStage,
+    config_snapshot_payload,
+)
 from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.metrics import (
     DownloadSuccessRate,
@@ -822,25 +826,15 @@ def report_as_json(outcome: RunOutcome) -> dict[str, Any]:
     return payload
 
 
-def _config_snapshot_payload(settings: Settings) -> dict[str, Any]:
-    """Слепок конфигурации приёмочного прогона.
-
-    Отличается от воркерского ОДНИМ ключом (`run`), и намеренно: слепки
-    дедуплицируются по содержимому, и решения приёмочного прогона обязаны быть
-    отличимы от решений обычного воркера, шедшего с теми же настройками. Иначе
-    на вопрос «какой конфигурацией получено это число» слепок отвечал бы
-    «такой же, как у всего остального».
-    """
-    return {
-        "run": "acceptance",
-        "user_agent": settings.user_agent,
-        "http_timeout_s": settings.http_timeout_s,
-        "max_response_bytes": settings.max_response_bytes,
-        "default_host_interval_ms": settings.default_host_interval_ms,
-        "task_lease_s": settings.task_lease_s,
-        "task_max_attempts": settings.task_max_attempts,
-        "worker_batch_size": settings.worker_batch_size,
-    }
+ACCEPTANCE_RUN_LABEL = "acceptance"
+"""Метка прогона в слепке конфигурации: ЕДИНСТВЕННОЕ, чем слепок приёмочного
+прогона отличается от воркерского. Отличие намеренное — слепки дедуплицируются
+по содержимому, и решения приёмочного прогона обязаны быть отличимы от решений
+обычного воркера, шедшего с теми же настройками; иначе на вопрос «какой
+конфигурацией получено это число» слепок отвечал бы «такой же, как у всего
+остального». Всё ОСТАЛЬНОЕ содержимое собирает общая
+`journal.config_snapshot_payload`: своей копии перечня полей здесь больше нет —
+две копии не сторожились ничем и разъехались бы молча."""
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -993,7 +987,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
         async with session_factory() as session:
             config_snapshot_id = await ConfigSnapshotRegistry(session).ensure(
-                _config_snapshot_payload(settings)
+                config_snapshot_payload(settings, run=ACCEPTANCE_RUN_LABEL)
             )
             await session.commit()
 

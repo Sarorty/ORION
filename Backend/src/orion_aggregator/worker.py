@@ -37,7 +37,6 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,7 +45,11 @@ from orion_aggregator.db.session import make_engine, make_sessionmaker
 from orion_aggregator.fetching.client import make_http_client
 from orion_aggregator.fetching.downloader import Downloader
 from orion_aggregator.fetching.robots import RobotsGate
-from orion_aggregator.journal import ConfigSnapshotRegistry, DecisionJournal
+from orion_aggregator.journal import (
+    ConfigSnapshotRegistry,
+    DecisionJournal,
+    config_snapshot_payload,
+)
 from orion_aggregator.maintenance import Maintenance
 from orion_aggregator.pipeline import LeaseHolder, Pipeline, RoundResult, SessionContext
 from orion_aggregator.queue.postgres import PostgresTaskQueue
@@ -321,25 +324,6 @@ def _restore_default_handler(loop: asyncio.AbstractEventLoop, received: signal.S
     )
 
 
-def _config_snapshot_payload(settings: Settings) -> dict[str, Any]:
-    """Слепок конфигурации, породившей решения этого воркера.
-
-    `worker_id` сюда НЕ входит намеренно: слепки дедуплицируются по SHA-256
-    содержимого, и идентификатор, уникальный на каждый запуск, порождал бы
-    новый слепок при каждом рестарте — то есть монитор дрейфа видел бы
-    изменение системы там, где менялся только pid.
-    """
-    return {
-        "user_agent": settings.user_agent,
-        "http_timeout_s": settings.http_timeout_s,
-        "max_response_bytes": settings.max_response_bytes,
-        "default_host_interval_ms": settings.default_host_interval_ms,
-        "task_lease_s": settings.task_lease_s,
-        "task_max_attempts": settings.task_max_attempts,
-        "worker_batch_size": settings.worker_batch_size,
-    }
-
-
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m orion_aggregator.worker",
@@ -382,7 +366,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
         async with session_factory() as session:
             config_snapshot_id = await ConfigSnapshotRegistry(session).ensure(
-                _config_snapshot_payload(settings)
+                config_snapshot_payload(settings)
             )
             await session.commit()
 
