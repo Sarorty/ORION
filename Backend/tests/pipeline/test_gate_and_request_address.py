@@ -594,9 +594,16 @@ async def test_links_that_did_not_normalize_are_journaled_as_our_own_failure(
     assert "не нормализовались" in skipped[0].reason
 
 
-def test_every_skip_reason_says_what_it_is_journalled_as() -> None:
+async def test_every_skip_reason_says_what_it_is_journalled_as() -> None:
     """Сторож тотальности таблицы `_SKIP_JOURNAL_OUTCOME`: новая причина
     пропуска обязана получить строку ЗДЕСЬ — с исходом или с явным `None`.
+
+    Объявлен `async` при том, что ничего не ждёт, и это не небрежность: у модуля
+    стоит `pytestmark = pytest.mark.asyncio`, поэтому синхронная функция получала
+    метку, которая для неё бессмысленна, и каждый прогон сюиты печатал
+    `PytestWarning`. Единственный шум за всю сюиту — и он делал «прогон зелёный»
+    неотличимым от «прогон зелёный и чистый». Утверждение теста от смены формы
+    не меняется.
 
     Без него причина, добавленная более поздней задачей, молча не попадала бы в
     журнал вовсе: чтение через `.get()` вернуло бы `None`, то есть «не
