@@ -256,6 +256,29 @@ def test_a_location_that_does_not_normalize_is_counted_by_its_own_reason() -> No
     assert result.skipped == {SkipReason.LINK_NOT_NORMALIZED: 1}
 
 
+def test_an_entry_without_a_location_is_counted_by_its_own_reason() -> None:
+    """Запись карты без `<loc>` — единственная причина пропуска, которую не
+    сторожил никто: сплошная сверка этапа 1 сняла её счётчик и получила
+    `298 passed` на трёх пакетах разом, тогда как та же мутация у ленты роняет
+    два теста, а у программного интерфейса один.
+
+    Дыра стоила бы ровно того же, что стоила у предшественника: карта, у
+    которой часть записей приходит без адреса (обрезанная выгрузка, чужой
+    диалект схемы), молча отдавала бы меньше страниц, а `links_skipped` в
+    наблюдении за источником не назвал бы причину — то есть разрыв «найдено
+    минус прошло ворота» снова стал бы неатрибутируемым.
+
+    Годная запись здесь с `lastmod` по той же причине, что и у соседа: словарь
+    сверяется целиком, и запись без даты добавила бы в него `no_date`."""
+    body = (
+        b"<urlset><url><lastmod>2026-08-01</lastmod></url>"
+        b"<url><loc>https://a.example/x</loc><lastmod>2026-08-01</lastmod></url></urlset>"
+    )
+    result = SitemapCollector(_SETTINGS).collect(body, _BASE, {})
+    assert len(result.entries) == 1
+    assert result.skipped == {SkipReason.NO_LINK: 1}
+
+
 def test_a_missing_lastmod_and_an_unreadable_one_are_counted_apart() -> None:
     """Их слияние и дало предшественнику 3 162 отказа «не удалось определить
     дату» под одной фразой: «дат не публикуют» — свойство источника, «дата

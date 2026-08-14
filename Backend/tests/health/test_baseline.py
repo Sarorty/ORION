@@ -6,6 +6,8 @@ from pipeline.conftest import _Route, drain
 
 from orion_aggregator.collectors.protocol import SkipReason
 from orion_aggregator.domain.outcomes import Outcome
+from orion_aggregator.domain.url import normalize_url
+from orion_aggregator.queue.protocol import TaskKind, TaskSpec
 
 pytestmark = pytest.mark.asyncio
 
@@ -56,6 +58,47 @@ async def test_the_baseline_separates_links_found_passed_and_enqueued(
     first, second = await db_probe.observations(source.id)
     assert (first.links_found, first.links_passed_gate, first.links_enqueued) == (3, 3, 3)
     assert (second.links_found, second.links_passed_gate) == (3, 0)
+
+
+async def test_an_address_that_passed_the_gate_but_was_not_queued_is_not_counted_as_queued(
+    pipeline, queue, source, seeded_crawl, db_probe
+):
+    """Вторая половина того же разделения, и до сплошной сверки этапа 1 её не
+    сторожил никто: мутация «считать пропущенную постановку поставленной»
+    оставляла зелёными `tests/pipeline`, `tests/health` и `tests/worker`
+    разом — 282 теста. Соседняя сцена сверху проверяет случай, когда адрес НЕ
+    прошёл ворота (0 и 0), то есть оба числа падают вместе и различить их
+    нечем.
+
+    Здесь они расходятся: адрес ворота ПРОШЁЛ (публикации по нему нет, ворота
+    статей смотрят на полку), а постановку отверг индекс живой задачи — Р4.
+    Это наша внутренняя экономия, и записанная в `links_enqueued` она читалась
+    бы этапом 8 как «источник дал на одну ссылку меньше», то есть как начало
+    деградации источника вместо нашей же дедупликации.
+
+    Живая задача заводится ЧЕРЕЗ ОЧЕРЕДЬ, а не вставкой строки: отказ обязан
+    прийти от того же индекса, что и в проде."""
+    taken_address = "https://a.example/blog/campaign-two/"
+    already_standing = await queue.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized=normalize_url(taken_address).value,
+            host="a.example",
+            payload={"url_raw": taken_address},
+            url_raw=taken_address,
+        )
+    )
+    assert already_standing is not None, "фикстура не поставила задачу — сцене нечего проверять"
+
+    await pipeline.run_once("w1")
+
+    observation = await db_probe.single_observation(source.id)
+    assert (
+        observation.links_found,
+        observation.links_passed_gate,
+        observation.links_enqueued,
+    ) == (3, 3, 2)
 
 
 async def test_response_size_and_body_hash_are_recorded_for_every_crawl(

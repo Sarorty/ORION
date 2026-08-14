@@ -60,6 +60,10 @@ NESTED_ONE = "https://a.example/sitemap-posts-1.xml"
 NESTED_TWO = "https://a.example/sitemap-posts-2.xml"
 LOOP_A = "https://a.example/sitemap-loop-a.xml"
 LOOP_B = "https://a.example/sitemap-loop-b.xml"
+SELF_MAP = "https://a.example/sitemap-self.xml"
+"""Карта, чей единственный элемент — она сама. До потолка глубины дело не
+доходит: родительская задача в этот момент ещё `running`, и постановку
+отвергает уникальность живой задачи по паре «источник + адрес» (Р4)."""
 HUGE_SITEMAP_URL = "https://a.example/sitemap-huge.xml"
 API_URL = "https://a.example/v1/articles"
 API_ALL_SKIP_URL = "https://a.example/v1/without-links"
@@ -195,6 +199,9 @@ def http_routes(http_routes: dict[str, _Route]) -> dict[str, _Route]:
         # потолок, ради которого сцена написана.
         LOOP_A: _Route(200, _XML, body=_sitemap_index([LOOP_B])),
         LOOP_B: _Route(200, _XML, body=_sitemap_index([LOOP_A])),
+        # Карта, ссылающаяся БУКВАЛЬНО на саму себя, — единственная сцена, где
+        # `enqueue` вложенной карты возвращает `None` на прод-пути.
+        SELF_MAP: _Route(200, _XML, body=_sitemap_index([SELF_MAP])),
         HUGE_SITEMAP_URL: _Route(
             200,
             _XML,
@@ -372,6 +379,13 @@ async def sitemap_index_source(make_source: Callable[..., Awaitable[Source]]) ->
 async def self_referencing_sitemap_source(make_source: Callable[..., Awaitable[Source]]) -> Source:
     return await make_source(
         name="looping-sitemap-source", source_type=SourceType.SITEMAP, entry_point_url=LOOP_A
+    )
+
+
+@pytest_asyncio.fixture
+async def self_map_source(make_source: Callable[..., Awaitable[Source]]) -> Source:
+    return await make_source(
+        name="self-map-source", source_type=SourceType.SITEMAP, entry_point_url=SELF_MAP
     )
 
 
@@ -589,6 +603,44 @@ async def test_a_sitemap_index_entry_becomes_a_new_collect_list_task(
     # ссылок, и каждая была бы скачана как публикация.
     assert await _tasks_of_kind(session, TaskKind.FETCH_PAGE) == []
     assert await _raw_items(session) == []
+
+
+async def test_a_nested_map_that_is_already_queued_is_journalled_not_dropped_silently(
+    session: AsyncSession,
+    crawl_once: Callable[[Source], Awaitable[None]],
+    self_map_source: Source,
+) -> None:
+    """Сторож, заведённый сплошной сверкой этапа 1: у страничного пути запись
+    журнала на `enqueue → None` сторожилась, у сестринского пути вложенных карт
+    — нет. Мутация «снять запись» оставляла зелёными `tests/pipeline`,
+    `tests/collectors` и `tests/bootstrap` разом — 355 и 145 тестов.
+
+    Цена молчания названа в самом `_enqueue_nested_sitemap`: `None` по контракту
+    очереди значит «такая задача уже стоит», а не «ошибка», поэтому индекс,
+    ссылающийся на уже поставленную карту, выглядел бы в данных как карта БЕЗ
+    вложенных карт — то есть как исправно обойдённый источник. Журнал ведётся
+    по УВИДЕННЫМ адресам, а не по поставленным задачам.
+
+    Сцена буквальная: карта ссылается сама на себя, родительская задача в этот
+    момент ещё `running`, и постановку отвергает уникальность живой задачи по
+    паре «источник + адрес» (Р4) — до потолка глубины дело не доходит вовсе.
+    """
+    await crawl_once(self_map_source)
+
+    # Ни одной порождённой задачи: постановку отверг индекс уникальности.
+    assert await _nested_sitemap_tasks(session, self_map_source.id) == []
+
+    gate = [
+        decision
+        for decision in await _decisions_at_stage(session, PipelineStage.GATE)
+        if decision.url_normalized == SELF_MAP
+    ]
+    assert len(gate) == 1, "отказ постановки вложенной карты не попал в журнал"
+    assert gate[0].outcome == Outcome.DUPLICATE_BY_URL
+    assert "карт" in gate[0].reason, (
+        "причина обязана называть КАРТУ, а не адрес вообще: у страничного пути "
+        f"текст свой, и слить их значило бы потерять различение; здесь {gate[0].reason!r}"
+    )
 
 
 async def test_nested_sitemaps_stop_at_the_depth_cap(

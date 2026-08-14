@@ -123,7 +123,7 @@ def test_groups_three_and_four_send_the_task_back_for_another_try():
     assert not closes_the_task(Outcome.TIMEOUT)
     assert not closes_the_task(Outcome.RATE_LIMITED)
     assert not closes_the_task(Outcome.TEXT_NOT_EXTRACTED)
-    # Вся пара групп разом, за вычетом двух исключений Р5: перечисление тремя
+    # Вся пара групп разом, за вычетом трёх исключений Р5: перечисление тремя
     # исходами выше не поймало бы исход, забытый при добавлении в словарь.
     failing_groups = (OutcomeGroup.FETCH_FAILED, OutcomeGroup.EXTRACT_FAILED)
     closed_anyway = {
@@ -146,7 +146,11 @@ def test_page_not_found_and_robots_disallowed_close_the_task_despite_their_group
 def test_closing_the_task_and_closing_the_address_are_two_different_columns():
     """СТОРОЖ на самое опасное упрощение этой задачи. «Задача закрыта» (Р5) и
     «адрес разобран окончательно» (предикат ворот `Pipeline._is_settled`) — не
-    одно и то же, и различаются они РОВНО на два исхода-исключения.
+    одно и то же, и различаются они РОВНО НА ЧЕТЫРЁХ ИСХОДАХ, перечисленных в
+    утверждении ниже поимённо. Две пары этого расхождения появились уже после
+    первой редакции — «нового нет» и «адрес переехал», — и оба раза его
+    приходилось вписывать руками; счётчик в этом заголовке дважды отставал от
+    утверждения, стоящего десятью строками ниже.
 
     Цена слияния измерена этапом 0 и записана в докстринге `_is_settled`: как
     только на полке появляется строка публикации с нетерминальным исходом,
@@ -184,7 +188,7 @@ def test_closing_the_task_and_closing_the_address_are_two_different_columns():
         Outcome.ADDRESS_MOVED,
     }
     assert not any(closes_the_address(o) and not closes_the_task(o) for o in Outcome)
-    # `TERMINAL_DESPITE_GROUP` — ИМЯ для ПАРЫ ИСХОДОВ ТРЕТЬЕЙ ГРУППЫ, а не для
+    # `TERMINAL_DESPITE_GROUP` — ИМЯ для ТРОЙКИ ИСХОДОВ ТРЕТЬЕЙ ГРУППЫ, а не для
     # всего расхождения столбцов: «нового нет» лежит в группе 2, где задачу
     # закрывают все, и «терминальным вопреки группе» он не является ни в каком
     # смысле. Таблица сверяется с этим именем, а не выводится из него (см.

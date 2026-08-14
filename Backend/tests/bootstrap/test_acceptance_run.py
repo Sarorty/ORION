@@ -76,6 +76,7 @@ from acceptance_run import (
     EXIT_OK,
     EXIT_SETUP_FAILED,
     EXIT_THRESHOLD_MISSED,
+    GENERIC_OUTCOME_SHARE_THRESHOLD,
     TIME_BOMB_GRACE_S,
     DrainResult,
     MemoryWatchdog,
@@ -176,6 +177,35 @@ def test_the_acceptance_threshold_equals_the_one_the_http_surface_publishes() ->
     разные вердикты — и оба будут выглядеть обоснованными. Сверять их глазами
     некому: файлы правятся в разное время и по разным поводам."""
     assert DOWNLOAD_SUCCESS_THRESHOLD == api_app._DOWNLOAD_SUCCESS_RATE_THRESHOLD
+
+
+def test_the_generic_outcome_threshold_equals_the_one_the_http_surface_publishes() -> None:
+    """Тот же сторож для второго порога, и заведён он сплошной сверкой этапа 1:
+    до неё порог доли обобщённых исходов стоял в заголовке отчёта литералом, и
+    мутация «≤ 0,05» оставляла все 72 теста файла зелёными. Вердикта по этому
+    числу прогон не выносит, поэтому цена дефекта была не в коде выхода, а в
+    отчёте заказчику: верное число под чужим порогом читается как взятый порог
+    там, где он не взят."""
+    assert GENERIC_OUTCOME_SHARE_THRESHOLD == api_app._GENERIC_OUTCOME_SHARE_THRESHOLD
+
+
+def test_the_generic_outcome_threshold_in_the_report_is_the_constant_not_a_literal() -> None:
+    """Строка `generic_outcome_share` печатает порог ИЗ КОНСТАНТЫ, а не
+    литералом — по той же причине, по которой это уже сделано у порога первого
+    числа. Мутация «≤ 0,05» до заведения этой сцены оставляла файл зелёным
+    целиком.
+
+    Напечатанное читается ОБРАТНО в число, а не сравнивается со строкой:
+    сравнение с готовым `f"{…:.2f}"` было бы второй копией того же выражения и
+    разъехалось бы вместе с ним."""
+    text = format_report(_measured_outcome())
+
+    printed = re.search(r"generic_outcome_share = .+порог ≤ (?P<threshold>[0-9,]+)\)", text)
+    assert printed is not None, "в строке доли обобщённых исходов нет порога"
+    assert float(printed["threshold"].replace(",", ".")) == GENERIC_OUTCOME_SHARE_THRESHOLD, (
+        f"напечатан порог {printed['threshold']!r}, а прогон считает по "
+        f"{GENERIC_OUTCOME_SHARE_THRESHOLD}"
+    )
 
 
 # --------------------------------------------------------------------------

@@ -133,6 +133,15 @@ DOWNLOAD_SUCCESS_THRESHOLD = 0.9
 там оно приватная константа модуля HTTP-выдачи. Расхождение сторожит
 `tests/bootstrap/test_acceptance_run.py`."""
 
+GENERIC_OUTCOME_SHARE_THRESHOLD = 0.01
+"""Порог доли обобщённых исходов — вторая копия по тем же правилам, что и
+порог выше, и заведена она сплошной сверкой этапа 1: до неё это число стояло в
+строке отчёта ЛИТЕРАЛОМ, в двадцати строках от комментария, объясняющего,
+почему литералу здесь не место. Проверено мутацией: правка литерала на «≤ 0,05»
+не роняла ни одного теста из 72, то есть отчёт заказчику мог назвать чужой
+порог рядом с верным числом. Расхождение с `api/app.py` сторожит
+`tests/bootstrap/test_acceptance_run.py`."""
+
 _DURATION_RE = re.compile(r"^(?P<value>\d+(?:\.\d+)?)(?P<unit>[smhd]?)$")
 _DURATION_UNITS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 
@@ -699,10 +708,13 @@ def format_report(outcome: RunOutcome) -> str:
     for name, count in outcome.fetch_outcomes.items():
         add(f"        {name:<26} {count}")
     generic, total = outcome.generic_counts
+    # Порог — ИЗ КОНСТАНТЫ по той же причине, что и порог первого числа:
+    # литерал был бы третьей копией одного значения, и его не сторожил бы никто.
+    generic_threshold_text = f"{GENERIC_OUTCOME_SHARE_THRESHOLD:.2f}".replace(".", ",")
     add(
         "    generic_outcome_share = "
         + ("нет данных" if outcome.generic_share is None else f"{outcome.generic_share:.4f}")
-        + f"   ({generic} из {total}, порог ≤ 0,01)"
+        + f"   ({generic} из {total}, порог ≤ {generic_threshold_text})"
     )
     # РАЗБИВКА СТОИТ ВПЛОТНУЮ К ОБЩЕЙ ЦИФРЕ, а не в отдельном разделе: одна
     # без другой не читается. Общая доля отвечает «сколько исходов мы не
