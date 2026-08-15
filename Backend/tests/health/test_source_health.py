@@ -93,7 +93,7 @@ async def test_a_successful_crawl_stamps_both_timestamps_and_clears_the_failure_
     `failure_count`; все 116 источников были помечены включёнными. На этапе 0
     поля завелись, но их не писала ни одна строка рабочего кода."""
     source.consecutive_failures = 3
-    await health.after_task(source_id=source.id, outcome=Outcome.ACCEPTED)
+    await health.after_task(source_id=source.id, outcome=Outcome.ACCEPTED, penalizes_schedule=True)
     await session.refresh(source)
     assert source.last_response_at is not None
     assert source.last_accepted_at is not None
@@ -106,7 +106,9 @@ async def test_an_unreachable_source_counts_a_failure_and_does_not_touch_last_re
     """Шесть источников предшественника были помечены недоступными и
     оставались включёнными: недоступность нигде не накапливалась. Ответа не
     было — `last_response_at` не двигается, счётчик растёт."""
-    await health.after_task(source_id=source.id, outcome=Outcome.SOURCE_UNREACHABLE)
+    await health.after_task(
+        source_id=source.id, outcome=Outcome.SOURCE_UNREACHABLE, penalizes_schedule=True
+    )
     await session.refresh(source)
     assert source.last_response_at is None
     assert source.consecutive_failures == 1
@@ -119,7 +121,9 @@ async def test_a_page_not_found_is_a_response_and_still_a_failure(session, sourc
     здесь: 404 и платный доступ суть ответы, но неудачи, и на этом разделении
     стоит различение трёх состояний деградации."""
     source.consecutive_failures = 2
-    await health.after_task(source_id=source.id, outcome=Outcome.PAGE_NOT_FOUND)
+    await health.after_task(
+        source_id=source.id, outcome=Outcome.PAGE_NOT_FOUND, penalizes_schedule=True
+    )
     await session.refresh(source)
     assert source.last_response_at is not None
     assert source.consecutive_failures == 3
@@ -135,7 +139,9 @@ async def test_bot_protection_grows_the_failure_counter_and_never_clears_it(
     Это худший из возможных промахов: источник, который нас перестал пускать,
     выглядел бы здоровее всех."""
     source.consecutive_failures = 4
-    await health.after_task(source_id=source.id, outcome=Outcome.BOT_PROTECTION)
+    await health.after_task(
+        source_id=source.id, outcome=Outcome.BOT_PROTECTION, penalizes_schedule=True
+    )
     await session.refresh(source)
     assert source.consecutive_failures == 5
 
@@ -149,7 +155,9 @@ async def test_last_accepted_at_moves_only_on_an_accepted_publication(session, s
     «нового нет» — и, поскольку он ляжет в «материал оказался не тем», счётчик
     неудач он обнулит автоматически, а `RESPONDED` придётся дополнить руками:
     это и стережёт тест `test_a_response_is_not_the_same_thing_as_a_success`."""
-    await health.after_task(source_id=source.id, outcome=Outcome.DUPLICATE_BY_URL)
+    await health.after_task(
+        source_id=source.id, outcome=Outcome.DUPLICATE_BY_URL, penalizes_schedule=True
+    )
     await session.refresh(source)
     assert source.last_response_at is not None
     assert source.last_accepted_at is None
@@ -341,14 +349,14 @@ async def test_next_crawl_at_is_pushed_forward_by_a_failure_but_never_backwards(
     near = datetime.now(UTC) + timedelta(seconds=1)
     source.next_crawl_at = near
     await session.flush()
-    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True)
     await session.refresh(source)
     assert source.next_crawl_at > near
 
     far = datetime.now(UTC) + timedelta(days=30)
     source.next_crawl_at = far
     await session.flush()
-    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True)
     await session.refresh(source)
     assert source.next_crawl_at == far
 
@@ -372,7 +380,7 @@ async def test_health_is_written_for_every_task_outcome(session, source, health,
     source.last_accepted_at = None
     await session.flush()
 
-    await health.after_task(source_id=source.id, outcome=outcome)
+    await health.after_task(source_id=source.id, outcome=outcome, penalizes_schedule=True)
     await session.refresh(source)
 
     assert (source.last_response_at is not None) is effect.responded
@@ -466,6 +474,90 @@ async def test_a_failing_page_task_through_the_pipeline_grows_the_failure_counte
     assert source.failure_ratio == pytest.approx(0.0)
 
 
+async def test_failing_pages_grow_the_counter_and_leave_the_schedule_alone(
+    pipeline, session, source, missing_pages_crawl
+):
+    """ДВА УТВЕРЖДЕНИЯ СРАЗУ, И В ЭТОМ ВСЯ СЦЕНА: страничные отказы обязаны
+    растить счётчик И не двигать расписание. Порознь каждое из них зелено при
+    неверном коде — счётчик стережёт соседняя сцена, а «сдвиг 0» получился бы и
+    у полностью снятой записи здоровья.
+
+    Фикстура та же, что у соседа: листинг цел и принят, три его страницы
+    отвечают 404. Живой источник, у которого временно легли статьи, — самый
+    частый вид беды в корпусе, а не выдуманный крайний случай.
+
+    Измерено ДО починки на этой самой сцене: сдвиг 259 200 с, то есть трое
+    суток сверх назначенного планировщиком срока. Три страничных отказа подряд
+    давали показатели степени 0, 1 и 2, последний уносил обход на четверо суток
+    от «сейчас» — при точке входа, которая только что отдалась и обнулила
+    счётчик. `GREATEST` умеет только отодвигать (Р6), поэтому успех этого не
+    снимал: источник парковался до потолка в семь суток и переставал давать
+    материал, а приёмочная метрика от этого РОСЛА — знаменатель терялся вместе
+    с источником.
+
+    Срок сравнивается с тем, что назначил ПЛАНИРОВЩИК (`schedule_crawl` внутри
+    фикстуры), а не с «сейчас»: единственный правильный ответ здесь —
+    ТОЖДЕСТВЕННОЕ равенство, а не «примерно интервал». Расписание после обхода
+    ведёт планировщик, и здоровье страничных задач в этом поле не участвует
+    вовсе.
+    """
+    await session.refresh(source)
+    planned = source.next_crawl_at
+
+    await drain(pipeline, session)
+
+    await session.refresh(source)
+    assert source.consecutive_failures == 3, (
+        "страничные отказы обязаны растить счётчик: без этого сцена доказывает "
+        "не расцепление, а отсутствие записи здоровья"
+    )
+    shift_s = (source.next_crawl_at - planned).total_seconds()
+    assert shift_s == 0, (
+        "страничные отказы отодвинули обход ЖИВОГО источника на "
+        f"{shift_s:.0f} с: штраф расписания принадлежит задачам точки входа, а "
+        "счётчик — всем задачам (разбор во врезке над `_AFTER_TASK_SQL`)"
+    )
+
+
+async def test_a_failing_crawl_still_pushes_the_schedule_forward(
+    session, source, make_crawls, schedule_crawl, settings: Settings
+):
+    """ВТОРАЯ ПОЛОВИНА ТОГО ЖЕ РАЗДЕЛЕНИЯ, и без неё починка снимается молча.
+    Соседняя сцена требует, чтобы СТРАНИЦЫ срока не двигали; эта — чтобы ТОЧКА
+    ВХОДА его двигала. Порознь они описывают половину решения, и половина эта
+    легко выполняется полным отключением штрафа.
+
+    Измерено, а не предположено: мутация `penalizes_schedule=True` ->
+    `False` в `after_crawl` — то есть штраф расписания, снятый целиком, —
+    оставляла 294 теста `health`, `pipeline` и `worker` зелёными. Значение
+    флага в точке вызова не стерёг никто: сцены штрафа зовут `after_task`
+    напрямую и передают его сами.
+
+    Неудачных обходов ДВА, а не один, и это не запас. Первая неудача даёт РОВНО
+    один интервал — в точности тот срок, что планировщик уже назначил, — то
+    есть на ней зелено и полностью мёртвое расписание (разбор в
+    `test_the_first_failure_leaves_the_schedule_exactly_where_it_was`).
+    Различает живой штраф от мёртвого только вторая ступень.
+    """
+    await schedule_crawl()
+    await session.refresh(source)
+    planned = source.next_crawl_at
+    interval = source.crawl_interval_s
+    assert interval * 2 < settings.crawl_penalty_max_s, (
+        "сцена бессмысленна: проверяемая ступень срезается потолком штрафа"
+    )
+
+    await make_crawls(source, failures=2)
+
+    await session.refresh(source)
+    shift_s = (source.next_crawl_at - planned).total_seconds()
+    assert interval - 5 < shift_s < interval + 5, (
+        "второй неудачный обход обязан унести срок ровно на один интервал "
+        f"дальше назначенного ({interval} с), а сдвиг вышел {shift_s:.0f} с: "
+        "штраф расписания у задач точки входа снят или переадресован"
+    )
+
+
 async def test_the_failure_ratio_counts_crawls_and_not_the_attempts_they_took(
     session, source, health, make_crawls
 ):
@@ -524,7 +616,9 @@ async def test_the_penalty_moves_the_date_the_scheduler_itself_assigned(
     planned = source.next_crawl_at
 
     for _ in range(3):
-        await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+        await health.after_task(
+            source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True
+        )
     await session.refresh(source)
     assert source.next_crawl_at > planned + timedelta(days=1)
 
@@ -540,7 +634,9 @@ async def test_the_penalty_stops_at_its_ceiling_instead_of_growing_forever(
     арифметика штрафа."""
     await schedule_crawl()
     for _ in range(30):
-        await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+        await health.after_task(
+            source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True
+        )
     await session.refresh(source)
     assert source.next_crawl_at < datetime.now(UTC) + timedelta(days=8)
 
@@ -580,7 +676,7 @@ async def test_the_first_failure_leaves_the_schedule_exactly_where_it_was(
         "сцена бессмысленна: обе проверяемые ступени срезаются потолком штрафа"
     )
 
-    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True)
     await session.refresh(source)
     after_first = (source.next_crawl_at - planned).total_seconds()
     assert 0 <= after_first < 5, (
@@ -588,7 +684,7 @@ async def test_the_first_failure_leaves_the_schedule_exactly_where_it_was(
         f"трогать график, а срок уехал на {after_first:.0f} с"
     )
 
-    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True)
     await session.refresh(source)
     after_second = (source.next_crawl_at - planned).total_seconds()
     assert interval - 5 < after_second < interval + 5, (
@@ -616,10 +712,12 @@ async def test_a_source_that_failed_a_thousand_times_still_gets_its_health_writt
     задачи одного обхода идут вперемешку, поэтому 1024 подряд недостижимы.
     Корпус его снимает: перемежения не возникает, когда неудача — свойство
     ИСТОЧНИКА, а не отдельной страницы. У SecurityLab.ru лента отдалась
-    (`collect -> accepted`, 120 ссылок), а все 120 статей оказались за платной
-    стеной: 120 адресов x 5 попыток (`task_max_attempts`) = **600 неудач
-    подряд без единого успеха, за 26 минут одного обхода**. Это и есть
-    достигнутый максимум корпуса — 59% порога.
+    (`collect -> accepted`, 120 ссылок), а на всех 120 статьях прогон записал
+    отказ (исход `paywall`; платной стены на сайте нет — это JS-челлендж
+    Qrator, замер `docs/замер-securitylab-qrator.md`; на счёт неудач подряд
+    причина отказа не влияет): 120 адресов x 5 попыток (`task_max_attempts`)
+    = **600 неудач подряд без единого успеха, за 26 минут одного обхода**. Это
+    и есть достигнутый максимум корпуса — 59% порога.
 
     Отсюда точная формула потолка за ОДИН обход: `links_enqueued x
     task_max_attempts`. Проверена на том же источнике (120 x 5 = 600 в точности)
@@ -646,7 +744,7 @@ async def test_a_source_that_failed_a_thousand_times_still_gets_its_health_writt
     source.consecutive_failures = 1024
     await session.flush()
 
-    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT)
+    await health.after_task(source_id=source.id, outcome=Outcome.TIMEOUT, penalizes_schedule=True)
 
     await session.refresh(source)
     assert source.consecutive_failures == 1025

@@ -24,8 +24,9 @@ JSONPath с функциями), превратил бы правку реест
              "published_at_timezone": "UTC"}}
 
 Значение любого поля может быть СПИСКОМ путей — выигрывает первый, который
-разрешился в непустое значение: так покрывается вариативность одного API без
-единой строки кода на источник.
+разрешился в непустое значение ПРИГОДНОГО ТИПА: так покрывается вариативность
+одного API без единой строки кода на источник. Про тип сказано отдельно,
+потому что без него механизм не работал вовсе — см. `_first_resolved`.
 
 ТРИ ОТСУТСТВИЯ РАЗЛИЧАЮТСЯ, потому что у предшественника все три выглядели
 одинаково («сегодня новостей нет») при полноте сбора 21,4%:
@@ -116,23 +117,48 @@ def resolve_path(node: Any, path: str) -> Any:
     return current
 
 
-def _first_resolved(node: Any, paths: object) -> Any:
-    """Первый путь, разрешившийся в НЕПУСТОЕ значение.
+def _first_resolved(node: Any, paths: object, *, accepts: type | tuple[type, ...] = object) -> Any:
+    """Первый путь, разрешившийся в НЕПУСТОЕ значение ПРИГОДНОГО ТИПА.
 
     Непустое, а не «не `None`»: источник, отдающий `""` вместо отсутствующего
     адреса, иначе выигрывал бы у следующего пути списка, и запасной путь,
     заведённый ровно на этот случай, не срабатывал бы никогда. Ноль и `False`
     при этом непустыми значениями считаются — они законные значения даты
     (`epoch_s`) и флага, а не «поля нет».
+
+    ТИП СПРАШИВАЕТ ВЫЗЫВАЮЩИЙ, и до этой правки не спрашивал никто: побеждало
+    первое непустое значение ЛЮБОГО типа, поэтому объект или число на первом
+    пути обгоняли годную строку на втором. Цена — не «поле пустое», а потеря
+    записи ЦЕЛИКОМ: у адреса непригодное значение превращается в `no_link`, и
+    запись не берётся. Ровно та форма, ради которой список путей и заведён
+    (`"url": ["links.self", "url"]` у источника, где `links.self` — объект
+    `{"href": …}`), механизма не получала: он молчал и терял материал.
+
+    `accepts` — то, что вызывающий УМЕЕТ прочитать, а не «правильный тип
+    вообще»: у адреса и заголовка это строка, у даты — строка либо число
+    (`epoch_s`/`epoch_ms`). Пригодное значение выигрывает у непригодного,
+    сколько бы путей их ни разделяло.
+
+    НЕПРИГОДНОЕ ЗНАЧЕНИЕ ВСЁ РАВНО ВОЗВРАЩАЕТСЯ, если пригодного не нашлось ни
+    по одному пути, и это не поблажка, а сохранение ПРИЧИНЫ. Вызывающий по
+    непригодному значению называет пропуск: дата-объект по единственному пути —
+    `date_not_parsed` («значение есть, прочитать не смогли мы»), а молчаливое
+    `None` на его месте превратило бы её в `no_date` («источник дат не даёт»),
+    то есть приписало бы источнику наше непонимание. Отбор по типу обязан
+    менять ПОРЯДОК предпочтения, а не глушить то, что источник прислал.
     """
+    unusable: Any = None
     for path in _as_paths(paths):
         value = resolve_path(node, path)
         if value is None:
             continue
         if isinstance(value, str | bytes | list | tuple | dict) and len(value) == 0:
             continue
-        return value
-    return None
+        if isinstance(value, accepts):
+            return value
+        if unusable is None:
+            unusable = value
+    return unusable
 
 
 def _as_paths(paths: object) -> list[str]:
@@ -147,14 +173,86 @@ def _as_paths(paths: object) -> list[str]:
     return []
 
 
+def _link(record: Any, url_paths: list[str]) -> str:
+    """Адрес записи, ОБРЕЗАННЫЙ по краям, — или пустая строка.
+
+    До этой функции `strip()` здесь стоял, но работал ПРЕДИКАТОМ ПУСТОТЫ: в
+    `resolve_link` уходило необрезанное значение. Половина ленты выглядела
+    иначе (там `strip()` не было вовсе), но цена у обеих одна — окружающий
+    пробел становится частью пути: `_encode_path` кодирует его в `%20`
+    (намеренно, но для ВНУТРЕННИХ пробелов), и он уезжает разом в
+    `url_normalized` (ключ дедупликации) и в `url_raw`, по которому конвейер
+    делает запрос. Сервер отвечает 404, исход `page_not_found` адрес не
+    закрывает, тот же адрес качается заново на каждом обходе, и ни один ключ
+    `SkipReason` этого не видит — в данных наша поломка разбора выглядит как
+    «источник отдаёт битые ссылки».
+
+    Обрезается ровно то, что `str.strip()` считает пробельным, — та же
+    граница, что у карты сайта (`sitemap._text`) и у ленты (`feed._link`), а
+    не третья своя; полный разбор, почему список не сужается до ASCII и почему
+    символы нулевой ширины остаются, — в докстринге `feed._link`.
+
+    Обрезанное значение едет и в `url_raw`: запрос уходит именно по нему.
+    """
+    found = _first_resolved(record, url_paths, accepts=str)
+    return found.strip() if isinstance(found, str) else ""
+
+
+_NAMED_FORMATS = (_ISO8601, _RFC2822, _EPOCH_S, _EPOCH_MS)
+"""Четыре имени формата, которые разбирает `_parse_by_format` сам. Всё
+остальное обязано быть форматом `strptime` — и обязано им БЫТЬ, а не
+выглядеть."""
+
+
+def _format_refusal(declared: str) -> str | None:
+    """Почему объявленный формат читать нечем — или `None`, если он годен.
+
+    ТРИ СОСТОЯНИЯ РАЗЛИЧАЮТСЯ, и различать их приходится потому, что
+    `strptime` принимает формат БЕЗ единой директивы: строка `'iso-8601'`
+    (опечатка в имени `iso8601`) для него — законный формат из одних литералов,
+    который просто не совпадёт ни с одной датой. Отсюда две проверки, а не
+    одна: имя из четырёх наших либо формат `strptime`, в котором есть хотя бы
+    одна директива И все директивы ему известны.
+
+    Директивы не перечисляются здесь СВОИМ СПИСКОМ: копия таблицы CPython
+    разошлась бы с ней молча при первой же новой директиве. Вместо неё —
+    проба самим `strptime` заведомо непригодной строкой: формат, который он
+    сумел скомпилировать, жалуется на ДАННЫЕ (`does not match format`), а
+    формат, который он не понял, — на себя (`bad directive`, `stray %%`).
+    Различение по тексту сообщения названо здесь прямо, потому что это
+    зависимость от чужой формулировки; сломается она ГРОМКО (годный формат
+    станет названным отказом, а не молчаливым `date_not_parsed`), и сторожит
+    её сцена
+    `test_a_custom_strptime_format_is_accepted_and_a_bad_directive_is_not`.
+    """
+    if declared in _NAMED_FORMATS:
+        return None
+    if "%" not in declared:
+        return (
+            "это ни одно из имён " + ", ".join(repr(name) for name in _NAMED_FORMATS) + ", "
+            "ни формат strptime (в нём нет ни одной директивы `%`)"
+        )
+    try:
+        datetime.strptime("", declared)  # noqa: DTZ007 — проба формата, а не разбор даты
+    except ValueError as error:
+        if "does not match format" not in str(error):
+            return f"strptime не понимает такой формат: {error}"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _DateSpec:
     """Как читать дату записи: объявленный формат и объявленная зона.
 
-    Зона проверяется ОДИН РАЗ при разборе правил, а не на каждой записи:
-    опечатка в её имени — поломка ПРАВИЛ, и молчаливый `None` на каждой записи
-    превратил бы её в «источник дат не публикует», то есть отправил бы куратора
-    чинить не то.
+    Формат и зона проверяются ОДИН РАЗ при разборе правил, а не на каждой
+    записи: опечатка в имени — поломка ПРАВИЛ, и молчаливый `None` на каждой
+    записи превратил бы её в «источник дат не публикует», то есть отправил бы
+    куратора чинить не то.
+
+    До этой правки так проверялась только зона, а формат не проверялся ничем:
+    любое неизвестное имя уходило в `strptime` и давало `date_not_parsed` на
+    КАЖДОЙ записи источника — то есть опечатка в реестре выглядела как «мы
+    перестали понимать даты этого источника».
     """
 
     paths: list[str]
@@ -227,11 +325,21 @@ class ApiCollector:
                     f"в правилах разбора объявлена неизвестная зона {declared!r}: {error}",
                 ) from error
         declared_format = api_rules.get(_FORMAT_KEY)
+        # Не-строка и пустая строка означают «формат не объявлен» — ровно как у
+        # зоны строкой выше, и по той же причине: правила приходят из `jsonb`,
+        # где на месте имени законно может оказаться что угодно.
+        chosen = (
+            declared_format if isinstance(declared_format, str) and declared_format else _ISO8601
+        )
+        refusal = _format_refusal(chosen)
+        if refusal is not None:
+            raise CollectionFailed(
+                Outcome.SOURCE_RULES_FAILED,
+                f"в правилах разбора объявлен неизвестный формат даты {chosen!r}: {refusal}",
+            )
         return _DateSpec(
             paths=_as_paths(api_rules.get(_PUBLISHED_AT_KEY)),
-            format=declared_format
-            if isinstance(declared_format, str) and declared_format
-            else _ISO8601,
+            format=chosen,
             timezone=zone,
         )
 
@@ -248,10 +356,19 @@ class ApiCollector:
         МАССИВУ, а не первый непустой (`_first_resolved`): пустой массив —
         законное «сегодня не публиковали», и правило «непустое побеждает»
         объявило бы тихий день ненайденным путём, то есть поломкой правил.
+
+        `RecursionError` ПЕРЕХВАТЫВАЕТСЯ НАРАВНЕ С `ValueError`, и это не
+        перестраховка «на всякий случай»: разборщик JSON идёт по вложенности
+        рекурсией, и тело вида `[[[[…]]]]` глубиной в двадцать тысяч уровней
+        роняет его именно этим исключением, а `RecursionError` — потомок
+        `RuntimeError`, а не `ValueError`, то есть мимо перехвата он уходил из
+        `collect` НЕ названным отказом. Цена входа при этом смехотворна: сорок
+        килобайт тела — на два порядка меньше боевого `max_response_bytes`, то
+        есть до потолка загрузчика такое тело не доходит и близко.
         """
         try:
             body = json.loads(content)
-        except (ValueError, UnicodeDecodeError) as error:
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
             raise CollectionFailed(
                 Outcome.SOURCE_RULES_FAILED,
                 f"ответ источника не разбирается как JSON: {error}",
@@ -292,8 +409,8 @@ class ApiCollector:
         запись, мы потеряли бы материал из-за отсутствующей метки времени.
         Отбрасывается только запись без пригодного адреса — по ней некуда идти.
         """
-        raw_url = _first_resolved(record, url_paths)
-        if not isinstance(raw_url, str) or not raw_url.strip():
+        raw_url = _link(record, url_paths)
+        if not raw_url:
             _count(skipped, SkipReason.NO_LINK)
             return None
         resolved = resolve_link(base_final_url, raw_url)
@@ -303,7 +420,7 @@ class ApiCollector:
         published_at, raw_date, reason = self._published_at(record, date_spec)
         if reason is not None:
             _count(skipped, reason)
-        title = _first_resolved(record, _as_paths(api_rules.get(_TITLE_KEY)))
+        title = _first_resolved(record, _as_paths(api_rules.get(_TITLE_KEY)), accepts=str)
         return CollectedEntry(
             url_raw=raw_url,
             url_normalized=resolved,
@@ -329,7 +446,9 @@ class ApiCollector:
         """
         if not spec.paths:
             return None, None, None
-        value = _first_resolved(record, spec.paths)
+        # Число здесь пригодно наравне со строкой: `epoch_s`/`epoch_ms` — это
+        # именно число, а `strptime`-формат — строка.
+        value = _first_resolved(record, spec.paths, accepts=(str, int, float))
         if value is None:
             return None, None, SkipReason.NO_DATE
         raw = value if isinstance(value, str) else repr(value)

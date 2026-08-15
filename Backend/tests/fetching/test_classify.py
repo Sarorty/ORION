@@ -1617,7 +1617,9 @@ _SITEMAP_XML = (
 def _compressed_sitemap() -> bytes:
     """Карта сайта В ТОМ ВИДЕ, В КАКОМ ЕЁ ОТДАЁТ СЕРВЕР: сжатое тело, которое
     распакует сборщик по магии `\\x1f\\x8b`. Это не транспортное сжатие
-    (`Content-Encoding`), которое `httpx` снимает сам."""
+    (`Content-Encoding`), которое снимает загрузчик сам —
+    `fetching.downloader.read_body_with_cap`, у `httpx` распаковка отобрана
+    починкой потолка тела."""
     body = gzip.compress(_SITEMAP_XML)
     assert body.startswith(b"\x1f\x8b")
     assert len(body) >= classify_module._MIN_BODY_BYTES

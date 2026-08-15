@@ -213,6 +213,55 @@ async def test_lease_renewal_is_visible_to_another_connection_before_the_task_co
     await runner
 
 
+async def test_lease_renewal_survives_a_transient_failure_and_renews_on_the_next_turn(
+    worker_factory, seeded_source, db_probe, lease_renewal_faults
+):
+    """Одна неудача продления не имеет права выключить продление НАВСЕГДА.
+
+    Обрыв соединения, таймаут пула, отказ коммита — переходящие сбои: они
+    говорят «эта попытка не доехала», а не «аренда потеряна». На боевых
+    умолчаниях следующая попытка приходит через 60 с, а аренда живёт 300 с —
+    у страховки четыре запаса подряд, и тратить их все на первом же сбое
+    значит отдать задачу сторожу аренды молча: флаг `lost` на этом пути не
+    поднимается, и ни код, ни журнал не знают, что страховки больше нет. Это
+    ровно та повторная загрузка одной страницы, против которой написан
+    `LeaseKeeper`.
+
+    Проверяется ФАКТ продления в базе, а не отсутствие исключения: срок
+    аренды обязан уехать вперёд ПОСЛЕ упавшей попытки. Обе половины счёта
+    обязательны — `failed == 1` говорит, что сбой действительно случился
+    (иначе сцена зелена на исправном пути), `succeeded` говорит, что срок
+    двинуло именно продление.
+
+    Часы: продления идут каждые 0,4 с, первое (t≈0,45) падает. К t≈0,9 сбой
+    уже позади, к t≈1,9 после него прошло ещё не меньше двух продлений. Обе
+    отметки — внутри окна `running`: страница отдаётся 2 с, и столько же
+    `robots.txt` перед ней. Боевые 60 с здесь непроверяемы вовсе: за жизнь
+    сцены не случилось бы ни одного продления.
+    """
+    worker = await worker_factory(slow_fetch_s=2.0, renew_interval_s=0.4, fail_first_renewals=1)
+    runner = asyncio.create_task(worker.run(max_rounds=1))
+
+    await asyncio.sleep(0.9)
+    assert lease_renewal_faults.failed == 1, (
+        "первое продление не упало — сцена проверяет исправный путь, а не выживание после сбоя"
+    )
+    before = await db_probe.lease_until_of_single_running_task()
+
+    await asyncio.sleep(1.0)
+    after = await db_probe.lease_until_of_single_running_task()
+
+    assert after > before, (
+        "срок аренды не сдвинулся после упавшего продления — цикл продления "
+        "завершился на первом же переходящем сбое"
+    )
+    assert lease_renewal_faults.succeeded > 0, (
+        "срок аренды двинуло не продление: после сбоя не прошло ни одного"
+    )
+    assert worker.lease_keeper.lost is False, "сбой продления — не потеря задачи"
+    await runner
+
+
 async def test_lease_renewal_stops_when_the_task_is_no_longer_ours(
     worker_factory, seeded_source, queue_on_own_session, db_probe
 ):

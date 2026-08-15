@@ -17,17 +17,18 @@ import ast
 import hashlib
 import inspect
 import urllib.robotparser
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.robotparser import RobotFileParser
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import orion_aggregator.fetching.client
-from orion_aggregator.config import get_settings
+from orion_aggregator.config import Settings, get_settings
 from orion_aggregator.fetching import robots
 from orion_aggregator.models.host_gate import HostGate
 from orion_aggregator.models.robots_txt import RobotsTxt
@@ -269,6 +270,72 @@ async def test_crawl_delay_raises_the_host_interval(gate_krebs_crawl_delay, sess
     assert gate_row.min_interval_ms == 35_000
 
 
+async def test_a_raised_crawl_delay_pulls_the_promise_already_issued_by_the_queue(
+    gate_krebs_crawl_delay, session, source
+):
+    """ПОРЯДОК КРУГА — claim -> robots -> запрос, и обещание выдаётся ПЕРВЫМ.
+
+    `gate_upsert` очереди чеканит хосту, которого ещё нет в таблице,
+    `next_allowed_at = сейчас + default_host_interval_ms` (2000 мс) — читать
+    `robots.txt` в тот момент ещё никто не ходил. Через мгновение выясняется,
+    что хост попросил 35 секунд; раньше поднимался только `min_interval_ms`, а
+    двухсекундное обещание оставалось как есть, и СЛЕДУЮЩИЙ запрос к хосту
+    уходил через 2 секунды вместо 35 — по одному такому на каждый хост с
+    объявленной задержкой.
+
+    Строка ворот заводится здесь ровно в той форме, в какой её чеканит очередь
+    (база плюс умолчание), а не «как-нибудь»: срок пересчитывается ОТ БАЗЫ
+    (`next_allowed_at - min_interval_ms`), и сцена, поставившая произвольный
+    срок, проверяла бы не ту арифметику. Равенство точное, а не «около»:
+    выражение целиком интервальное, часов процесса в нём нет.
+    """
+    default_ms = get_settings().default_host_interval_ms
+    base = datetime.now(UTC)
+    session.add(
+        HostGate(
+            host="krebsonsecurity.com",
+            next_allowed_at=base + timedelta(milliseconds=default_ms),
+            min_interval_ms=default_ms,
+        )
+    )
+    await session.flush()
+
+    await gate_krebs_crawl_delay.verdict("https://krebsonsecurity.com/feed/", source)
+
+    gate_row = await session.get(HostGate, "krebsonsecurity.com", populate_existing=True)
+    assert gate_row.min_interval_ms == 35_000
+    assert gate_row.next_allowed_at == base + timedelta(milliseconds=35_000), (
+        "обещание осталось двухсекундным при объявленных 35: первый же следующий запрос "
+        "уйдёт раньше, чем попросил хост, — ровно та вежливость, ради которой читается robots.txt"
+    )
+
+
+async def test_a_disappeared_crawl_delay_does_not_shorten_the_promise_already_issued(
+    gate, session, source
+):
+    """ХРАПОВИК Р7 С ДРУГОЙ СТОРОНЫ: поднимать — да, укорачивать — нет.
+
+    Подтягивание обещания за поднятой задержкой (соседняя сцена) не имеет права
+    работать в обратную сторону: `min_interval_ms` возвращается к умолчанию,
+    когда сайт убрал `Crawl-delay` (это не храповик, см. соседний тест про
+    исчезнувшую задержку), но уже выданное обещание не ходить раньше срока при
+    этом остаётся — сбрасывать его мы не вправе, и это то же основание, по
+    которому ворота никогда не выставляются в «сейчас».
+    """
+    promised_until = datetime.now(UTC) + timedelta(seconds=35)
+    session.add(HostGate(host="a.example", next_allowed_at=promised_until, min_interval_ms=35_000))
+    await session.flush()
+
+    await gate.verdict("https://a.example/blog/one", source)
+
+    gate_row = await session.get(HostGate, "a.example", populate_existing=True)
+    assert gate_row.min_interval_ms == get_settings().default_host_interval_ms
+    assert gate_row.next_allowed_at == promised_until, (
+        "выданное обещание укорочено вместе с интервалом: храповик Р7 сломан в ту сторону, "
+        "в которую его ломать нельзя"
+    )
+
+
 async def test_crawl_delay_never_lowers_the_interval_below_the_default(
     gate_small_crawl_delay, session, source
 ):
@@ -318,6 +385,131 @@ def test_the_standard_library_still_drops_fractional_delays():
     parser = RobotFileParser()
     parser.parse(["User-agent: *", "Crawl-delay: 2.5", "Disallow:"])
     assert parser.crawl_delay("ORION-Aggregator") is None
+
+
+_DELAY_CAP_MS = get_settings().robots_crawl_delay_max_ms
+"""Потолок объявленной задержки — из НАСТРОЙКИ, а не литералом: величина здесь
+не проверяется (она инженерная оценка, см. `config.py`), проверяется то, что
+слишком большое значение ОБРЕЗАЕТСЯ до неё, а не отбрасывается и не уезжает в
+колонку целиком."""
+
+_INT32_MAX = 2_147_483_647
+"""Предел колонок `robots_txt.crawl_delay_ms` и `host_gate.robots_crawl_delay_ms`
+— обычный `Integer`, то есть 2 147 483 647 мс ≈ 24,8 суток. Ради него потолок и
+существует."""
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected_ms"),
+    [
+        ("2.5", 2500),
+        ("35", 35_000),
+        ("0", 0),
+        ("nan", None),
+        ("inf", None),
+        ("Infinity", None),
+        ("-inf", None),
+        ("-60", None),
+        ("1e20", _DELAY_CAP_MS),
+        ("999999999", _DELAY_CAP_MS),
+        ("not-a-number", None),
+    ],
+    ids=[
+        "fractional",
+        "whole",
+        "zero_is_declared_not_absent",
+        "nan",
+        "inf",
+        "infinity_spelled_out",
+        "negative_inf",
+        "negative",
+        "exponent_overflows_the_column",
+        "whole_overflows_the_column",
+        "not_a_number",
+    ],
+)
+async def test_a_wild_crawl_delay_is_filtered_and_the_cache_is_still_written(
+    gate_factory, session, source, robots_requests, declared, expected_ms
+):
+    """Чужой `Crawl-delay` — чужой ввод, и разобран он был голым `float()`.
+
+    ЧЕМ ЭТО ЛОМАЛОСЬ (замерено до починки на боевых `Settings`): `nan` давал
+    `ValueError: cannot convert float NaN to integer`, `inf` и `Infinity` —
+    `OverflowError`, `-60` доезжал до колонки «объявленная задержка» как
+    −60000, `1e20` — как 99999999999999991611392, `999999999` — как
+    999999999000; последние два не влезают в `Integer` ни при каком раскладе.
+
+    ПРОВЕРЯЕТСЯ НЕ «НЕ БРОСИЛОСЬ», А ИНВАРИАНТ МОДУЛЯ. Исключение уходило
+    наружу из `verdict` ДО записи кэша, то есть ломало заявленное здесь «один
+    запрос на хост за `robots_ttl_s`»: каждая из пяти попыток каждой задачи
+    снова стучалась в `/robots.txt`, все задачи хоста уходили в `dead`, и так на
+    каждом обходе — источник недоступен при полностью исправном сервере. Поэтому
+    сцена смотрит на строку кэша, на строку ворот и на ЧИСЛО УШЕДШИХ ЗАПРОСОВ
+    после второго вердикта, а «не бросилось» проверяется само собой.
+
+    НАПРАВЛЕНИЕ РАЗНОЕ У ДВУХ ВИДОВ ДИЧИ, и обе половины стоят в таблице.
+    Нечисловое, `nan`, обе бесконечности и отрицательное — значения НЕТ
+    (`None`), интервал возвращается к нашему умолчанию: числом секунд они не
+    являются, а «минус минута» не является просьбой. Слишком большое —
+    ОБРЕЗАЕТСЯ потолком: отбрасывание вернуло бы нас к двум секундам, то есть
+    сделало бы нас менее вежливыми, чем просил сайт (Р7 требует обратного).
+    Правильные значения (`2.5`, `35`) проходят нетронутыми, а `0` остаётся
+    объявленным нулём, а не превращается в «не объявлял»."""
+    body = f"User-agent: *\nCrawl-delay: {declared}\nDisallow: /private/\n".encode()
+    gate = gate_factory(robots_body=body)
+
+    verdict = await gate.verdict("https://a.example/private/report", source)
+    assert verdict.crawl_delay_ms == expected_ms
+    # Правила файла при этом соблюдаются: выброшено значение задержки, а не файл.
+    assert verdict.allowed is False
+    assert verdict.unavailable_kind is None
+
+    row = await session.get(RobotsTxt, "a.example")
+    assert row is not None, "строки кэша нет: вердикт не дошёл до записи"
+    assert row.crawl_delay_ms == expected_ms
+    assert row.crawl_delay_ms is None or row.crawl_delay_ms <= _INT32_MAX
+
+    gate_row = await session.get(HostGate, "a.example")
+    assert gate_row.robots_crawl_delay_ms == expected_ms
+    assert gate_row.min_interval_ms == max(
+        get_settings().default_host_interval_ms, expected_ms or 0
+    )
+
+    await gate.verdict("https://a.example/blog/one", source)
+    assert len(robots_requests) == 1, "кэш не сработал: за /robots.txt сходили второй раз"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Ноль обрезал бы ЛЮБУЮ объявленную задержку в ноль, то есть молча снял
+        # бы вежливость со всех хостов разом (`config.py`, разбор у поля).
+        0,
+        -1,
+        # Потолок, сам не влезающий в int32, отменяет единственное, ради чего он
+        # заведён: `Crawl-delay: 999999999` снова доехал бы до колонки целиком.
+        _INT32_MAX + 1,
+    ],
+    ids=["zero_cancels_every_declared_delay", "negative", "cap_does_not_fit_the_column"],
+)
+def test_the_crawl_delay_cap_refuses_the_values_that_cancel_it(value):
+    """Оба ограничения потолка — `ge=1` и `le`, — и ни одно не украшение.
+
+    Поле заведено недавно и сторожа не имело вовсе: его ограничения снимались
+    бесследно, как и три соседних (`tests/pipeline/test_collector_selection.py::
+    test_the_sitemap_settings_refuse_the_values_that_switch_the_mechanism_off`).
+    Читается оно из окружения (`ORION_ROBOTS_CRAWL_DELAY_MAX_MS`), значит
+    достижимо опечаткой, а оба вырожденных значения тихи: воркер стартует,
+    вердикты пишутся, и разница видна только в колонке `crawl_delay_ms` —
+    нулевая вежливость к каждому хосту либо `IntegrityError`/переполнение на том
+    самом значении, ради которого потолок и существует.
+
+    Сама величина потолка здесь по-прежнему не проверяется (она инженерная
+    оценка, см. `_DELAY_CAP_MS`) — проверяются только границы, за которыми
+    механизм перестаёт быть собой.
+    """
+    with pytest.raises(ValidationError):
+        Settings(robots_crawl_delay_max_ms=value)
 
 
 async def test_sitemap_directives_are_remembered(gate_sitemaps, source):

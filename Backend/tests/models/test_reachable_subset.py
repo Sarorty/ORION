@@ -250,6 +250,113 @@ async def test_the_label_of_a_frozen_snapshot_cannot_be_rewritten(session, sourc
         assert "фиксируется до этапа" in str(refusal.value), what
 
 
+async def test_the_snapshot_cannot_be_wiped_by_truncate_either(session, source):
+    """ПОДМЕНА СОСТАВА ОДНИМ ОПЕРАТОРОМ, КОТОРОГО НЕ ВИДЕЛА НИ ОДНА ИЗ ДВУХ
+    ПРЕЖНИХ ЗАЩИТ.
+
+    Триггеры 0014 и 0016 объявлены `FOR EACH ROW`, то есть вызываются на
+    затронутую СТРОКУ, — а `TRUNCATE` строк не трогает вовсе, он подменяет
+    файл отношения целиком и построчных триггеров не вызывает ни одного.
+    Замерено на голове 0016: `UPDATE` и `DELETE` по обеим таблицам отбиваются,
+    `TRUNCATE reachable_subset_member` и `TRUNCATE reachable_subset CASCADE` —
+    проходят молча, причём второй уносит вместе с родителем и весь состав.
+    После такой уборки под ТОЙ ЖЕ меткой оказывается другой состав: родительскую
+    строку никто не трогал, поэтому `label`, `probed_at`, `network`,
+    `probe_params` и `document_path` целы, — а `label` есть ключ, которым
+    метрика выбирает знаменатель. Закрыто операторными триггерами ревизии 0017.
+
+    Отказ обязан быть НЕ ПРОСТО отказом, а ТЕМ ЖЕ САМЫМ: один текст и один
+    `SQLSTATE` на все четыре триггера. Иначе вызывающему пришлось бы различать
+    два запрета там, где запрет один, — а разошлись бы они молча, второй копией
+    функции.
+    """
+    repo = ReachableSubsetRepository(session)
+    await repo.create(
+        label="этап-1",
+        probed_at=_PROBED_AT,
+        network=_NETWORK,
+        probe_params=_PROBE_PARAMS,
+        document_path=_DOCUMENT,
+        members=[(source, True, Outcome.ACCEPTED, "точка входа ответила 200")],
+    )
+
+    # Эталон отказа снимается ЗДЕСЬ ЖЕ, настоящими `UPDATE` и `DELETE`, а не
+    # вписан строкой рядом: сверка с копией текста разошлась бы с базой молча
+    # при первой же правке функции — ровно тем способом, против которого 0017
+    # и запрещает заводить вторую копию.
+    #
+    # Каждая попытка — в СВОЁМ savepoint: отказ отравляет транзакцию, а
+    # `session.rollback()` снёс бы вместе с ней и сам снимок, и следующая
+    # попытка работала бы по пустым таблицам, то есть проходила бы и при
+    # полностью снятых триггерах.
+    reference: set[tuple[str, str]] = set()
+    for operation in (
+        update(ReachableSubsetMember).values(reachable=False),
+        delete(ReachableSubsetMember),
+    ):
+        with pytest.raises(IntegrityError) as refusal:
+            async with session.begin_nested():
+                await session.execute(operation)
+        reference.add((str(refusal.value.orig), refusal.value.orig.sqlstate))
+    assert len(reference) == 1, "UPDATE и DELETE обязаны отбиваться ОДНИМ отказом"
+    expected = reference.pop()
+    # `23514` (check_violation) — он и переводится драйвером в `IntegrityError`;
+    # умолчание `P0001` дало бы базовый `DBAPIError`, неотличимый по типу от
+    # любой ошибки базы вообще (разбор в 0014).
+    assert expected[1] == "23514"
+
+    for statement, what in (
+        ("TRUNCATE reachable_subset_member", "состав снимка"),
+        # CASCADE, а не голый `TRUNCATE reachable_subset`: голый отбивается
+        # раньше триггера, внешним ключом со стороны состава, — то есть проверял
+        # бы не заморозку. CASCADE же именно проходил и уносил оба.
+        ("TRUNCATE reachable_subset CASCADE", "родитель, а каскадом и состав"),
+    ):
+        with pytest.raises(IntegrityError) as refusal:
+            async with session.begin_nested():
+                await session.execute(sa.text(statement))
+        assert (str(refusal.value.orig), refusal.value.orig.sqlstate) == expected, what
+
+    # ЕДИНСТВЕННОЕ МЕСТО СЦЕНЫ, ГДЕ СПРАШИВАЕТСЯ СХЕМА, А НЕ НАБЛЮДАЕТСЯ ОТКАЗ,
+    # и причина замерена, а не предположена: если завести триггер ТОЛЬКО на
+    # составе, обе попытки выше всё равно отбиваются и сцена остаётся зелёной
+    # целиком — `TRUNCATE reachable_subset CASCADE` дотягивается до состава, и
+    # отказ приходит от ЕГО триггера. То есть поведением пара неразличима, и
+    # отсутствующая защита родителя читалась бы как работающая. Ровно ту же
+    # ошибку 0016 нашла у `ON DELETE RESTRICT`: закрыто косвенно, чужим
+    # ограничением, и потому не полностью.
+    #
+    # Заодно спрашивается ФУНКЦИЯ: она обязана быть той же самой на всех
+    # триггерах. Вторая копия разошлась бы с первой молча, и отказ на `TRUNCATE`
+    # однажды перестал бы совпадать с отказом на `UPDATE` — а сверка выше
+    # проверяет совпадение только сегодняшнее.
+    guarded = (
+        (
+            await session.execute(
+                sa.text(
+                    "SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                    # 34 = BEFORE (2) | TRUNCATE (32): построчный триггер на
+                    # TRUNCATE PostgreSQL завести не даёт вовсе, а AFTER
+                    # отменял бы уже сделанное откатом вместо запрета.
+                    "WHERE NOT t.tgisinternal AND (t.tgtype & 34) = 34 "
+                    "AND t.tgfoid::regproc::text = 'reachable_subset_is_frozen' "
+                    "ORDER BY c.relname"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert list(guarded) == ["reachable_subset", "reachable_subset_member"]
+
+    # Снимок пережил все четыре попытки целиком — и состав, и метка с условиями
+    # замера: отказ, после которого что-то всё же стёрлось, отказом не является.
+    assert [m.source_id for m in await repo.members("этап-1")] == [source.id]
+    snapshot = await repo.get("этап-1")
+    assert snapshot is not None
+    assert (snapshot.label, snapshot.network) == ("этап-1", _NETWORK)
+
+
 async def test_an_empty_snapshot_cannot_be_deleted_either(session):
     """`RESTRICT` со стороны членов закрывает удаление снимка, У КОТОРОГО ЕСТЬ
     ЧЛЕНЫ, — то есть закрывает не всё. Снимок БЕЗ членов до миграции 0016

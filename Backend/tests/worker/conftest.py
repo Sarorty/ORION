@@ -86,6 +86,38 @@ _TRUNCATE = sa.text(
     "publication, decision, robots_txt RESTART IDENTITY CASCADE"
 )
 
+# ОБХОД ЗАМОРОЗКИ СНИМКА, НАЗВАННЫЙ ВСЛУХ.
+#
+# `CASCADE` выше уносит не только перечисленные таблицы: без него `TRUNCATE
+# sources` вообще отказывается работать («cannot truncate a table referenced in
+# a foreign key constraint»), а с ним каскад идёт по всем, кто ссылается на
+# `sources`. Замерено на голове миграций — двенадцать таблиц, и среди них
+# `reachable_subset_member`, состав замороженного снимка достижимого
+# подмножества.
+#
+# Снимок неизменяем схемой: `UPDATE` и `DELETE` по нему отбивает триггер
+# (ревизии 0014 и 0016). Значит эта уборка не могла чистить состав `DELETE`'ом
+# и чистила его каскадом от `TRUNCATE` — то есть держалась на том, что
+# построчные триггеры `TRUNCATE` не видят вовсе. Ревизия 0017 дыру закрыла:
+# ровно ею состав снимка стирался одним оператором без единой ошибки, а под
+# сохранной меткой — ключом, которым метрика выбирает знаменатель, —
+# вписывался другой состав.
+#
+# Пустое состояние перед каждым тестом этому пакету нужно по-настоящему (см.
+# пункт 2 докстринга модуля), поэтому обход остаётся; меняется то, что он
+# ПЕРЕСТАЁТ БЫТЬ МОЛЧАЛИВЫМ.
+#
+# ТОЛЬКО `reachable_subset_member`, БЕЗ РОДИТЕЛЯ: каскад идёт от таблицы к тем,
+# кто на неё ССЫЛАЕТСЯ, а `reachable_subset` на `sources` не ссылается и в
+# уборку не попадает — замерено тем же прогоном. Снимать защиту с таблицы,
+# которую уборка не трогает, значило бы расширить обход без причины.
+#
+# `USER`, А НЕ `ALL`: `ALL` снял бы заодно системные триггеры внешних ключей, и
+# уборка перестала бы спотыкаться о нарушенные связи — вот это было бы
+# настоящим ослаблением.
+_UNFREEZE_MEMBERS = sa.text("ALTER TABLE reachable_subset_member DISABLE TRIGGER USER")
+_REFREEZE_MEMBERS = sa.text("ALTER TABLE reachable_subset_member ENABLE TRIGGER USER")
+
 
 def _first_of_next_month(day: date) -> date:
     """Своя копия арифметики месяца — намеренно, а не импорт из `journal.py`:
@@ -152,8 +184,16 @@ async def database_url(worker_database: str) -> AsyncIterator[str]:
     пишут, закоммичено и само не исчезает."""
     engine = make_engine(worker_database)
     try:
+        # Три оператора в ОДНОЙ транзакции, и `ENABLE` без `try/finally`
+        # намеренно: `ALTER TABLE` в PostgreSQL транзакционен, поэтому упавшая
+        # уборка откатывает вместе с собой и снятие триггера — оставить базу
+        # без заморозки она не может, а `finally` возвращал бы триггер в уже
+        # отравленной транзакции и подменил бы причину отказа вторичной
+        # ошибкой.
         async with engine.begin() as connection:
+            await connection.execute(_UNFREEZE_MEMBERS)
             await connection.execute(_TRUNCATE)
+            await connection.execute(_REFREEZE_MEMBERS)
     finally:
         await engine.dispose()
     yield worker_database
@@ -559,6 +599,62 @@ class _HookedQueue:
         return result
 
 
+@dataclass
+class LeaseRenewalFaults:
+    """Программа сбоев продления аренды и счёт того, что случилось на самом деле.
+
+    Счёт нужен обеими половинами, иначе сцена вакуумна с той или другой
+    стороны: без `failed` она зелена и тогда, когда сбой не сработал вовсе (то
+    есть проверялся исправный путь), без `succeeded` — тогда, когда продление
+    после сбоя не случилось ни разу, а срок аренды в базе двинуло что-то
+    другое.
+    """
+
+    fail_first: int = 0
+    failed: int = 0
+    succeeded: int = 0
+
+
+class _RenewalFailingQueue:
+    """Очередь, у которой первые `faults.fail_first` продлений падают, а
+    следующие проходят.
+
+    Так падает ПЕРЕХОДЯЩИЙ сбой — обрыв соединения, таймаут пула, — а не
+    отказ базы навсегда: сцена о том, что после одной неудачи продление
+    продолжается. Поэтому подменяется ровно `extend_lease` и ровно на
+    названное число первых вызовов, а всё остальное делегируется настоящей
+    очереди: продлить после сбоя обязано по-настоящему, и проверяется это
+    строкой в базе, а не счётчиком.
+
+    Счётчик живёт в `faults`, а не в самом объекте, потому что переживать он
+    обязан смену сессии: `LeaseKeeper` строит очередь заново на каждый круг
+    продления, и поле объекта обнулялось бы вместе с ней. Тот же приём, что у
+    `_CountingQueue`.
+    """
+
+    def __init__(self, inner: PostgresTaskQueue, faults: LeaseRenewalFaults) -> None:
+        self._inner = inner
+        self._faults = faults
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def extend_lease(self, task_id: uuid.UUID, worker_id: str, lease: timedelta) -> bool:
+        if self._faults.failed < self._faults.fail_first:
+            self._faults.failed += 1
+            raise RuntimeError("симулированный обрыв соединения при продлении аренды")
+        renewed = await self._inner.extend_lease(task_id, worker_id, lease)
+        self._faults.succeeded += 1
+        return renewed
+
+
+@pytest.fixture
+def lease_renewal_faults() -> LeaseRenewalFaults:
+    """Пустая программа сбоев: пока сцена не попросит `fail_first_renewals`,
+    продление идёт настоящей очередью и счётчики остаются нулями."""
+    return LeaseRenewalFaults()
+
+
 # ---------------------------------------------------------------------------
 # Сам воркер.
 # ---------------------------------------------------------------------------
@@ -571,6 +667,7 @@ async def worker_factory(
     blob_store: FilesystemBlobStore,
     http_routes: dict[str, Any],  # noqa: F811 — фикстура из tests/pipeline/conftest.py
     config_snapshot_id: int,
+    lease_renewal_faults: LeaseRenewalFaults,
 ) -> AsyncIterator[Callable[..., Any]]:
     """Собирает воркера ровно так, как это делает прод-точка входа: свой
     движок, `make_sessionmaker` поверх него, фабрика очереди ОТ СЕССИИ, и
@@ -595,6 +692,7 @@ async def worker_factory(
         crash_after_first_claim: bool = False,
         idle_sleep_s: float | None = None,
         reap_interval_s: float | None = None,
+        fail_first_renewals: int = 0,
     ) -> Worker:
         settings = fast_settings
         if lease is not None:
@@ -649,11 +747,23 @@ async def worker_factory(
                 fired=fired,
             )
 
+        # Очередь ПРОДЛЕНИЯ — отдельная от очереди круга: сбой продления
+        # обязан бить только по продлению, иначе сцена мерила бы заодно и
+        # устойчивость круга, а это другое свойство и другой тест.
+        keeper_queue_factory: Callable[[AsyncSession], Any] = plain_queue_factory
+        if fail_first_renewals:
+            lease_renewal_faults.fail_first = fail_first_renewals
+
+            def renewal_queue_factory(session: AsyncSession) -> Any:
+                return _RenewalFailingQueue(plain_queue_factory(session), lease_renewal_faults)
+
+            keeper_queue_factory = renewal_queue_factory
+
         worker_id = make_worker_id(settings.worker_id_prefix)
         keeper = (
             LeaseKeeper(
                 session_factory,
-                plain_queue_factory,
+                keeper_queue_factory,
                 worker_id,
                 timedelta(seconds=settings.task_lease_s),
                 renew_every,

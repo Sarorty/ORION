@@ -169,6 +169,37 @@ async def attempts_at(
     await session.flush()
 
 
+async def attempts_without_an_address(
+    session: AsyncSession,
+    source: Source | None,
+    outcomes: Sequence[Outcome],
+) -> None:
+    """Решения стадии загрузки БЕЗ адреса — законная строка журнала, а не порча
+    данных: `Decision.url_normalized` объявлен nullable намеренно, и путь,
+    который такую строку пишет, в конвейере есть — отказ задачи, прерванной
+    исключением, пишется стадией САМОЙ ЗАДАЧИ (`pipeline._TASK_STAGES`, то есть
+    `FETCH` у страничной) и несёт `task.url_normalized`, а он тоже nullable.
+
+    Отдельный помощник, а не `url=None` у `attempts`: адрес там участвует и в
+    тексте причины, и в имени сцены, а здесь его нет по построению.
+    """
+    base = await _clock(session)
+    config_snapshot_id = await _snapshot(session)
+    for step, outcome in enumerate(outcomes):
+        session.add(
+            _decision(
+                decided_at=base + dt.timedelta(milliseconds=step),
+                stage=PipelineStage.FETCH,
+                outcome=outcome,
+                reason=f"решение #{step} стадии загрузки без адреса: {outcome.value}",
+                source=source,
+                url_normalized=None,
+                config_snapshot_id=config_snapshot_id,
+            )
+        )
+    await session.flush()
+
+
 async def same_instant_attempts(
     session: AsyncSession,
     source: Source | None,

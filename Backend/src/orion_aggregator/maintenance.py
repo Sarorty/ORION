@@ -189,6 +189,16 @@ class Maintenance:
         входит В ДЕЛО, а не следует за ним: обрыв соединения между работой и её
         фиксацией — тот же отказ дела, и в отчёт такое дело попасть не имеет
         права.
+
+        ОТМЕТКА ДРОССЕЛЯ СТАВИТСЯ ПОСЛЕ ДЕЛА И ТОЛЬКО ЗА СДЕЛАННОЕ. Раньше она
+        стояла перед вызовом и при отказе не откатывалась, то есть дело, которое
+        НЕ отработало, повторялось не следующим кругом, а через полный свой
+        интервал: 60 с у партиций журнала, 30 с у сторожа аренды и планировщика,
+        час у ретенции. Цена названа не в общем виде: партиции текущего месяца
+        нет, такт падает переходящей ошибкой — и следующие ~60 секунд КАЖДАЯ
+        запись в журнал падает `IntegrityError`, а журналирует каждая стадия
+        конвейера. Дроссель заведён против лишней РАБОТЫ, а несделанная работа
+        лишней не бывает.
         """
         now = self._monotonic()
         ensured_for: date | None = None
@@ -198,21 +208,34 @@ class Maintenance:
         scheduled = 0
 
         if force or self._is_due(self._partitions_at, now, self.settings.maintenance_interval_s):
-            self._partitions_at = now
-            ensured_for = await self._in_own_transaction(
+            ensured_for, done = await self._in_own_transaction(
                 "партиции журнала", self._ensure_partitions, None
             )
+            if done:
+                self._partitions_at = now
         if force or self._is_due(self._reap_at, now, self.settings.reap_interval_s):
-            self._reap_at = now
-            requeued, dead = await self._in_own_transaction("сторож аренды", self._reap, (0, 0))
+            (requeued, dead), done = await self._in_own_transaction(
+                "сторож аренды", self._reap, (0, 0)
+            )
+            if done:
+                self._reap_at = now
         if self._scheduler is not None and (
             force or self._is_due(self._scheduler_at, now, self.settings.scheduler_interval_s)
         ):
-            self._scheduler_at = now
-            scheduled = await self._in_own_transaction("планировщик обхода", self._schedule, 0)
+            scheduled, done = await self._in_own_transaction(
+                "планировщик обхода", self._schedule, 0
+            )
+            if done:
+                self._scheduler_at = now
         if force or self._is_due(self._retention_at, now, self.settings.retention_interval_s):
-            self._retention_at = now
-            dropped = await self._in_own_transaction("ретенция журнала", self._retention, ())
+            # Аннотация обязательна: голый `()` выводится как `tuple[()]` и не
+            # сходится с `tuple[str, ...]`, который возвращает само дело.
+            nothing_dropped: tuple[str, ...] = ()
+            dropped, done = await self._in_own_transaction(
+                "ретенция журнала", self._retention, nothing_dropped
+            )
+            if done:
+                self._retention_at = now
 
         return MaintenanceReport(
             partitions_ensured_for=ensured_for,
@@ -227,13 +250,21 @@ class Maintenance:
         name: str,
         deed: Callable[[AsyncSession], Awaitable[_Done]],
         if_it_failed: _Done,
-    ) -> _Done:
+    ) -> tuple[_Done, bool]:
         """Одно дело такта: своя сессия, свой коммит ВНУТРИ перехвата, и
         `if_it_failed` в отчёт, если что-то из этого не удалось.
 
         Значение возвращается только после успешного коммита — отчёт
         обслуживания не имеет права назвать работу, которой в базе нет: по
         нему судят, обеспечены ли партиции и сколько задач вернулось в очередь.
+
+        ОТВЕТОВ ДВА, И ВТОРОЙ НЕ ВЫВОДИТСЯ ИЗ ПЕРВОГО: по значению отличить
+        отказ от успеха нельзя ни у одного из четырёх дел. `None` у партиций
+        значит «обе на месте, делать было нечего», `(0, 0)` у сторожа аренды —
+        «протухших не было», `()` у ретенции — «отцеплять нечего»; ровно эти же
+        значения стоят в `if_it_failed`. Поэтому «дело отработало» —
+        ОТДЕЛЬНЫЙ флаг, и по нему двигается дроссель (см. `run_due`), а не по
+        догадке о содержимом отчёта.
         """
         async with self._session_factory() as session:
             try:
@@ -242,8 +273,8 @@ class Maintenance:
             except Exception:  # обслуживание не роняет обработку — см. докстринг run_due
                 logger.exception("обслуживание: %s — дело не отработало", name)
                 await session.rollback()
-                return if_it_failed
-            return done
+                return if_it_failed, False
+            return done, True
 
     @staticmethod
     def _is_due(last_at: float | None, now: float, interval_s: float) -> bool:
