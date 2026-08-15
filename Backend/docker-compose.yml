@@ -1,3 +1,18 @@
+# ПУБЛИКАЦИЯ ПОРТОВ ПРИВЯЗАНА К ПЕТЛЕ (`127.0.0.1:`), И ЭТО НЕ УКРАШЕНИЕ.
+# Запись без адреса (`"55432:5432"`) означает для docker `0.0.0.0`: три базы
+# слушали ВСЕ интерфейсы машины с парой orion/orion, то есть любой сосед по
+# сети — кафе, коворкинг, гостевой wifi — открывал их psql'ем. Настоящих
+# секретов в них нет, но среди трёх есть корпус приёмочного прогона
+# (`postgres-acceptance`, том переживает прогон намеренно), а это данные, по
+# которым считаются публикуемые числа этапа: чужая правка в них не выглядит как
+# взлом, она выглядит как результат.
+#
+# ЧЕГО ПРИВЯЗКА НЕ ЛОМАЕТ, названо здесь, потому что проверялось прогоном:
+# контейнер-к-контейнеру ходит по ИМЕНИ СЕРВИСА внутри сети compose
+# (`postgres-test:5432`), опубликованного порта не касаясь вовсе, — сюита,
+# `docker exec` и приёмочный прогон работают ровно как работали. Ломается
+# только подключение с ЧУЖОЙ машины, ради чего правка и сделана; подключение с
+# самого хоста (`localhost:55432` из IDE и `psql`) остаётся.
 services:
   postgres:
     image: postgres:17
@@ -5,7 +20,7 @@ services:
       POSTGRES_USER: orion
       POSTGRES_PASSWORD: orion
       POSTGRES_DB: orion
-    ports: ["55432:5432"]
+    ports: ["127.0.0.1:55432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U orion"]
@@ -17,7 +32,7 @@ services:
       POSTGRES_USER: orion
       POSTGRES_PASSWORD: orion
       POSTGRES_DB: orion_test
-    ports: ["55433:5432"]
+    ports: ["127.0.0.1:55433:5432"]
     tmpfs: ["/var/lib/postgresql/data"]
     # Потолок подключений поднят с умолчания в 100, и это не запас «на всякий
     # случай», а измерение: тест гонки захвата поднимает 16 воркеров со своими
@@ -44,7 +59,7 @@ services:
       POSTGRES_USER: orion
       POSTGRES_PASSWORD: orion
       POSTGRES_DB: orion_acceptance
-    ports: ["55434:5432"]
+    ports: ["127.0.0.1:55434:5432"]
     volumes: ["pgdata_acceptance:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U orion"]

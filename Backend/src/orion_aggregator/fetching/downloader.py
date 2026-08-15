@@ -38,16 +38,18 @@ brief, §Context):
    него 301 доходит сюда как обычный не-2xx и становится
    `source_unreachable`. Отсюда `fetching.client.make_http_client`.
 
-Поток ответа проверяется через `response.aiter_bytes()` с ручным подсчётом
-байт и прерыванием ПОСРЕДИ потока, как только накопленный размер превышает
+Поток ответа читается `read_body_with_cap` — с ручным подсчётом байт и
+прерыванием ПОСРЕДИ потока, как только накопленный размер превышает
 `settings.max_response_bytes`, — `await response.aread()` здесь нигде не
 вызывается: это свело бы на нет весь смысл потокового потолка, сначала
-буферизовав ответ целиком.
+буферизовав ответ целиком. Потолок держится и на СЖАТОМ ответе; почему для
+этого пришлось отобрать распаковку у `httpx`, разобрано у самой функции.
 """
 
 from __future__ import annotations
 
 import time
+import zlib
 from dataclasses import dataclass
 
 import httpx
@@ -177,6 +179,157 @@ def _no_response_result(outcome: Outcome, url: str, elapsed_ms: int) -> FetchRes
     )
 
 
+ACCEPT_ENCODING = "gzip, deflate"
+"""ЧТО МЫ СОГЛАСНЫ ПРИНЯТЬ СЖАТЫМ — объявляется НАМИ, а не берётся у `httpx`.
+
+Ровно тот набор, который `httpx` 0.28.1 объявляет сам (замерено:
+`httpx.Client().headers["accept-encoding"] == "gzip, deflate"`), поэтому ни
+трафик, ни то, как нас видит чужой сервер, эта строка не меняет. Она нужна
+затем, чтобы объявленное и распаковываемое (`_INFLATED`) стояли рядом и не
+разошлись молча: набор `httpx` собирается из УСТАНОВЛЕННЫХ пакетов
+(`brotli`, `zstandard` расширяют его сами по факту установки), то есть
+поставленная кем-то зависимость иначе тихо добавила бы в заголовок кодировку,
+которой у нас нет распаковщика.
+"""
+
+_INFLATED: dict[str, int] = {"gzip": zlib.MAX_WBITS | 16, "deflate": zlib.MAX_WBITS}
+"""Транспортные кодировки, которые мы распаковываем САМИ, и окно zlib к каждой."""
+
+
+class _Inflater:
+    """Распаковщик одной транспортной кодировки С ПОТОЛКОМ НА ВЫХОДЕ.
+
+    Весь смысл — во втором аргументе `zlib.decompressobj().decompress`:
+    `max_length` обрывает распаковку по РАЗЖАТОМУ размеру, а нераспакованный
+    остаток входа остаётся в `unconsumed_tail`, то есть занимает не больше
+    сетевого куска. Декодер `httpx` этого аргумента не передаёт (замерено на
+    0.28.1: `GZipDecoder.decode` вызывает `decompress(data)` без потолка), и
+    именно поэтому потолок тела у нас не держался.
+    """
+
+    __slots__ = ("_object", "_untried_raw_deflate", "tail")
+
+    def __init__(self, coding: str) -> None:
+        self._object = zlib.decompressobj(_INFLATED[coding])
+        # «deflate» в дикой природе бывает и без zlib-обёртки; запасной разбор
+        # — тот же, что у `httpx.DeflateDecoder`, и по той же причине.
+        self._untried_raw_deflate = coding == "deflate"
+        self.tail = b""
+
+    def feed(self, data: bytes, room: int) -> bytes:
+        """Разжать очередной вход, отдав НЕ БОЛЬШЕ `room` байт.
+
+        Остаток входа — в `tail`; вызывающий обязан скормить его обратно, пока
+        тот непуст либо пока не кончилось место.
+        """
+        try:
+            out = self._object.decompress(data, room)
+        except zlib.error as error:
+            if self._untried_raw_deflate:
+                self._object = zlib.decompressobj(-zlib.MAX_WBITS)
+                self._untried_raw_deflate = False
+                return self.feed(data, room)
+            # Тем же исключением, что бросил бы `httpx`: оно подкласс
+            # `httpx.RequestError`, а на него у обоих вызывающих уже есть
+            # названный отказ. Свой тип исключения завёл бы второй, никем не
+            # пойманный путь наружу.
+            raise httpx.DecodingError(str(error)) from error
+        self._untried_raw_deflate = False
+        self.tail = self._object.unconsumed_tail
+        return out
+
+
+def _codings(headers: httpx.Headers) -> list[str]:
+    """Транспортные кодировки ответа, `identity` не считается кодировкой.
+
+    Разбор тот же, что у `httpx._models.Response._decoder`: список по запятым,
+    регистр не важен.
+    """
+    declared = headers.get_list("content-encoding", split_commas=True)
+    return [value for value in (item.strip().lower() for item in declared) if value != "identity"]
+
+
+async def read_body_with_cap(response: httpx.Response, cap: int) -> tuple[bytearray, bool]:
+    """Прочитать тело потоком, не дав ему занять больше потолка. Второе
+    значение — «потолок превышен».
+
+    ПОЧЕМУ РАСПАКОВКА ОТОБРАНА У `httpx`. `response.aiter_bytes()` отдаёт уже
+    разжатые куски: каждый СЕТЕВОЙ кусок распаковывается ЦЕЛИКОМ до того, как
+    наш счётчик сравнится с потолком, и прервать поток можно только после.
+    Замерено на настоящем сокете (`httpx` 0.28.1, Python 3.13, тело из нулей,
+    коэффициент 1028,8): сетевой кусок — 65 536 Б, первый же разжатый кусок из
+    него — 67 300 592 Б, то есть 64,2 МиБ при потолке в 10 МиБ. Пик
+    `tracemalloc` на этом ответе — 142,3 МиБ у загрузчика (потолок 10 МиБ) и
+    193,8 МиБ у ворот `robots.txt` (потолок 512 КиБ, у ворот к разжатому куску
+    добавляется копия в `bytes(body)`); RSS процесса рос на 136 и 201 МиБ. Под
+    `mem_limit: 2g` приёмочного контейнера это несколько ответов до OOM всего
+    процесса.
+
+    ТРИ ВЕТКИ, И ГРАНИЦА МЕЖДУ НИМИ — ЗАЯВЛЕННАЯ КОДИРОВКА, А НЕ ВКУС.
+
+    1. Кодировки нет вовсе (или она `identity`) — читаем `aiter_bytes()`,
+       буква в букву как раньше: распаковывать нечего, декодер `httpx` на этом
+       пути пустой, а `body_size` продолжает считать ПРОЧИТАННЫЕ куски
+       целиком, как обещает его докстринг. Эта же ветка — единственная, по
+       которой ходит `httpx.MockTransport` с телом-байтами: у такого ответа
+       поток уже вычитан конструктором, и `aiter_raw()` на нём бросает
+       `StreamConsumed`.
+    2. Ровно одна кодировка, и она наша (`_INFLATED`) — берём СЫРЫЕ куски
+       (`aiter_raw()`) и разжимаем сами с потолком. Пик после этого — потолок
+       плюс один сетевой кусок, и он не зависит от коэффициента сжатия.
+    3. Всё остальное — кодировка, которой мы не знаем, либо ЦЕПОЧКА кодировок:
+       сырые куски отдаются как есть, без распаковки. Для незнакомой
+       кодировки это ровно сегодняшнее поведение (`httpx` неизвестные
+       кодировки молча пропускает мимо декодера, `SUPPORTED_DECODERS[value]`
+       под `except KeyError: continue`). Для цепочки — расхождение, и оно
+       названо: `httpx` её разжал бы, мы нет, и тело уйдёт в приёмку
+       нераспакованным, то есть будет отвергнуто. Цена принята сознательно:
+       двойное транспортное сжатие в дикой природе не встречается, а
+       распаковщик о двух ступенях — вторая поверхность, на которой потолок
+       пришлось бы доказывать заново.
+
+    `flush()` у распаковщика НЕ вызывается, и это не забывчивость: у него нет
+    потолка на выход вовсе (`Decompress.flush(length)` — начальный размер
+    буфера, а не предел), то есть он вернул бы ровно ту дыру, которую эта
+    функция закрывает. Терять на этом нечего: весь разжатый выход рождается из
+    входа, а вход мы скармливаем до пустого `tail`.
+    """
+    codings = _codings(response.headers)
+    inflater = _Inflater(codings[0]) if len(codings) == 1 and codings[0] in _INFLATED else None
+    stream = response.aiter_bytes() if not codings else response.aiter_raw()
+
+    body = bytearray()
+    exceeded = False
+    async for chunk in stream:
+        if inflater is None:
+            body.extend(chunk)
+        else:
+            data = chunk
+            while True:
+                room = cap + 1 - len(body)
+                if room <= 0:
+                    break
+                out = inflater.feed(data, room)
+                data = inflater.tail
+                if not out:
+                    # Пустой выход означает, что потолок `room` НЕ был достигнут,
+                    # то есть вход разобран целиком (`unconsumed_tail` zlib
+                    # непуст ровно тогда, когда выход упёрся в потолок, а тогда
+                    # `out` длиной в `room` и непуст). Условие выхода написано
+                    # по `out`, а не по `data`: цикл, крутящийся, пока непуст
+                    # вход, обязан иметь доказательство продвижения, и
+                    # доказательство здесь — именно непустой выход.
+                    break
+                body.extend(out)
+        if len(body) > cap:
+            # Прерываем ПОСРЕДИ потока — до чтения оставшегося тела ответа.
+            # `async with` у вызывающего закроет поток при выходе из блока,
+            # довычитывать его не нужно.
+            exceeded = True
+            break
+    return body, exceeded
+
+
 class Downloader:
     """Скачивает один адрес: обычный GET, потоковая проверка потолка
     размера, приёмка содержимого через `classify.classify_body`."""
@@ -207,22 +360,24 @@ class Downloader:
         нельзя: у предшественника он стоял в заголовках, то есть кэш
         отключался НАМЕРЕННО, и ценой были 10 635 ответов «такая статья уже
         есть» против 405 новых. Сторож — `test_cache_control_max_age_zero_is_never_sent`.
+
+        `Accept-Encoding` ставится явно и совпадает с тем, что `httpx` объявил
+        бы сам, — то есть сжатие мы по-прежнему принимаем и обычным клиентом
+        быть не перестаём. Зачем тогда ставить, разобрано у `ACCEPT_ENCODING`;
+        как при этом держится потолок — у `read_body_with_cap`.
         """
         started = time.monotonic()
         requested = normalize_url(url)
-        headers = {"User-Agent": self._settings.user_agent, **_conditional_headers(validators)}
+        headers = {
+            "User-Agent": self._settings.user_agent,
+            "Accept-Encoding": ACCEPT_ENCODING,
+            **_conditional_headers(validators),
+        }
         try:
             async with self._client.stream("GET", url, headers=headers) as response:
-                body = bytearray()
-                exceeded = False
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > self._settings.max_response_bytes:
-                        # Прерываем ПОСРЕДИ потока — до чтения оставшегося
-                        # тела ответа. `async with` ниже закроет поток при
-                        # выходе из блока, довычитывать его не нужно.
-                        exceeded = True
-                        break
+                body, exceeded = await read_body_with_cap(
+                    response, self._settings.max_response_bytes
+                )
                 elapsed_ms = _elapsed_ms(started)
                 final_url = str(response.url)
                 response_headers = dict(response.headers)

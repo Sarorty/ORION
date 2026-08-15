@@ -120,6 +120,20 @@ t`, что делает бесполезность дубля ещё нагля�
                                                 cannot affect row a second time»
     с DISTINCT,   тот же источник            -> ок, две строки
 
+ДО РЕВИЗИИ ЭТАПА 1 ВТОРАЯ СТРОКА ЭТОЙ ТАБЛИЧКИ БЫЛА НЕВЕРНА для того DISTINCT,
+который здесь на самом деле стоял. Замер выше делался на источнике без
+волатильных выражений, а в самом операторе рядом с хостом стоит
+`clock_timestamp()`: `SELECT DISTINCT` сравнивает КОРТЕЖ, волатильное выражение
+считается ПОСТРОЧНО до дедупликации, две строки одного хоста расходятся на
+микросекунду и обе доезжают до `ON CONFLICT`. То есть страховка не работала
+ровно в том случае, ради которого заведена. Проверено на живом PG 17: `SELECT
+DISTINCT host, clock_timestamp() FROM (VALUES ('a'),('a'),('b'))` — ТРИ строки.
+Починен механизм, а не утверждение о нём: в операторе теперь `DISTINCT ON
+(host)`, который сравнивает только хост, и он же даёт `ORDER BY host`
+обязательный, а не декоративный. Сторож — `tests/queue/test_postgres_queue.py::
+test_the_gate_upsert_survives_two_rows_of_the_same_host`, и он берёт SQL из
+самого `_CLAIM_SQL`, а не из своей копии.
+
 То есть DISTINCT здесь — не оптимизация, а СТРАХОВКА инварианта, который
 объявлен в другом месте запроса и в любой момент может там измениться:
 «одна задача на хост за claim()» (Р5) — свойство политики выдачи, а не
@@ -433,8 +447,20 @@ _CLAIM_SQL = sa.text(
         -- выдаёт лишнюю строку, а падает целиком (CardinalityViolationError).
         -- ORDER BY host — тотальный порядок блокировок против дедлока
         -- (Р-host_gate-deadlock), он держится на том же DISTINCT.
+        --
+        -- ИМЕННО `DISTINCT ON (host)`, А НЕ `SELECT DISTINCT`: второй сравнивает
+        -- КОРТЕЖ целиком, а `clock_timestamp()` в кортеже волатилен и считается
+        -- ПОСТРОЧНО до дедупликации. Две строки одного хоста расходились по
+        -- второму полю на микросекунду и обе доезжали до `ON CONFLICT DO
+        -- UPDATE` — то есть страховка, ради которой здесь стоит DISTINCT, не
+        -- срабатывала ровно в том единственном случае, ради которого она
+        -- заведена. Замер на живом PG 17: `SELECT DISTINCT host,
+        -- clock_timestamp() FROM (VALUES ('a'),('a'),('b'))` даёт ТРИ строки,
+        -- `SELECT DISTINCT ON (host) …` — две. Сторож —
+        -- `test_the_gate_upsert_survives_two_rows_of_the_same_host`.
         INSERT INTO host_gate (host, next_allowed_at, min_interval_ms)
-        SELECT DISTINCT host, clock_timestamp() + (:default_interval_ms * interval '1 millisecond'),
+        SELECT DISTINCT ON (host)
+               host, clock_timestamp() + (:default_interval_ms * interval '1 millisecond'),
                :default_interval_ms
         FROM updated
         WHERE host IS NOT NULL

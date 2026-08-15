@@ -199,6 +199,13 @@ _SKIP_JOURNAL_OUTCOME: Mapping[SkipReason, Outcome | None] = MappingProxyType(
         # случай, когда правила источника перестали нам подходить и разбираться
         # с ним человеку.
         SkipReason.OVER_URL_CAP: Outcome.SOURCE_RULES_FAILED,
+        # Узел не является записью карты — документ разошёлся с протоколом, по
+        # которому мы его читаем, и это ровно тот случай, когда «правила
+        # источника нам больше не подходят». Исход НАЗВАННЫЙ по той же причине,
+        # что у потолка адресов: `unknown_failure` на его месте означал бы, что
+        # доля обобщённых исходов растёт от чужого нарушения формата, которое мы
+        # назвать умеем.
+        SkipReason.NOT_AN_ENTRY: Outcome.SOURCE_RULES_FAILED,
     }
 )
 """Чем журналируется каждая причина пропуска — и `None` там, где не
@@ -213,6 +220,7 @@ _SKIP_REASON_LABELS: Mapping[SkipReason, str] = MappingProxyType(
         SkipReason.NO_DATE: "даты нет",
         SkipReason.DATE_NOT_PARSED: "дата не разобралась",
         SkipReason.OVER_URL_CAP: "адрес не взят из-за потолка",
+        SkipReason.NOT_AN_ENTRY: "узел не является записью карты",
     }
 )
 """Причины пропуска ЧЕЛОВЕЧЕСКИМИ словами — только для текста причины в
@@ -882,7 +890,14 @@ class Pipeline:
         health = SourceHealth(session, self._settings)
         crawl_id = _task_crawl_id(task)
         if crawl_id is None or source is None:
-            await health.after_task(source_id=task.source_id, outcome=run.outcome)
+            # `penalizes_schedule=True`: наблюдения нет, а задача — всё та же
+            # задача ТОЧКИ ВХОДА, и её исход про источник целиком. Отсутствие
+            # `crawl_id` или строки источника лишает нас записи наблюдения, а не
+            # права отодвинуть срок: молчащая точка входа — ровно тот случай,
+            # ради которого штраф существует.
+            await health.after_task(
+                source_id=task.source_id, outcome=run.outcome, penalizes_schedule=True
+            )
             return
         result = run.result
         blob = result.blob if result is not None else None
@@ -1840,8 +1855,13 @@ class Pipeline:
             # Здоровье пишется и здесь: Р6 требует его по исходу КАЖДОЙ задачи,
             # а `robots_disallowed` в таблице влияния помечен «источник не
             # отвечал» (мы туда не ходили) и растит счётчик неудач.
+            # `penalizes_schedule=False`: запрет на ОДИН раздел ничего не говорит
+            # о доступности точки входа, и отодвигать из-за него обход значило бы
+            # наказывать источник за нашу собственную вежливость.
             await SourceHealth(session, self._settings).after_task(
-                source_id=task.source_id, outcome=Outcome.ROBOTS_DISALLOWED
+                source_id=task.source_id,
+                outcome=Outcome.ROBOTS_DISALLOWED,
+                penalizes_schedule=False,
             )
             return _TaskOutcome(Outcome.ROBOTS_DISALLOWED, _robots_refusal_reason(verdict))
 
@@ -1886,8 +1906,16 @@ class Pipeline:
         # прямо: `consecutive_failures` растёт и от страничных задач, а
         # `failure_ratio` их не видит вовсе — два числа про разное (разбор в
         # докстринге `health`).
+        #
+        # А ВОТ РАСПИСАНИЕ СТРАНИЧНАЯ ЗАДАЧА НЕ ДВИГАЕТ (`penalizes_schedule=
+        # False`), и это не смягчение штрафа, а его адресация. Показатель степени
+        # берётся из счётчика, который растёт здесь: пока страницы имели право
+        # штрафовать, четырёх подряд идущих 404 хватало, чтобы отложить обход
+        # ЖИВОЙ ленты на потолок в семь суток, и успех этого не снимал —
+        # `GREATEST` умеет только отодвигать. По корпусу так запарковано шесть
+        # источников, двое из которых дают 55,4% знаменателя приёмочной метрики.
         await SourceHealth(session, self._settings).after_task(
-            source_id=task.source_id, outcome=result.outcome
+            source_id=task.source_id, outcome=result.outcome, penalizes_schedule=False
         )
 
         await journal.record(
@@ -2474,12 +2502,23 @@ def _response_facts(result: FetchResult, *, requested: str) -> str:
     поэтому НЕТ: оно уже стоит в соседней колонке `task.last_outcome`, и
     повторить его значило бы занять всю строку тем, что и так известно, — ровно
     то, чем бесполезна journal-формулировка «страница не принят(а), исход:
-    unknown_failure». По приёмочному прогону этапа 1 проверено, что разделяет
-    на самом деле: семь мёртвых задач Check Point — «HTTP 202, тело 0 байт,
-    защита x-amzn-waf-action: challenge», 120 мёртвых SecurityLab.ru —
-    «HTTP 401», четыре мёртвых редиректа — конечный адрес на ЧУЖОМ сайте
-    (`secureworks.com/feed` -> `sophos.com/en-us`), которого в строке очереди
-    не было видно вовсе.
+    unknown_failure». По ПЕРВОМУ прогону этапа 1 (до починок, 4495 задач, 132
+    мёртвых) проверено, что разделяет на самом деле: семь мёртвых задач Check
+    Point — «HTTP 202, тело 0 байт, защита x-amzn-waf-action: challenge», 120
+    мёртвых SecurityLab.ru — «HTTP 401», четыре мёртвых редиректа — конечный
+    адрес на ЧУЖОМ сайте (`secureworks.com/feed` -> `sophos.com/en-us`),
+    которого в строке очереди не было видно вовсе.
+
+    ЗДЕСЬ БЫЛ НАЗВАН КОРПУС, И НАЗВАН НЕВЕРНО: стояло «по приёмочному прогону
+    этапа 1», то есть подпись отсылала ко ВТОРОМУ прогону, а числа под ней все
+    от первого. Названо это прямо, потому что неверная подпись под настоящим
+    замером хуже отсутствующей: пересчитать по указанному корпусу и получить
+    другое — повод объявить замер выдуманным. Во ВТОРОМ (приёмочном) прогоне те
+    же величины: 4497 задач, 143 мёртвых, мёртвых Check Point **8**, и лежат они
+    уже под исходом `bot_protection`, а не `unknown_failure` — тот самый
+    результат починки, ради которого прогон и повторяли; SecurityLab.ru — те же
+    120, мёртвых редиректов — те же четыре. Разделяющая сила строки от этого не
+    меняется, меняется только корпус, по которому её проверяли.
 
     ИМЯ ЗАГОЛОВКА ЗАЩИТЫ спрашивается у той же таблицы, по которой выносится
     сам вердикт (`classify.bot_protection_header`), а не по второму списку
@@ -2493,9 +2532,9 @@ def _response_facts(result: FetchResult, *, requested: str) -> str:
 
     КОНЕЧНЫЙ АДРЕС ПОЯВЛЯЕТСЯ ТОЛЬКО ТОГДА, КОГДА ОН ДРУГОЙ, и «другой»
     считается по НОРМАЛИЗОВАННЫМ формам, а не по строкам. Основание пересчитано
-    по базе прогона целиком (4495 задач, `requested` — то же выражение, что и
-    здесь: `payload.url_raw` у страниц, `payload.entry_point_url` у обходов), и
-    оно скромнее, чем хочется:
+    по базе ПЕРВОГО прогона целиком (4495 задач; в приёмочном их 4497 —
+    `requested` то же выражение, что и здесь: `payload.url_raw` у страниц,
+    `payload.entry_point_url` у обходов), и оно скромнее, чем хочется:
 
     * 4334 пары `requested`/`final_url` совпадают ПОБАЙТНО — сравнивать нечего
       ни тем способом, ни другим. Сюда попадают и все семь мёртвых задач Check

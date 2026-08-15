@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -884,3 +885,42 @@ async def test_the_decompression_cap_of_the_pipeline_reaches_the_collector(
     decisions = await _decisions_at_stage(session, PipelineStage.COLLECT)
     assert decisions[-1].outcome == Outcome.RESPONSE_TOO_LARGE
     assert await _tasks_of_kind(session, TaskKind.FETCH_PAGE) == []
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        # Ни одного адреса у КАЖДОЙ карты сайта при полностью исправном разборе.
+        ("sitemap_max_urls", 0),
+        ("sitemap_max_urls", -1),
+        # Отрицательная глубина отвергает даже саму карту (`depth > cap` истинно
+        # уже на нулевом уровне): источник типа «карта сайта» выключается весь.
+        ("sitemap_max_depth", -1),
+        # Нулевой потолок распаковки — `response_too_large` на любом `.xml.gz`,
+        # то есть тот же выключенный источник, только другой причиной.
+        ("max_decompressed_bytes", 0),
+        ("max_decompressed_bytes", -1),
+    ],
+)
+async def test_the_sitemap_settings_refuse_the_values_that_switch_the_mechanism_off(
+    setting: str, value: int
+) -> None:
+    """Отказ на старте вместо молча снятой защиты — то же правило и тот же
+    приём, что у настроек здоровья (`tests/health/test_source_health.py::
+    test_the_health_settings_refuse_the_values_that_switch_the_mechanism_off`) и
+    у горизонта хранения журнала.
+
+    ТРИ ОГРАНИЧЕНИЯ `Settings` СНИМАЛИСЬ БЕССЛЕДНО, тогда как четыре соседних
+    роняли именные тесты. Все три читаются из окружения (`ORION_SITEMAP_MAX_URLS`
+    и соседи), то есть достижимы опечаткой, и все три при вырожденном значении
+    не ломают ничего видимого: воркер стартует, обход идёт, журнал пишется — и
+    каждый источник с картой сайта отдаёт ноль адресов. Цена названа прямо:
+    `ORION_SITEMAP_MAX_URLS=0` в окружении стенда — это ноль страниц у КАЖДОГО
+    такого источника без единой жалобы, то есть потеря знаменателя приёмочной
+    метрики при зелёном здоровье.
+
+    Потолки проверяются на границе, а не на заведомой дичи: `0` и `-1` — ровно
+    то, что даёт опечатка, а не выдуманное значение.
+    """
+    with pytest.raises(ValidationError):
+        Settings(**{setting: value})

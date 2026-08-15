@@ -1427,6 +1427,75 @@ async def test_the_urgent_task_wins_the_last_place_in_the_batch(session, source)
     assert [c.id for c in claimed] == [urgent_id]
 
 
+async def test_the_batch_is_handed_to_the_worker_in_priority_order(session, source):
+    """ТРЕТЬЯ сортировка того же оператора — финальная, та, в которой пачка
+    ВЫДАЁТСЯ, — и до этой сцены её не сторожил никто.
+
+    Обе внутренние сортировки `_CLAIM_SQL` сторожатся именными сценами выше
+    (`candidates` — представитель хоста, `locked` — последнее место в пачке), а
+    финальный `ORDER BY priority DESC, run_after ASC` над `updated` можно было
+    перевернуть целиком при зелёной сюите: все прежние сцены берут пачку из
+    ОДНОЙ задачи либо сравнивают множества, а не последовательности.
+
+    Цена перестановки — не потеря, а задержка, и она реальна: воркер идёт по
+    пачке по порядку, между соседними задачами одного хоста стоят ворота
+    вежливости, и срочная задача, уехавшая в конец круга, ждёт по интервалу
+    ворот на каждую задачу перед собой. Ровно та же цена, что названа у
+    сортировки внутри хоста, только умноженная на длину пачки.
+
+    ТРИ ЗАДАЧИ, А НЕ ДВЕ, и это нужно: пара сторожит только первый ключ, а
+    второй (`run_after ASC`) на ней вырожден. Хосты у всех разные — иначе
+    `DISTINCT ON (host)` оставил бы от пачки одну задачу и сравнивать было бы
+    нечего.
+    """
+    q = PostgresTaskQueue(session)
+    now = datetime.now(UTC)
+    urgent_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://batch-urgent.example/x",
+            host="batch-urgent.example",
+            payload={},
+            priority=10,
+            run_after=now - timedelta(minutes=1),
+        )
+    )
+    # Те же обычные приоритеты, разные сроки: порядок между ними задаёт ВТОРОЙ
+    # ключ, и он единственный, кто их различает.
+    waiting_longer_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://batch-old.example/x",
+            host="batch-old.example",
+            payload={},
+            priority=0,
+            run_after=now - timedelta(hours=2),
+        )
+    )
+    just_ready_id = await q.enqueue(
+        TaskSpec(
+            kind=TaskKind.FETCH_PAGE,
+            source_id=source.id,
+            url_normalized="https://batch-fresh.example/x",
+            host="batch-fresh.example",
+            payload={},
+            priority=0,
+            run_after=now - timedelta(minutes=1),
+        )
+    )
+
+    claimed = (
+        await q.claim("w1", [TaskKind.FETCH_PAGE], limit=3, lease=timedelta(seconds=60))
+    ).tasks
+
+    assert [c.id for c in claimed] == [urgent_id, waiting_longer_id, just_ready_id], (
+        "пачка выдана не в порядке `priority DESC, run_after ASC`: воркер идёт по ней "
+        "подряд, и перестановка стоит интервала ворот хоста на каждую задачу впереди"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Аренда: кто её ставит, кто снимает и кого имеет право трогать reap_expired.
 # ---------------------------------------------------------------------------
@@ -2781,3 +2850,67 @@ async def test_a_claimed_task_carries_the_raw_address_from_its_own_column(sessio
         "захваченная задача несёт не тот исходный адрес: путь `fail()` запишет в журнал "
         f"{claimed[0].url_raw!r} вместо {from_the_column!r}"
     )
+
+
+def _gate_upsert_over(hosts: list[str]) -> sa.TextClause:
+    """Оператор `gate_upsert` ИЗ САМОГО `_CLAIM_SQL`, поставленный над
+    названными хостами вместо CTE `updated`.
+
+    Копии SQL здесь нет намеренно: страховка проверяется на том тексте, который
+    исполняет прод, — своя копия зеленела бы и после того, как в боевом
+    операторе `DISTINCT ON (host)` заменят обратно на `SELECT DISTINCT`, то
+    есть сторожила бы саму себя.
+
+    Подменяется ровно источник строк (`FROM updated`), потому что заставить
+    настоящий `claim()` выдать две задачи одного хоста нельзя, не сломав Р5
+    (`DISTINCT ON (t.host)` в CTE `candidates`), — а страховка нужна именно на
+    тот день, когда Р5 изменят: это свойство ПОЛИТИКИ выдачи, а не физический
+    закон.
+    """
+    text = queue_postgres._CLAIM_SQL.text
+    start = text.index("INSERT INTO host_gate")
+    end = text.index("RETURNING host", start) + len("RETURNING host")
+    statement = text[start:end]
+    assert statement.count("FROM updated") == 1, "форма gate_upsert изменилась — сторож ослеп"
+    values = ", ".join(f"('{host}')" for host in hosts)
+    return sa.text(statement.replace("FROM updated", f"FROM (VALUES {values}) AS updated(host)"))
+
+
+async def test_the_gate_upsert_survives_two_rows_of_the_same_host(session: AsyncSession) -> None:
+    """СТРАХОВКА, РАДИ КОТОРОЙ В `gate_upsert` СТОИТ DISTINCT, ОБЯЗАНА
+    РАБОТАТЬ.
+
+    `INSERT ... ON CONFLICT DO UPDATE` не переживает двух строк с одним ключом
+    в ОДНОМ операторе, и цена этого — не лишняя строка, а падение всего
+    `claim()`: воркер перестаёт получать работу вообще. Сегодня дублей не
+    бывает (Р5 — одна задача на хост за вызов), но докстринг модуля сам
+    называет день, когда они появятся, и объявляет DISTINCT страховкой на этот
+    день.
+
+    Страховка при этом НЕ РАБОТАЛА: `SELECT DISTINCT` сравнивает кортеж
+    целиком, а рядом с хостом в нём стоит волатильный `clock_timestamp()`,
+    который считается построчно ДО дедупликации. Замер на живом PG 17: `SELECT
+    DISTINCT host, clock_timestamp() FROM (VALUES ('a'),('a'),('b'))` — ТРИ
+    строки, `DISTINCT ON (host)` — две.
+
+    Дублей взято восемь, а не два, и это не запас: часы имеют микросекундное
+    разрешение, две соседние строки изредка получают ОДНО значение, и сцена на
+    паре дублей была бы вероятностной. Восемь копий одного хоста совпасть все
+    разом не могут.
+
+    Второе утверждение — про интервал в записанной строке — держит сцену
+    невакуумной с другой стороны: оператор, отработавший без исключения, но не
+    записавший ворота, страховкой тоже не является.
+    """
+    hosts = ["distinct.example"] * 8 + ["other.example"]
+    await session.execute(_gate_upsert_over(hosts), {"default_interval_ms": 2000})
+
+    rows = (
+        await session.execute(
+            sa.select(HostGate.host, HostGate.min_interval_ms).where(
+                HostGate.host.in_(["distinct.example", "other.example"])
+            )
+        )
+    ).all()
+    assert sorted(row.host for row in rows) == ["distinct.example", "other.example"]
+    assert {row.min_interval_ms for row in rows} == {2000}

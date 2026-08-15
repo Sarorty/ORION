@@ -17,6 +17,9 @@ from acceptance_data import (
     attempts_at as _attempts_at,
 )
 from acceptance_data import (
+    attempts_without_an_address as _attempts_without_address,
+)
+from acceptance_data import (
     create_subset as _create_subset,
 )
 from acceptance_data import (
@@ -1021,6 +1024,47 @@ async def test_download_success_rate_ignores_decisions_without_a_source(session,
     assert (rate.pages_taken, rate.pages_settled, rate.attempts) == (1, 1, 1)
 
 
+async def test_download_success_rate_ignores_decisions_without_an_address(session, subset_of):
+    """ЧЕТВЁРТОЕ НЕСУЩЕЕ УСЛОВИЕ `_last_fetch_decisions`, и до этой сцены оно
+    снималось бесследно, при том что докстринг подзапроса называет его среди
+    четырёх вещей, на которых держится формула.
+
+    Единица наблюдения Р9 — ПАРА «источник и адрес». Решение без адреса пары не
+    образует, и путь, который его пишет, в конвейере есть: отказ задачи,
+    прерванной исключением, журналируется стадией самой задачи
+    (`pipeline._TASK_STAGES` — у страничной это `FETCH`) и несёт
+    `task.url_normalized`, а он nullable.
+
+    ЧТО ИМЕННО ЕДЕТ БЕЗ УСЛОВИЯ, названо числом, а не «портится». `PARTITION BY
+    source_id, url_normalized` считает NULL ОДНИМ значением, поэтому все
+    безадресные решения источника схлопываются в одну лишнюю единицу
+    знаменателя — единицу, за которой не стоит ни одной страницы. Здесь это
+    одна взятая страница из одной (1.0) против одной из двух (0.5): приёмочная
+    метрика проседает вдвое от строк, которые в неё входить не должны, и
+    объяснить просадку по разбивке будет нечем — источник у этих строк тот же.
+    """
+    inside = await _source(session, "https://in.example/")
+    await subset_of("этап-1", reachable=[inside])
+    await _attempts(session, inside, "https://in.example/a", [Outcome.ACCEPTED])
+    await _attempts_without_address(session, inside, [Outcome.UNKNOWN_FAILURE] * 3)
+
+    rate = await download_success_rate(
+        session, since=_WIDE_SINCE, until=_WIDE_UNTIL, subset="этап-1"
+    )
+    assert (rate.pages_taken, rate.pages_settled, rate.value) == (1, 1, 1.0), (
+        "решение без адреса вошло в знаменатель приёмочной метрики: единица наблюдения "
+        "Р9 — пара «источник и адрес», а пары здесь нет"
+    )
+    # Вторая величина считается по тому же знаменателю и потому едет вместе с
+    # первой: без условия число попыток на страницу стало бы (1+3)/2 = 2.0.
+    assert (rate.attempts, rate.attempts_per_page) == (1, 1.0)
+    # Разбивка по источникам идёт тем же подзапросом — сумма обязана сойтись.
+    by_source = await download_success_rate_by_source(
+        session, since=_WIDE_SINCE, until=_WIDE_UNTIL, subset="этап-1"
+    )
+    assert [(row.pages_taken, row.pages_settled) for row in by_source] == [(1, 1)]
+
+
 async def test_download_success_rate_of_an_empty_denominator_is_none_not_one(session, subset_of):
     """Пустой знаменатель у метрики «чем больше, тем лучше»: 1.0 — молчаливая
     приёмка непроведённого прогона, 0.0 — вердикт по данным там, где данных
@@ -1390,6 +1434,77 @@ async def test_coverage_does_not_count_page_refusals_made_outside_the_window(ses
     ).coverage
     assert (coverage.crawled_without_pages, coverage.robots_forbidden) == (1, 0), (
         "прошлогодние отказы ворот объявили источник запрещённым сегодня"
+    )
+
+
+async def test_coverage_does_not_classify_a_source_by_an_observation_after_the_window(
+    session, subset_of
+):
+    """ВЕРХНЯЯ ГРАНИЦА ОКНА У ПОСЛЕДНЕГО НАБЛЮДЕНИЯ, и до этой сцены её не
+    держало ничто.
+
+    Сосед выше (`..._by_an_observation_outside_the_window`) ставит наблюдение ДО
+    окна, то есть роняет только `observed_at >= since`; условие `observed_at <
+    until` снималось при зелёной сюите. Разница не формальная: отчёт за
+    прошедший период обязан отвечать о ТОМ периоде. Источник, не обойдённый в
+    окне и обойдённый уже ПОСЛЕ него, — «не обходился», и приписать ему
+    доступность по наблюдению из будущего значит задним числом переписать
+    закрытый отчёт: та же величина, посчитанная завтра, дала бы другое число на
+    тех же данных — ровно то, что Р9 запрещает своей последней фразой.
+
+    Как и у соседа, область ошибки у́же, чем кажется: `last_observation`
+    классифицирует только МОЛЧАВШИЕ источники, то есть едет разбивка причин
+    молчания — третье публикуемое число.
+    """
+    late = await _source(session, "https://late.example/", name="обойдённый после окна")
+    await subset_of("этап-1", reachable=[late])
+    await _observe_at(session, late, Outcome.ACCEPTED, observed_at=datetime(2026, 3, 5, tzinfo=UTC))
+
+    coverage = (
+        await download_success_rate(
+            session,
+            since=datetime(2026, 3, 1, tzinfo=UTC),
+            until=datetime(2026, 3, 2, tzinfo=UTC),
+            subset="этап-1",
+        )
+    ).coverage
+    assert (coverage.not_crawled, coverage.crawled_without_pages) == (1, 0), (
+        "источник объявлен обойдённым по наблюдению ЗА верхней границей окна: разбивка "
+        "причин молчания описывает не тот период, о котором её спросили"
+    )
+
+
+async def test_coverage_does_not_count_page_refusals_made_after_the_window(session, subset_of):
+    """Та же верхняя граница у ВТОРОГО окна покрытия — у отказов ворот на
+    страницах, и она снималась так же бесследно.
+
+    Сцена зеркальна соседней (`..._made_outside_the_window`), и зеркальность
+    здесь и есть предмет: там запреты в прошлом, здесь — в будущем. Источник
+    обойдён В окне и новых адресов не дал; запрещать свои страницы он начал
+    ПОСЛЕ окна. Правильный ответ — «обойдён, адресов не дал»: в том периоде, о
+    котором спрашивают, он ничего не запрещал. Ответ без верхней границы —
+    «запрещён правилом», то есть система задним числом объявляет законным
+    исключением потерю, случившуюся в отчёте, который уже закрыт.
+    """
+    closing = await _source(session, "https://closing.example/", name="запретивший позже")
+    await subset_of("этап-1", reachable=[closing])
+    since = datetime(2026, 3, 1, tzinfo=UTC)
+    until = datetime(2026, 3, 2, tzinfo=UTC)
+    await _observe_at(
+        session, closing, Outcome.ACCEPTED, observed_at=datetime(2026, 3, 1, 12, tzinfo=UTC)
+    )
+    await _decisions_at_stage_at(
+        session,
+        closing,
+        PipelineStage.GATE,
+        [(datetime(2026, 4, 10, tzinfo=UTC), Outcome.ROBOTS_DISALLOWED)] * 3,
+    )
+
+    coverage = (
+        await download_success_rate(session, since=since, until=until, subset="этап-1")
+    ).coverage
+    assert (coverage.crawled_without_pages, coverage.robots_forbidden) == (1, 0), (
+        "отказы ворот из БУДУЩЕГО объявили источник запрещённым в уже закрытом окне"
     )
 
 

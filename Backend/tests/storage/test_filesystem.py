@@ -63,6 +63,58 @@ async def test_two_documents_with_a_long_common_prefix_get_different_addresses(s
     assert await store.get(second_ref.sha256) == second
 
 
+async def test_the_blob_lands_in_the_two_level_fan_out_named_by_its_sha(store, tmp_path):
+    """РАСКЛАДКА НА ДИСКЕ — ЧАСТЬ КОНТРАКТА, а не деталь реализации: докстринг
+    класса объявляет `root/<sha[0:2]>/<sha[2:4]>/<sha>.gz` прямо, и объявляет не
+    зря — плоский каталог с сотнями тысяч файлов деградирует на части файловых
+    систем.
+
+    До этой сцены `_path_for` можно было свести к одноуровневому фан-ауту (или
+    вовсе к плоскому каталогу), и сюита оставалась зелёной. Причина слепоты
+    названа: и запись, и чтение идут через ОДНУ И ТУ ЖЕ функцию, поэтому путь
+    остаётся внутренне согласованным при любой раскладке, а все прежние
+    утверждения смотрят либо на возвращённый `BlobRef.path`, либо на
+    `rglob("*.gz")`, которому глубина безразлична.
+
+    Путь здесь строится НЕЗАВИСИМО от `_path_for` — из хэша, посчитанного тестом,
+    — иначе проверка была бы тавтологией: функция сравнивалась бы сама с собой.
+    """
+    content = b"<html>layout is a contract</html>"
+    sha = hashlib.sha256(content).hexdigest()
+
+    ref = await store.put(content)
+
+    assert ref.sha256 == sha
+    assert ref.path == tmp_path / sha[0:2] / sha[2:4] / f"{sha}.gz"
+    # И это ФАКТ ДИСКА, а не то, что вернула та же функция: обход каталога видит
+    # ровно два уровня каталогов над файлом.
+    on_disk = [path.relative_to(tmp_path) for path in tmp_path.rglob("*.gz")]
+    assert len(on_disk) == 1
+    assert on_disk[0].parts == (sha[0:2], sha[2:4], f"{sha}.gz")
+
+
+async def test_a_copy_already_lying_in_the_two_level_layout_is_readable(store, tmp_path):
+    """ЦЕНА СМЕНЫ РАСКЛАДКИ — накопленный слой копий, и здесь она и проверяется.
+
+    Сцена выше сторожит запись; эта — чтение, и порознь они нужны потому, что
+    именно совпадение двух путей делало «упрощение» невидимым. Файл кладётся
+    РУКАМИ по раскладке, объявленной контрактом, — так, как он уже лежит на
+    стенде, — и `get`/`exists` обязаны его найти. Хранилище при этом ни разу не
+    звали на запись: путь строит тест, а не `_path_for`.
+
+    Смени раскладку — и весь накопленный слой перестаёт читаться молча: `get`
+    отвечает `KeyError`, то есть «копии не было», а не «мы её потеряли».
+    """
+    content = b"<html>already on the stand</html>"
+    sha = hashlib.sha256(content).hexdigest()
+    legacy = tmp_path / sha[0:2] / sha[2:4] / f"{sha}.gz"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(gzip.compress(content, mtime=0))
+
+    assert await store.exists(sha) is True
+    assert await store.get(sha) == content
+
+
 async def test_putting_the_same_content_twice_is_idempotent(store, tmp_path):
     """Идемпотентность повторной обработки после падения обработчика (решение Р1)."""
     first = await store.put(b"same")

@@ -16,12 +16,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -74,6 +76,62 @@ _CUT_KEPT_HALF = b"Allow: /pub"
 
 def load_fixture(name: str) -> bytes:
     return (_FIXTURES_DIR / name).read_bytes()
+
+
+Serve = Callable[..., Coroutine[Any, Any, int]]
+
+
+@pytest_asyncio.fixture
+async def serve() -> AsyncIterator[Serve]:
+    """Локальный HTTP/1.1 сервер на настоящем сокете; отдаёт номер порта.
+
+    Своими руками, а не `http.server`: нужен контроль над тем, ЧТО именно уходит
+    в сокет (`Content-Encoding` без всякой самодеятельности библиотеки) и
+    гарантия, что ответ пишется одним куском — дальше его режет ядро и httpx,
+    и именно этот раздел на куски проверяют сцены сжатых тел.
+
+    ЖИВЁТ В `conftest`, А НЕ В СВОЁМ МОДУЛЕ, с тех пор как настоящий сокет
+    понадобился ВТОРОЙ теме: сцены сжатых тел меряют по нему память
+    (`test_compressed_bodies.py`), сцены сторожа адреса — то, что петля без
+    разрешения не открывается вовсе (`test_address_guard.py`). Вторая копия
+    сервера разошлась бы с первой ровно в том, что обе проверяют, — в том, как
+    ответ ложится в сокет.
+    """
+    servers: list[asyncio.Server] = []
+
+    async def start(payload: bytes, **headers: str) -> int:
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            + "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+            + f"Content-Length: {len(payload)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode()
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    line = await reader.readline()
+                    if line in (b"\r\n", b"\n", b""):
+                        break
+                writer.write(head)
+                writer.write(payload)
+                await writer.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                # Загрузчик обрывает чтение посреди потока — это и есть
+                # проверяемое поведение, а не сбой сцены.
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        servers.append(server)
+        return int(server.sockets[0].getsockname()[1])
+
+    yield start
+
+    for server in servers:
+        server.close()
+        await server.wait_closed()
 
 
 def cut_line_body() -> bytes:
@@ -151,7 +209,15 @@ async def gate_factory(
         robots_status: int = 200,
         robots_failure: str | None = None,
         routes: dict[str, tuple[int, bytes, dict[str, str]]] | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> RobotsGate:
+        """`client` — подмена ВСЕГО клиента, а не ответа, и нужна она сценам
+        сжатого `/robots.txt` (`test_compressed_bodies.py`): одни ходят на
+        настоящий сокет (`MockTransport` не воспроизводит ни распаковку по
+        сетевым кускам, ни сам размер куска), другой смотрит, чей
+        `Accept-Encoding` уезжает — наш или клиентский. Умолчание — прежний
+        клиент с `MockTransport`, и остальные сцены о параметре не знают."""
+
         def handler(request: httpx.Request) -> httpx.Response:
             robots_requests.append(request)
             if robots_failure is not None:
@@ -164,9 +230,11 @@ async def gate_factory(
                 robots_status, content=robots_body, headers={"content-type": "text/plain"}
             )
 
-        client = make_http_client(robots_settings, transport=httpx.MockTransport(handler))
-        clients.append(client)
-        return RobotsGate(session_factory, client, robots_settings)
+        gate_client = client or make_http_client(
+            robots_settings, transport=httpx.MockTransport(handler)
+        )
+        clients.append(gate_client)
+        return RobotsGate(session_factory, gate_client, robots_settings)
 
     yield factory
 

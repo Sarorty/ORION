@@ -152,16 +152,109 @@ async def test_reap_is_throttled_between_rounds_on_the_worker_side(maintenance_f
     assert maintenance.queue.reap_calls == 2
 
 
+async def test_the_partition_deed_is_throttled_by_its_own_interval(maintenance_factory, db_probe):
+    """У ПАРТИЦИЙ ЖУРНАЛА СВОЙ ДРОССЕЛЬ, а не соседский.
+
+    Два из четырёх дросселей такта сторожа имели (`reap_interval_s` — соседняя
+    сцена, `scheduler_interval_s` — `tests/worker/test_scheduler.py::
+    test_the_scheduler_tick_has_its_own_throttle_and_its_own_batch_size`), а
+    этот и ретенция — нет: подмена `maintenance_interval_s` на соседнюю
+    настройку с другим порядком величины не роняла ничего. Цена названа прямо:
+    с дросселем ретенции (3600 с) партиции журнала начали бы проверяться раз в
+    час вместо раза в минуту, и первое же удаление партиции текущего месяца
+    чужой уборкой стоило бы часа отказов `IntegrityError` на КАЖДОЙ записи
+    журнала, то есть на каждой стадии конвейера.
+
+    ОБЕ ПОЛОВИНЫ ПРОВЕРЯЮТСЯ, иначе сцена ловила бы только одну сторону
+    подмены: до истечения интервала дело не делается вовсе, по его истечении —
+    делается. Часы подменены (`_FakeMonotonic`), потому что интервал боевой:
+    настоящее ожидание в минуту не влезло бы в потолок времени на тест.
+    """
+    clock = _FakeMonotonic(0.0)
+    maintenance = await maintenance_factory(monotonic=clock)
+    settings = maintenance.settings
+    assert settings.maintenance_interval_s not in (
+        settings.reap_interval_s,
+        settings.retention_interval_s,
+        settings.scheduler_interval_s,
+    ), "дроссели совпали значениями — подмена соседним стала бы неразличимой"
+    await maintenance.run_due(force=True)
+
+    # Работа для следующего такта есть: партицию текущего месяца снесли (так её
+    # сносит ручная уборка, восстановление из дампа, чужой скрипт).
+    await db_probe.drop_partition(months_ago=0)
+    assert (await maintenance.run_due()).partitions_ensured_for is None
+    clock.advance(settings.maintenance_interval_s - 0.001)
+    assert (await maintenance.run_due()).partitions_ensured_for is None, (
+        "дело сделано раньше своего интервала: дроссель взят у соседа с меньшим периодом"
+    )
+
+    clock.advance(0.001)
+    assert (await maintenance.run_due()).partitions_ensured_for == await db_probe.month(0), (
+        "дело не сделано по истечении своего интервала: дроссель взят у соседа с большим периодом"
+    )
+    assert await db_probe.partition_exists(months_ago=0)
+
+
+async def test_the_retention_deed_is_throttled_by_its_own_interval(maintenance_factory, db_probe):
+    """Вторая половина той же пары: у ретенции журнала тоже СВОЙ дроссель.
+
+    Ретенция — единственное дело такта, которое УДАЛЯЕТ данные, и час между её
+    заходами выбран ровно поэтому: `DETACH PARTITION` берёт на родителе `ACCESS
+    EXCLUSIVE`, то есть останавливает выдачу задач всем воркерам разом. Подмена
+    её дросселя на дроссель партиций (60 с) делала бы это шестьдесят раз в час
+    вместо одного — и сюита этого не замечала.
+
+    Сцена требует РАБОТЫ на каждом ожидаемом заходе, иначе «дело не делалось» и
+    «делать было нечего» неотличимы: перед каждым тактом заводится своя
+    просроченная партиция.
+    """
+    clock = _FakeMonotonic(0.0)
+    maintenance = await maintenance_factory(monotonic=clock)
+    settings = maintenance.settings
+    assert settings.retention_interval_s not in (
+        settings.reap_interval_s,
+        settings.maintenance_interval_s,
+        settings.scheduler_interval_s,
+    ), "дроссели совпали значениями — подмена соседним стала бы неразличимой"
+    await db_probe.create_partition(months_ago=19)
+    assert (await maintenance.run_due(force=True)).partitions_dropped
+
+    stale = await db_probe.create_partition(months_ago=20)
+    assert (await maintenance.run_due()).partitions_dropped == ()
+    clock.advance(settings.retention_interval_s - 0.001)
+    assert (await maintenance.run_due()).partitions_dropped == (), (
+        "партиция отцеплена раньше интервала ретенции: дроссель взят у соседа с меньшим периодом"
+    )
+
+    clock.advance(0.001)
+    assert (await maintenance.run_due()).partitions_dropped == (stale,), (
+        "партиция не отцеплена по истечении интервала ретенции: дроссель взят у соседа "
+        "с большим периодом"
+    )
+
+
 async def test_two_workers_creating_the_same_partition_do_not_crash(maintenance_factory, db_probe):
     """`CREATE TABLE IF NOT EXISTS ... PARTITION OF` не атомарен относительно
     другого такого же: параллельный вызов получает `DuplicateTableError`
     вопреки `IF NOT EXISTS`. Обслуживание обязано считать это успехом — иначе
     второй воркер падает на старте ровно в тот момент, когда их запускают
-    вместе (выкатка, масштабирование)."""
-    await db_probe.drop_partition(date(2026, 9, 1))
+    вместе (выкатка, масштабирование).
+
+    МЕСЯЦ БЕРЁТСЯ ИЗ ЧАСОВ БД, А НЕ ИЗ КАЛЕНДАРЯ АВТОРА. Здесь стоял литерал
+    `date(2026, 9, 1)` — месяц, следующий за месяцем написания сцены, — при
+    том что обслуживание считает свой месяц сервером (`date_trunc('month',
+    now())`). 01.10.2026 партиция с этим именем перестала бы создаваться, и
+    сцена покраснела бы в коде, к которому никто не притрагивался: разбор ушёл
+    бы в исправный конвейер, а причиной было бы наступление октября. Проба
+    читает тот же источник, что и предмет проверки (`_DbProbe.month`), поэтому
+    сцена не имеет срока годности.
+    """
+    month = await db_probe.month(0)
+    await db_probe.drop_partition(month)
     left, right = await maintenance_factory(), await maintenance_factory()
     await asyncio.gather(left.run_due(force=True), right.run_due(force=True))
-    assert await db_probe.partition_count(date(2026, 9, 1)) == 1
+    assert await db_probe.partition_count(month) == 1
 
 
 async def test_two_workers_reaping_concurrently_do_not_return_the_same_task_twice(
@@ -339,3 +432,43 @@ async def test_two_workers_dropping_the_same_partition_do_not_crash(maintenance_
     left, right = await maintenance_factory(), await maintenance_factory()
     reports = await asyncio.gather(left.run_due(force=True), right.run_due(force=True))
     assert sum(len(r.partitions_dropped) for r in reports) == 1
+
+
+async def test_a_failed_deed_is_retried_next_round_not_after_the_full_interval(
+    maintenance_factory,
+):
+    """ДРОССЕЛЬ ДВИГАЕТ СДЕЛАННАЯ РАБОТА, А НЕ ПОПЫТКА.
+
+    Отметка ставилась ДО вызова дела и при отказе не откатывалась: дело,
+    которое не отработало, повторялось не следующим кругом, а через полный свой
+    интервал — 60 с у партиций журнала, 30 с у сторожа аренды и планировщика,
+    час у ретенции. Цена не гипотетическая: партиции текущего месяца нет, такт
+    падает переходящей ошибкой (обрыв соединения, взаимоблокировка двух
+    уборок) — и следующие ~60 секунд КАЖДАЯ запись в журнал падает
+    `IntegrityError`, а журналирует каждая стадия конвейера.
+
+    Отказ здесь — обрыв НА КОММИТЕ, а не выдуманное исключение внутри дела:
+    так дело успевает отработать целиком и всё равно не становится фактом, то
+    есть проверяется ровно граница «работа сделана» / «работа зафиксирована»,
+    которую обслуживание объявляет своим докстрингом.
+
+    Часы не двигаются между кругами вовсе — в этом всё утверждение: интервал
+    сторожа аренды (боевые 30 с) не истёк ни на миллисекунду, и до починки
+    второго вызова не было бы. Обратная половина (после УСПЕХА дроссель
+    держит) стоит рядом —
+    `test_reap_is_throttled_between_rounds_on_the_worker_side`, и без неё эта
+    сцена зеленела бы от снятого дросселя.
+    """
+    clock = _FakeMonotonic(0.0)
+    maintenance = await maintenance_factory(
+        monotonic=clock, counting_queue=True, failing_commit=True
+    )
+    report = await maintenance.run_due(force=True)
+    assert (report.requeued, report.dead) == (0, 0), "упавшее дело попало в отчёт как сделанное"
+    assert maintenance.queue.reap_calls == 1
+
+    report = await maintenance.run_due()
+    assert maintenance.queue.reap_calls == 2, (
+        "упавшее дело не повторилось следующим кругом: отметка дросселя ушла вперёд за работу, "
+        f"которой не было (интервал сторожа аренды — {maintenance.settings.reap_interval_s} с)"
+    )

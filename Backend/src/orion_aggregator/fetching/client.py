@@ -34,13 +34,243 @@
 параметры (пул соединений, HTTP/2, прокси, `trust_env=False`), их место —
 тоже здесь: смысл этого модуля в том, чтобы политика похода в чужую сеть
 существовала в одном месте и целиком.
+
+СТОРОЖ АДРЕСА НАЗНАЧЕНИЯ (`PrivateAddressGuard`) — третье, что здесь стоит, и
+стоит оно здесь по той же последней фразе. Ревизия этапа 1, §1.3: клиент
+собран с `follow_redirects=True`, значит httpx проходит ВСЮ цепочку внутри
+одного вызова; сравнение хостов в `downloader.py` читает `str(response.url)` —
+то есть УЖЕ ПОЛУЧЕННЫЙ ответ, а ворота `robots.txt` спрашиваются по ИСХОДНОМУ
+адресу. `normalize_url` на IP не смотрит вовсе: `127.0.0.1` и `169.254.169.254`
+для неё обычные хосты. Источник, ответивший `302 Location:
+http://169.254.169.254/latest/meta-data/…`, получал настоящий GET из доверенной
+сети, и статус с заголовками внутреннего сервиса ложились в
+`fetch.response_headers`.
+
+ПОЧЕМУ ОБЁРТКА ТРАНСПОРТА, А НЕ ПРОВЕРКА В ЗАГРУЗЧИКЕ. httpx входит в
+транспорт ЗАНОВО на каждом прыжке цепочки, поэтому обёртка ловит каждый прыжок,
+а не только первый; проверка в `Downloader` увидела бы только запрошенный адрес
+(до цепочки) и конечный (после того, как по нему уже сходили). «До подключения»
+здесь буквально: `handle_async_request` вызывается раньше, чем пул соединений
+берётся за адрес.
+
+ПОЧЕМУ ЗДЕСЬ, А НЕ У ЗАГРУЗЧИКА. Клиент в бою ОДИН на обоих потребителей:
+`worker.py` собирает его отсюда и отдаёт и `Downloader`, и `RobotsGate`. Ворота
+ходят по тому же чужому хосту (`https://<host>/robots.txt`) и следуют
+редиректам на другой authority намеренно (RFC 9309 §2.3.1.2), то есть сторож,
+надетый только на страницы, оставил бы открытой ровно ту дверь, которую
+`robots.txt` открывает ШИРЕ загрузчика. Обёртка стоит на клиенте — значит на
+обоих сразу и ровно один раз.
+
+ЧТО ОТВЕРГАЕТСЯ: не-`http(s)` схемы и адрес назначения, у которого истинно хоть
+одно из `is_loopback`, `is_private`, `is_link_local`, `is_multicast`,
+`is_reserved`, `is_unspecified`, — плюс всё, что не `is_global` (это
+`100.64.0.0/10`, которое остальные шесть не называют). Диапазоны не выписаны
+руками ни разу: классификацию делает `ipaddress` стандартной библиотеки.
+
+ГРАНИЦА ЭТОЙ ЗАЩИТЫ, НАЗВАННАЯ ВСЛУХ, — иначе следующий читатель примет её за
+большее, чем она есть. Это защита от ЧЕСТНОГО редиректа на внутренний адрес, а
+НЕ от подготовленной атаки:
+
+* имя разрешается ДВАЖДЫ — здесь и, независимо, пулом соединений httpcore, — и
+  между нашей проверкой и его подключением остаётся окно перепривязки DNS
+  (rebinding): запись с нулевым TTL успевает сменить ответ. Закрыть окно можно
+  только подключением по УЖЕ проверенному адресу (свой резолвер плюс подмена
+  адреса в пуле), и это не сделано;
+* имя, которое не разрешилось, сторож ПРОПУСКАЕТ дальше — решать отказ будет
+  тот, кто пойдёт в сеть. Иначе сторож брал бы на себя роль резолвера и
+  превращал бы всякий сбой DNS в свой собственный отказ с другим именем;
+* прокси из окружения (`trust_env=True` по умолчанию у httpx) монтируется
+  ОТДЕЛЬНЫМ транспортом, и запрос через него идёт мимо этой обёртки. Адрес в
+  этом случае разрешает прокси, а не мы;
+* про содержимое ответа сторож не говорит ничего: он про то, КУДА мы пошли.
+
+ИСХОД ОТКАЗА — `SOURCE_UNREACHABLE`, и нового исхода не заводится: отказ
+поднимается `BlockedAddressError`, подклассом `httpx.ConnectError`, который
+`Downloader` уже превращает в `source_unreachable`, а `RobotsGate` — в
+`unreachable` (то есть в ЗАПРЕТ ходить по хосту, RFC 9309 §2.3.1.4). Разбор
+выбора — у самого исключения.
 """
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import socket
+from types import TracebackType
+from typing import Self
+
 import httpx
 
 from orion_aggregator.config import Settings
+
+_IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+_FORBIDDEN_KINDS: tuple[str, ...] = (
+    "is_loopback",
+    "is_link_local",
+    "is_multicast",
+    "is_reserved",
+    "is_unspecified",
+    "is_private",
+)
+"""Свойства `ipaddress`, любое из которых закрывает адрес, — перечислены
+ПОИМЁННО, а не свёрнуты в `not is_global`, и на то две причины. Первая: имя
+свойства уезжает в текст отказа, то есть в `robots_txt.unavailable_reason`, и
+«169.254.169.254 (is_link_local)» разбирается человеком без раскопок. Вторая:
+`not is_global` и этот список НЕ совпадают в обе стороны — замерено на
+Python 3.13. У `224.0.0.1` истинны `is_multicast` И `is_global` разом, то есть
+одно `not is_global` пропустило бы multicast; у `100.64.0.1` (общее адресное
+пространство операторов, RFC 6598) не истинно ни одно из шести, то есть один
+список пропустил бы его. Поэтому в `_forbidden_kind` стоят ОБА условия.
+
+ПОРЯДОК ЗДЕСЬ ЗНАЧИМ, потому что возвращается ПЕРВОЕ совпавшее имя, а свойства
+пересекаются: у `169.254.169.254` истинны и `is_link_local`, и `is_private`, у
+`127.0.0.1` — и `is_loopback`, и `is_private`. Общее `is_private` стоит
+последним, чтобы в отказ попадало имя УЖЕ, а не шире: «is_link_local» о
+метаданных облака говорит то, чего «is_private» не говорит."""
+
+
+def _forbidden_kind(address: _IPAddress) -> str | None:
+    """Имя причины, по которой по адресу ходить нельзя, либо `None`.
+
+    Возвращается именно ИМЯ, а не `bool`: причина отказа обязана быть видна в
+    тексте, иначе «мы туда не пошли» неотличимо от «сеть не ответила».
+    """
+    for kind in _FORBIDDEN_KINDS:
+        if getattr(address, kind):
+            return kind
+    if not address.is_global:
+        # Всё, чего шесть свойств выше не назвали, а публичным оно не является:
+        # сегодня это `100.64.0.0/10`. Написано условием, а не седьмым именем в
+        # списке, потому что имени у этого класса в `ipaddress` нет.
+        return "not_global"
+    return None
+
+
+class BlockedAddressError(httpx.ConnectError):
+    """Отказ ИДТИ по адресу: назначение оказалось непубличным.
+
+    ПОДКЛАСС `httpx.ConnectError`, А НЕ СВОЙ ТИП ИСКЛЮЧЕНИЯ, и это решение, а не
+    экономия. Оба потребителя клиента уже имеют названный ответ на
+    `ConnectError`: `Downloader.fetch` даёт `Outcome.SOURCE_UNREACHABLE`
+    (первая же ветка перехвата), `RobotsGate._read` — `unavailable_kind
+    ="unreachable"`, то есть `allowed=False`. Собственный тип завёл бы второй,
+    никем не пойманный путь наружу — ровно поломка находки 4.1 аудита этапа 0,
+    когда `httpx.InvalidURL` уходил в `Pipeline.run_once` и убивал всю пачку
+    задач. Тем же приёмом и по той же причине `_Inflater` бросает
+    `httpx.DecodingError`, а не своё.
+
+    ПОЧЕМУ ИМЕННО `SOURCE_UNREACHABLE` ИЗ ДВАДЦАТИ ШЕСТИ. Исхода на этот случай
+    в словаре нет, и заводить его нельзя (число 26 несущее: оно сверяется с
+    таблицей маршрутизации, шестью CHECK в схеме и сторожем `len(Outcome)`).
+    Из имеющихся подходит один:
+
+    * `REDIRECT_OFFSITE` отвечает на ДРУГОЙ вопрос — «нас увели с источника», —
+      и отвечает на него ПО ОТВЕТУ, которого здесь нет вовсе. Он остаётся на
+      своём месте и продолжает работать, когда редирект уводит на чужой
+      ПУБЛИЧНЫЙ хост;
+    * `UNKNOWN_FAILURE` — обобщённый исход, единственный, и он меряется
+      отдельно (Р6). Класть в него состояние, которое мы прекрасно называем,
+      значит жечь тот самый показатель, ради которого он заведён;
+    * `SOURCE_UNREACHABLE` описывает происходящее буквально: до источника мы не
+      дошли, ответа нет, `final_url` остаётся запрошенным адресом. Маршрутизация
+      у него верная и без правок — задача возвращается в очередь с растущей
+      задержкой, адрес не закрывается, публикации не создаётся. Тот же исход
+      получает и кривой адрес, и отказ в соединении: «взять не удалось» —
+      именно то, что произошло.
+
+    Цена выбора названа: в строке загрузки отказ сторожа неотличим от обычного
+    отказа в соединении — текст исключения `Downloader` не сохраняет
+    (`_no_response_result` кладёт пустые заголовки и `None` в код ответа). У
+    ворот `robots.txt` он, наоборот, виден дословно: `_error_reason` пишет тип и
+    сообщение в `robots_txt.unavailable_reason`.
+    """
+
+
+class PrivateAddressGuard(httpx.AsyncBaseTransport):
+    """Транспорт-обёртка: проверяет адрес назначения ДО подключения и делегирует.
+
+    Стоит между `httpx.AsyncClient` и настоящим транспортом, поэтому видит
+    КАЖДЫЙ прыжок — включая каждый шаг цепочки редиректов (httpx входит в
+    транспорт заново на каждом). Зачем это здесь и чего эта защита НЕ даёт —
+    в докстринге модуля.
+
+    ОБЁРТЫВАЕТСЯ И ПОДСТАВЛЕННЫЙ ТРАНСПОРТ ТОЖЕ, а не только сетевой. Иначе
+    сцена не смогла бы доказать главное утверждение — «запроса не было»: доказать
+    его можно только транспортом, который записывает вызовы и стоит ПОД
+    сторожем. Плата названа: `MockTransport`-сцены проходят через разрешение
+    имени (`a.example` не разрешается, значит сторож их пропускает — см. границу
+    в докстринге модуля).
+    """
+
+    def __init__(self, transport: httpx.AsyncBaseTransport, settings: Settings) -> None:
+        self._transport = transport
+        self._settings = settings
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not self._settings.allow_private_addresses:
+            await self._refuse_non_public(request)
+        return await self._transport.handle_async_request(request)
+
+    async def _refuse_non_public(self, request: httpx.Request) -> None:
+        """Бросить `BlockedAddressError`, если назначение непублично.
+
+        Отказ наступает, если непубличен ХОТЬ ОДИН из адресов, в которые
+        разрешилось имя, а не все они: какой из них выберет пул соединений, мы
+        не решаем.
+        """
+        url = request.url
+        if url.scheme not in ("http", "https"):
+            raise BlockedAddressError(f"схема {url.scheme!r} не http(s): {url}", request=request)
+        # `raw_host`, а не `host`: это ровно та строка (IDNA-кодированная,
+        # IPv6 — без скобок), которую понесёт в резолвер пул соединений.
+        host = url.raw_host.decode("ascii")
+        port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+        for address in await _resolve(host, port):
+            kind = _forbidden_kind(address)
+            if kind is not None:
+                raise BlockedAddressError(
+                    f"адрес назначения {address} ({kind}) не публичный: {url}", request=request
+                )
+
+    async def __aenter__(self) -> Self:
+        # Вход и выход ПРОБРАСЫВАЮТСЯ, а не наследуются от `AsyncBaseTransport`:
+        # у настоящего транспорта httpx `__aenter__` открывает пул соединений
+        # (`AsyncHTTPTransport.__aenter__` -> `self._pool.__aenter__()`), и
+        # обёртка, съевшая этот вызов, оставила бы пул неоткрытым.
+        await self._transport.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        await self._transport.__aexit__(exc_type, exc_value, traceback)
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+
+async def _resolve(host: str, port: int) -> tuple[_IPAddress, ...]:
+    """Адреса, по которым может пойти соединение: сам литерал либо всё, что
+    вернул резолвер.
+
+    Пустой кортеж означает «имя не разрешилось» — и это НЕ отказ (см. границу
+    защиты в докстринге модуля): сходить по такому имени всё равно не выйдет,
+    а превращать сбой DNS в свой собственный отказ значило бы дать одной
+    причине два разных имени.
+    """
+    try:
+        return (ipaddress.ip_address(host),)
+    except ValueError:
+        pass
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return ()
+    return tuple(ipaddress.ip_address(info[4][0]) for info in infos)
 
 
 def make_http_client(
@@ -62,9 +292,25 @@ def make_http_client(
     Заголовок `User-Agent` здесь НЕ ставится: его проставляет `Downloader` на
     каждый запрос из той же `settings.user_agent`. Дублировать его тут значило
     бы завести второе место, где он может разойтись с первым.
+
+    СТОРОЖ АДРЕСА НАДЕВАЕТСЯ ВСЕГДА — и на подставленный транспорт тоже (зачем,
+    сказано у `PrivateAddressGuard`), и даже при `allow_private_addresses`:
+    выключатель читается сторожем на каждом запросе, а не решает, собирать ли
+    его. Одна ветка сборки означает, что в сцене и в бою живёт один и тот же
+    объект.
+
+    ТРАНСПОРТ ПО УМОЛЧАНИЮ СОБИРАЕТСЯ ЗДЕСЬ, а не остаётся `None`: обернуть
+    можно только существующий объект. Конструктор вызывается БЕЗ аргументов
+    намеренно — ровно те же умолчания httpx подставил бы сам
+    (`AsyncClient._init_transport`: `verify=True`, `trust_env=True`,
+    `http1=True`, `http2=False`, `limits=DEFAULT_LIMITS`), то есть проверка
+    TLS-сертификатов остаётся включённой. Главный урок предшественника
+    (`verify=False`) не отменяется здесь ни на йоту.
     """
     return httpx.AsyncClient(
-        transport=transport,
+        transport=PrivateAddressGuard(
+            transport if transport is not None else httpx.AsyncHTTPTransport(), settings
+        ),
         follow_redirects=True,
         timeout=settings.http_timeout_s,
     )
