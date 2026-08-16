@@ -95,6 +95,15 @@
 снимок достижимого подмножества перестаёт соответствовать реестру, и молча
 импортировать «сколько получилось» значит потерять это несоответствие.
 
+СТОП-ЛИСТ ИСТОЧНИКОВ (`SOURCE_STOPLIST`). Запись реестра, чей домен в этом
+списке, машинной быть не перестаёт (файл её так и объявляет) и в
+`machine_total` считается по-прежнему — но в базу не идёт: в протокол уходит
+как «пропущено (стоп-лист)» с причиной. Отказ живёт в коде намеренно: рабочая
+база пуста и заливается этим скриптом заново из файла реестра, поэтому
+удаление строки из данных ничего не гарантирует, а исключение здесь
+переживает любую следующую заливку. Разбор устройства и порядок пополнения —
+в докстринге самого `SOURCE_STOPLIST`.
+
 ИДЕМПОТЕНТНОСТЬ. Ключ — `home_url_normalized` (он `unique`). У уже
 существующей строки НЕ ТРОГАЕТСЯ НИЧЕГО: ни `consecutive_failures`, ни
 `failure_ratio`, ни `last_response_at`, ни `next_crawl_at`, ни `parse_rules`.
@@ -255,6 +264,81 @@ DROPPED_FIELD_REASONS: Mapping[str, str] = {
 украшение докстринга: по нему строится раздел протокола, поэтому забыть
 причину, добавив поле, физически нельзя."""
 
+@dataclass(frozen=True, slots=True)
+class StoplistEntry:
+    """Одна запись стоп-листа отказанных источников.
+
+    ПОЧЕМУ СТОП-ЛИСТ, А НЕ ПРАВКА `sources.json`. Рабочая база пуста, а
+    заливает её именно этот скрипт из файла реестра предшественника — файл
+    лежит вне репозитория (см. докстринг модуля) и не наш, чтобы его
+    редактировать. Даже если бы правка была уместна, она ничего не
+    гарантирует: файл читается ЗАНОВО при каждом запуске, и строка,
+    вычеркнутая один раз, либо вернётся при следующей заливке ТОГО ЖЕ файла,
+    либо (для реестра расширения) может появиться в новой редакции.
+    Единственный отказ, переживающий повторный импорт, — код, сторожимый
+    сюитой: запись здесь, а не молчаливое отсутствие строки где-то в данных.
+    """
+
+    domain: str
+    """Нормализованный хост домашнего адреса (`NormalizedUrl.host` из
+    `normalize_url`) — без `www.`, в нижнем регистре, без схемы и порта.
+    Сравнение идёт по хосту, а не по имени записи или сырой строке `url`:
+    имя в файле — произвольная строка человека («SecurityLab.ru»,
+    возможные варианты написания), а хост после нормализации один и тот же
+    для любого написания одного и того же сайта."""
+    decided_on: str
+    """Дата решения заказчика, формат ДД.ММ.ГГГГ — тот, которым решение
+    названо в переписке, а не ISO: это протокол решения, не машинный ключ."""
+    reason: str
+    """Причина ОДНОЙ СТРОКОЙ — печатается в протоколе импорта (см.
+    `format_report`, `report_as_json`), а не только лежит в комментарии кода:
+    куратор, недосчитавшийся источника, обязан узнать причину из вывода
+    скрипта, а не идти читать исходники."""
+
+
+SOURCE_STOPLIST: tuple[StoplistEntry, ...] = (
+    StoplistEntry(
+        domain="securitylab.ru",
+        decided_on="16.08.2026",
+        reason=(
+            "источник за защитой от ботов Qrator; приёмочный прогон этапа 1 дал "
+            "120 адресов источника, все с исходом PAYWALL (ни одной страницы); "
+            "заказчик решил не тратить работу на обход защиты и убрать источник "
+            "совсем, а не оставить попытку меньшего масштаба"
+        ),
+    ),
+)
+"""Источники, которым отказано во ввозе НАВСЕГДА — что бы ни лежало в файле
+реестра на момент запуска. Это ЯВНЫЙ И ДОКУМЕНТИРОВАННЫЙ отказ (см.
+`StoplistEntry`), а не удаление строки где-то в данных.
+
+ПОПОЛНЕНИЕ. Одна запись `StoplistEntry` на источник: домен — нормализованный
+хост его домашнего адреса, дата и причина решения заказчика — как в примере
+выше. Добавление записи не требует правки ни `plan_import` (см.
+`stoplist_entry_for`, вызывается для каждой машинной записи), ни теста-сторожа
+(`tests/bootstrap/test_import_registry.py`, раздел 11 — параметризован по
+ЭТОМУ кортежу целиком).
+
+ЧЕГО СТОП-ЛИСТ НЕ ДЕЛАЕТ. Не меняет `machine_total` (см. `plan_import`) и не
+похож на `RegistryDefect`: попадание записи в стоп-лист — не дефект реестра и
+не смена входных данных, а наша политика, поэтому `--expect-machine`
+продолжает сторожить ровно то, для чего заведён, — совпадает ли файл с тем,
+что было на приёмке этапа 1, — независимо от того, сколько записей в
+стоп-листе сегодня."""
+
+
+def stoplist_entry_for(domain: str) -> StoplistEntry | None:
+    """Запись стоп-листа по нормализованному хосту, либо `None`.
+
+    Линейный проход по кортежу, а не словарь: список короткий (штучные записи
+    по решению заказчика, не тысячи), и словарь ради нескольких элементов —
+    лишняя структура данных без выигрыша."""
+    for entry in SOURCE_STOPLIST:
+        if entry.domain == domain:
+            return entry
+    return None
+
+
 _TYPE_BY_ENTRY_POINT_FIELD: Mapping[str, SourceType] = {
     "rss": SourceType.FEED,
     "api": SourceType.API,
@@ -317,11 +401,28 @@ class PlannedSource:
     name: str
     home_url: str
     home_url_normalized: str
+    home_url_host: str
+    """Нормализованный хост домашнего адреса (`NormalizedUrl.host`) — рядом с
+    `home_url_normalized`, а не вычисляется из него заново: `plan_import`
+    сверяет его со стоп-листом (`stoplist_entry_for`) для КАЖДОЙ машинной
+    записи, и вычисление хоста заново разбором строки было бы тем же самым
+    кодом дважды, один раз в `normalize_url`, другой — реконструкцией."""
     entry_point_url: str
     entry_point_field: str
     type: SourceType
     language: str | None
     parse_rules: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StoplistedSource:
+    """Машинная запись, исключённая стоп-листом. НЕ дефект реестра (адрес
+    разбирается и обходить его умеем) и не листинг (это не про способ сбора):
+    исключение — наша политика, и у неё есть причина, а не только имя."""
+
+    name: str
+    domain: str
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +452,11 @@ class ImportPlan:
     machine: tuple[PlannedSource, ...]
     listings: tuple[str, ...]
     defects: tuple[RegistryDefect, ...]
+    stoplisted: tuple[StoplistedSource, ...]
+    """Машинные записи, исключённые стоп-листом (`SOURCE_STOPLIST`). НЕ
+    вычитается из `machine_total`: этот счёт сторожит `--expect-machine`,
+    то есть отвечает на вопрос «изменился ли файл», а стоп-лист — наша
+    политика, а не свойство файла (см. докстринг `SOURCE_STOPLIST`)."""
     dropped_fields: Mapping[str, int]
     parse_rule_fields: Mapping[str, int]
     notes: tuple[NoteEntry, ...]
@@ -378,6 +484,8 @@ class ImportReport:
     skipped_existing_names: tuple[str, ...]
     skipped_listing: int
     skipped_listing_names: tuple[str, ...]
+    skipped_stoplisted: int
+    stoplisted: tuple[StoplistedSource, ...]
     by_entry_point: Mapping[str, int]
     dropped_fields: Mapping[str, int]
     parse_rule_fields: Mapping[str, int]
@@ -541,6 +649,7 @@ def _plan_one(record: Mapping[str, Any]) -> PlannedSource | RegistryDefect:
         name=name,
         home_url=home_url,
         home_url_normalized=normalized.value,
+        home_url_host=normalized.host,
         entry_point_url=entry_point,
         entry_point_field=entry_point_field,
         type=source_type_of(entry_point_field),
@@ -564,6 +673,7 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
     machine: list[PlannedSource] = []
     listings: list[str] = []
     defects: list[RegistryDefect] = []
+    stoplisted: list[StoplistedSource] = []
     notes: list[NoteEntry] = []
     overridden: list[str] = []
     wordpress_rest: list[str] = []
@@ -588,6 +698,21 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
         planned = _plan_one(record)
         if isinstance(planned, RegistryDefect):
             defects.append(planned)
+            continue
+        # Стоп-лист проверяется здесь, а не в `_plan_one`: до этой строки запись
+        # уже прошла нормализацию (значит, домен у неё есть и он настоящий), а
+        # исключение по стоп-листу — не дефект адреса, и останавливать на нём
+        # весь импорт (как `RegistryDefects` делает для дефектов) нельзя —
+        # остальные записи файла ни при чём. Запись просто не идёт дальше в
+        # `machine`, но `machine_total` уже посчитан строкой выше и не
+        # уменьшается: см. докстринг `SOURCE_STOPLIST`.
+        stoplist_entry = stoplist_entry_for(planned.home_url_host)
+        if stoplist_entry is not None:
+            stoplisted.append(
+                StoplistedSource(
+                    name=name, domain=planned.home_url_host, reason=stoplist_entry.reason
+                )
+            )
             continue
         first_owner = seen_normalized.get(planned.home_url_normalized)
         if first_owner is not None:
@@ -627,6 +752,7 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
         machine=tuple(machine),
         listings=tuple(listings),
         defects=tuple(defects),
+        stoplisted=tuple(stoplisted),
         dropped_fields=dropped,
         parse_rule_fields=parse_rule_hits,
         notes=tuple(notes),
@@ -735,8 +861,9 @@ async def import_registry(
     return ImportReport(
         records_total=plan.records_total,
         # Дефектов здесь уже быть не может (проверено выше), поэтому
-        # `machine_total` и длина `machine` совпадают — берём первое как то,
-        # что описывает ВХОД, а не результат отбора.
+        # `machine_total` — это `len(machine) + len(stoplisted)`: счёт ПО ФАЙЛУ,
+        # что описывает ВХОД, а не результат ни отбора, ни нашей политики
+        # стоп-листа (см. докстринг `SOURCE_STOPLIST`).
         machine_total=plan.machine_total,
         imported=len(imported),
         imported_names=tuple(imported),
@@ -744,6 +871,8 @@ async def import_registry(
         skipped_existing_names=tuple(skipped_existing),
         skipped_listing=len(plan.listings),
         skipped_listing_names=plan.listings,
+        skipped_stoplisted=len(plan.stoplisted),
+        stoplisted=plan.stoplisted,
         by_entry_point=by_entry_point_of(plan.machine),
         dropped_fields=plan.dropped_fields,
         parse_rule_fields=plan.parse_rule_fields,
@@ -777,6 +906,14 @@ def format_report(report: ImportReport) -> str:
         f"  пропущено (листинги):            {report.skipped_listing:>4}"
         f"   причина: {LISTING_SKIP_REASON}"
     )
+    lines.append(
+        f"  пропущено (стоп-лист):           {report.skipped_stoplisted:>4}"
+        "   причина: заказчик решил не ввозить источник, см. ниже"
+    )
+    for stoplisted_item in report.stoplisted:
+        lines.append(
+            f"    {stoplisted_item.name} ({stoplisted_item.domain}): {stoplisted_item.reason}"
+        )
 
     lines.append("")
     lines.append("Разбивка МАШИННЫХ записей по точке входа (описывает вход, а не запись):")
@@ -856,6 +993,11 @@ def report_as_json(report: ImportReport) -> dict[str, Any]:
         "skipped_listing": report.skipped_listing,
         "skipped_listing_reason": LISTING_SKIP_REASON,
         "skipped_listing_names": list(report.skipped_listing_names),
+        "skipped_stoplisted": report.skipped_stoplisted,
+        "stoplisted": [
+            {"name": item.name, "domain": item.domain, "reason": item.reason}
+            for item in report.stoplisted
+        ],
         "by_entry_point": dict(report.by_entry_point),
         "entry_point_overrides_declared_type": list(report.entry_point_overrides_declared_type),
         "parse_rule_fields": dict(report.parse_rule_fields),

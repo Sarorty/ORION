@@ -56,9 +56,11 @@ from db_provisioning import (
 from import_registry import (
     DEFAULT_EXPECT_MACHINE,
     DROPPED_FIELD_REASONS,
+    SOURCE_STOPLIST,
     WORDPRESS_REST_PARSE_RULES,
     MachineCountMismatch,
     RegistryDefects,
+    StoplistEntry,
     dropped_fields_of,
     entry_point_of,
     import_registry,
@@ -571,9 +573,11 @@ async def test_the_real_registry_file_imports_seventy_two_machine_sources(
 ) -> None:
     """Счёт на боевых данных. Числа зафиксированы: 116 записей на входе, 72
     машинных (58 лент, 13 программных интерфейсов, 1 карта сайта), 44
-    листинга, ноль дефектов адресов. Это те самые 72 источника, на которых
-    считается приёмочная метрика, и любое их изменение обязано быть замечено
-    здесь, а не в метрике."""
+    листинга, ноль дефектов адресов. `machine_total` — это счёт ПО ФАЙЛУ, и
+    именно он сторожит `--expect-machine`; из этих 72 в базу едет 71: одна
+    запись, SecurityLab.ru, стоп-листа (см. раздел 11), а `--expect-machine`
+    остаётся 72, потому что он про то, изменился ли файл, а не про нашу
+    политику отказа от источника."""
     if not _REGISTRY_PATH.exists():
         pytest.skip(
             f"нет файла реестра предшественника ({_REGISTRY_PATH}). Он лежит ВНЕ "
@@ -591,14 +595,19 @@ async def test_the_real_registry_file_imports_seventy_two_machine_sources(
 
     assert report.records_total == 116
     assert report.machine_total == 72
-    assert report.imported == 72
+    assert report.imported == 71
     assert report.skipped_existing == 0
     assert report.skipped_listing == 44
-    assert report.by_entry_point == {"feed": 58, "api": 13, "sitemap": 1}
-    assert await _count_sources(session) == 72
+    assert report.by_entry_point == {"feed": 57, "api": 13, "sitemap": 1}
+    assert await _count_sources(session) == 71
     # Шесть пометок, машинная среди них ровно одна.
     assert len(report.notes) == 6
     assert [note.name for note in report.notes if note.machine] == ["Recorded Future"]
+    # SecurityLab.ru — за Qrator, приёмка этапа 1 дала 120/120 PAYWALL; заказчик
+    # решил не ввозить источник вовсе (16.08.2026). Не импортирован и не молча
+    # пропущен: назван в протоколе стоп-листа поимённо.
+    assert [item.name for item in report.stoplisted] == ["SecurityLab.ru"]
+    assert "SecurityLab.ru" not in report.imported_names
 
 
 async def test_the_real_registry_file_is_idempotent(session: AsyncSession) -> None:
@@ -611,8 +620,9 @@ async def test_the_real_registry_file_is_idempotent(session: AsyncSession) -> No
 
     again = await import_registry(session, records, now=_NOW, expect_machine=DEFAULT_EXPECT_MACHINE)
 
-    assert (again.imported, again.skipped_existing) == (0, 72)
-    assert await _count_sources(session) == 72
+    assert (again.imported, again.skipped_existing) == (0, 71)
+    assert await _count_sources(session) == 71
+    assert [item.name for item in again.stoplisted] == ["SecurityLab.ru"]
 
 
 def test_two_parse_rule_branches_are_dead_on_the_real_data() -> None:
@@ -1389,3 +1399,117 @@ async def test_the_key_counts_of_the_written_protocol_match_the_registry_in_the_
         f"листинг не отмечен пропущенным: skipped_listing={written['skipped_listing']}"
     )
     assert "интерфейсов без правил разбора: 0" in _collapsed(run.printed)
+
+
+# --- 11. Стоп-лист источников -------------------------------------------------
+#
+# Удаление строки из файла реестра ничего не гарантирует: `import_registry.py`
+# читает файл заново на КАЖДОМ запуске, а рабочая база пуста, поэтому источник,
+# просто вычеркнутый из данных, вернётся сам собой при следующей заливке.
+# Единственный отказ, переживающий это, — код, сторожимый сюитой. Здесь
+# проверяется, что запись стоп-листа (`SOURCE_STOPLIST`) НИКОГДА не попадает в
+# `plan.machine`, какой бы записью файла реестра её ни объявили.
+#
+# Тесты параметризованы ПО ВСЕМУ СПИСКУ, а не по одному домену: добавление
+# новой записи в `SOURCE_STOPLIST` подпадает под эту проверку само, без правки
+# теста (см. требование в задаче на удаление SecurityLab.ru).
+
+
+def _stoplisted_record(domain: str, **overrides: Any) -> dict[str, Any]:
+    """Синтетическая машинная запись (лента) на заданный домен — не боевые
+    данные, а форма, которая обязана попадать под стоп-лист сама по себе,
+    независимо от содержимого настоящего sources.json."""
+    return _feed_record(
+        name=f"стоп-лист {domain}",
+        url=f"https://{domain}/blog",
+        rss=f"https://{domain}/blog/rss.xml",
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize("entry", SOURCE_STOPLIST, ids=lambda entry: entry.domain)
+def test_a_stoplisted_domain_never_enters_the_import_plan(entry: StoplistEntry) -> None:
+    """Главный сторож задачи. Запись объявляет ленту — `is_machine_source`
+    пропускает её как обычный машинный источник, — и без исключения по
+    стоп-листу она попала бы прямиком в `plan.machine`."""
+    record = _stoplisted_record(entry.domain)
+    assert is_machine_source(record), "синтетическая запись обязана быть машинной сама по себе"
+
+    plan = plan_import([record])
+
+    assert plan.machine == (), (
+        f"домен {entry.domain!r} из стоп-листа попал в план импорта: {plan.machine}"
+    )
+    assert [item.domain for item in plan.stoplisted] == [entry.domain]
+    assert plan.stoplisted[0].reason == entry.reason
+    assert plan.stoplisted[0].name == f"стоп-лист {entry.domain}"
+
+
+@pytest.mark.parametrize("entry", SOURCE_STOPLIST, ids=lambda entry: entry.domain)
+def test_a_stoplisted_domain_is_matched_after_url_normalization(entry: StoplistEntry) -> None:
+    """Совпадение идёт по хосту ПОСЛЕ `normalize_url`, а не по сырой строке
+    файла: 'www.' и регистр не вправе спасти источник от стоп-листа — иначе
+    следующая редакция файла с чуть другим написанием домена вернула бы его."""
+    record = _stoplisted_record(f"WWW.{entry.domain.upper()}")
+
+    plan = plan_import([record])
+
+    assert plan.machine == ()
+    assert [item.domain for item in plan.stoplisted] == [entry.domain]
+
+
+def test_stoplisted_records_do_not_change_the_machine_count_or_refuse_the_import() -> None:
+    """Стоп-лист — не дефект реестра и не смена входных данных. Остальные
+    записи ввозятся как обычно, а `machine_total` (то самое число, которое
+    сторожит `--expect-machine`) остаётся счётом ПО ФАЙЛУ: если бы развёртывание
+    стоп-листа меняло его, включение стоп-листа само стало бы неотличимо от
+    правки sources.json."""
+    stoplisted = SOURCE_STOPLIST[0]
+    records = [_feed_record(), _stoplisted_record(stoplisted.domain)]
+
+    plan = plan_import(records)
+
+    assert plan.defects == ()
+    assert plan.machine_total == 2
+    assert len(plan.machine) == 1
+    assert plan.machine[0].name == "лента"
+    assert [item.domain for item in plan.stoplisted] == [stoplisted.domain]
+
+
+async def test_a_stoplisted_record_never_reaches_the_sources_table(
+    session: AsyncSession,
+) -> None:
+    """То же самое, но через полный `import_registry`: строка не появляется в
+    базе, остальные записи заходят как обычно, и протокол называет отказ
+    поимённо — не «пропущено 1», а «SecurityLab.ru: <причина>»."""
+    stoplisted = SOURCE_STOPLIST[0]
+    records = [_feed_record(), _stoplisted_record(stoplisted.domain)]
+
+    report = await import_registry(session, records, now=_NOW)
+
+    assert report.imported == 1
+    assert report.imported_names == ("лента",)
+    assert report.skipped_stoplisted == 1
+    assert [item.domain for item in report.stoplisted] == [stoplisted.domain]
+    assert report.stoplisted[0].reason == stoplisted.reason
+    (row,) = await _all_sources(session)
+    assert row.name == "лента", "запись стоп-листа всё же попала в таблицу sources"
+
+
+async def test_main_reports_a_stoplisted_source_by_name_and_writes_it_to_no_row(
+    main_scene: _MainScene,
+) -> None:
+    """Проводка через `main(argv)`: код 0 (импорт состоялся — стоп-лист не
+    повод отказать целиком), в реестре нет строки на стоп-листный домен, а
+    протокол называет её поимённо, чтобы куратор видел причину, а не только
+    недостачу счёта."""
+    stoplisted = SOURCE_STOPLIST[0]
+    records = [_feed_record(), _stoplisted_record(stoplisted.domain)]
+
+    run = await main_scene.run(records, "--expect-machine", "2")
+
+    assert run.code == 0, f"стоп-лист не должен останавливать импорт целиком: код {run.code}"
+    assert run.rows == ("лента",), f"запись стоп-листа попала в базу: {run.rows}"
+    assert stoplisted.domain in run.printed, (
+        "протокол не называет стоп-листный источник — куратор не узнает причину недостачи счёта"
+    )
