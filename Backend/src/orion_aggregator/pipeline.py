@@ -82,7 +82,7 @@ from orion_aggregator.collectors.registry import collector_for
 from orion_aggregator.config import Settings
 from orion_aggregator.domain.outcomes import Outcome, closes_the_address, closes_the_task
 from orion_aggregator.domain.source_state import SourceType
-from orion_aggregator.domain.url import NormalizedUrl, normalize_url
+from orion_aggregator.domain.url import NormalizedUrl, normalize_url, without_tracking_params
 from orion_aggregator.fetching.classify import BodyExpectation, bot_protection_header
 from orion_aggregator.fetching.downloader import Downloader, FetchResult, Validators
 from orion_aggregator.fetching.robots import (
@@ -1201,7 +1201,12 @@ class Pipeline:
         """
         depth = _task_sitemap_depth(task) + 1
         crawl_id = _task_crawl_id(task)
-        request_url = urljoin(result.final_url, entry.url_raw)
+        # Метки кампании снимаются и здесь, той же функцией и по той же причине,
+        # что у страниц (см. `_collect_from_entry_point`): вложенная карта сайта
+        # запрашивается так же, как страница, и запрет по метке отсёк бы её так
+        # же молча. Разделять два адреса запроса на «с наклейкой» и «без» значило
+        # бы завести две трактовки одного вопроса.
+        request_url = without_tracking_params(urljoin(result.final_url, entry.url_raw))
         if depth > self._settings.sitemap_max_depth:
             await journal.record(
                 stage=PipelineStage.COLLECT,
@@ -1597,7 +1602,17 @@ class Pipeline:
             # колонка `task.url_raw` — ключ записи о смерти задачи (её читают
             # оба пути — сторож аренды и `fail()`), а `payload` остаётся
             # соглашением конвейера с самим собой (`_process_fetch_page`).
-            request_url = urljoin(result.final_url, entry.url_raw)
+            #
+            # МЕТКИ КАМПАНИИ С АДРЕСА ЗАПРОСА СНИМАЮТСЯ, и это не уборка, а
+            # починка потери источника целиком: `Disallow: /*?*utm_` в
+            # `habr.com/robots.txt` отклонил все 40 ссылок ленты, хотя те же
+            # статьи без меток открыты и стоят в `<guid>` самой ленты. Разбор,
+            # замеры и граница «почему только вендорские префиксы, а не `ref`» —
+            # в `domain/url.without_tracking_params`. Снимается ЗДЕСЬ, до ворот,
+            # а не у загрузчика: ворота обязаны судить ровно тот адрес, по
+            # которому уйдёт запрос, — иначе мы либо теряем материал, либо идём
+            # туда, куда нас не пускали.
+            request_url = without_tracking_params(urljoin(result.final_url, entry.url_raw))
 
             # ВТОРОЕ место, где спрашиваются ворота вежливости, — постановка.
             # Запрещённый адрес не имеет права занимать очередь: разрешённым от

@@ -544,6 +544,129 @@ async def test_the_downloader_is_given_the_raw_address_not_the_normalized_one(
         assert [f.final_url for f in fetches] == [raw]
 
 
+async def test_a_campaign_tagged_feed_link_is_requested_without_its_tags(
+    session, pipeline, http_routes, recorded_requests
+):
+    """HABR: 40 АДРЕСОВ ИЗ 40, 100% ВЫПУСКА ИСТОЧНИКА, ОТКЛОНЁННЫЕ ВОРОТАМИ.
+
+    Сцена — приёмочный прогон этапа 1 дословно, включая правило: `habr.com`
+    объявляет `Disallow: /*?*utm_` в группе `User-agent: *`, а собственная
+    лента отдаёт ссылки с `?utm_campaign=…&utm_source=habrahabr&utm_medium=rss`.
+    Ворота спрашиваются об адресе, по которому мы СОБИРАЕМСЯ идти, и на
+    разукрашенном адресе честно отвечают «нельзя»: 40 решений стадии `gate` с
+    исходом `robots_disallowed` — единственные на весь прогон
+    (`docs/сверка-этапа-1-с-кодом.md:144-147`).
+
+    Владелец сайта при этом не запрещал ни статью, ни раздел: без меток
+    кампании тот же адрес открыт, и он же стоит в `<guid isPermaLink="true">`
+    самой ленты. Запрещена наклейка, которую мы сами не считаем частью адреса
+    (`TRACKING_PARAM_PREFIXES`), — значит и стучаться мы обязаны без неё.
+
+    Маршрут замощён ТОЛЬКО по чистому адресу: запрос с метками не найдёт
+    маршрута и получит 404, то есть «пошли по правильному адресу» проверяется
+    ответом, а не только списком запросов. Утверждений при этом три, и каждое
+    закрывает свой способ проиграть: отсутствие отказа ворот (иначе адрес не
+    дошёл бы до сети), сам ушедший запрос (иначе исход можно было бы поставить
+    и не ходя) и публикация с телом (иначе HTML не доехал бы до полки)."""
+    tagged = "https://a.example/blog/one/?utm_campaign=42&utm_source=rss&utm_medium=rss"
+    clean = "https://a.example/blog/one/"
+    http_routes["https://a.example/robots.txt"] = _Route(
+        200, "text/plain", body=b"User-agent: *\nDisallow: /*?*utm_\n"
+    )
+    http_routes["https://a.example/tagged-feed/"] = _Route(200, _ATOM, body=_atom_feed(tagged))
+    http_routes[clean] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
+    source = await _feed_source(session, "tagged", "https://a.example/tagged-feed/")
+
+    await crawl_source(pipeline, session, source)
+
+    refusals = [
+        d
+        for d in await _decisions(session, "https://a.example/blog/one")
+        if d.outcome == Outcome.ROBOTS_DISALLOWED
+    ]
+    assert refusals == [], (
+        "ворота отклонили адрес: запрос ушёл бы с метками кампании, "
+        f"причина — {refusals[0].reason if refusals else ''}"
+    )
+    requested = {str(r.url) for r in recorded_requests}
+    assert clean in requested, "запрос по чистому адресу не ушёл вовсе"
+    assert tagged not in requested, "запрос ушёл с метками кампании — ровно то, что запрещено"
+
+    publication = await _publication(session, "https://a.example/blog/one")
+    assert publication is not None
+    assert publication.outcome == Outcome.ACCEPTED
+    assert publication.content_sha256, "на полке нет тела: HTML до неё не доехал"
+    assert publication.url_raw == clean
+
+
+async def test_stripping_campaign_tags_leaves_every_other_parameter_alone(
+    session, pipeline, http_routes, recorded_requests
+):
+    """ГРАНИЦА ПРАВКИ ВЫШЕ, названная отдельной сценой: снимаются ТОЛЬКО
+    вендорские пространства отслеживания, и адрес запроса меняется ровно на
+    них.
+
+    `ref` в `TRACKING_PARAMS` есть, но с адреса запроса он НЕ снимается —
+    обычное слово сайт вправе использовать для маршрутизации, и решение это
+    принято раньше (см. соседний тест про нормализованный адрес). Здесь оба
+    вида параметров стоят в ОДНОЙ ссылке, поэтому «сняли лишнее» и «не сняли
+    нужное» проверяются одним запросом, а не двумя сценами, которые можно
+    починить порознь и неверно."""
+    tagged = "https://a.example/blog/two/?ref=rss&utm_source=letter&id=7"
+    expected = "https://a.example/blog/two/?ref=rss&id=7"
+    http_routes["https://a.example/mixed-feed/"] = _Route(200, _ATOM, body=_atom_feed(tagged))
+    http_routes[expected] = _Route(200, _HTML, body=_load_fixture("unit42_article_2.html"))
+    source = await _feed_source(session, "mixed", "https://a.example/mixed-feed/")
+
+    await crawl_source(pipeline, session, source)
+
+    requested = {str(r.url) for r in recorded_requests}
+    assert expected in requested, (
+        "адрес запроса собран не так: порядок параметров, `ref` и завершающий "
+        f"слэш обязаны остаться нетронутыми. Ушло: {sorted(requested)}"
+    )
+
+
+async def test_stripping_campaign_tags_does_not_leak_into_the_deduplication_key(
+    session, pipeline, http_routes, recorded_requests
+):
+    """СТРАЖ ГРАНИЦЫ: снятие меток кампании — это адрес ЗАПРОСА, а не ключ
+    дедупликации, и здесь это проверяется на параметре, где две функции
+    РАСХОДЯТСЯ. `ref` — вендорским префиксом не является, поэтому
+    `without_tracking_params` его нарочно СОХРАНЯЕТ (граница описана в
+    `domain/url.without_tracking_params`), а `normalize_url` — ключ
+    дедупликации — так же нарочно ОТБРАСЫВАЕТ (`ref` в `TRACKING_PARAMS`).
+
+    Если бы дедуп-ключ ошибочно строился из адреса запроса ПОСЛЕ снятия меток
+    (а не из `entry.url_normalized`, который считает `normalize_url` над
+    исходной ссылкой независимо), `ref` просочился бы в ключ. Тогда те же две
+    ссылки ленты, различающиеся только значением `ref`, получили бы РАЗНЫЕ
+    ключи — то есть одна и та же страница задвоилась бы, ровно дефект 3.2,
+    который уже был закрыт для нормализованного адреса и не имеет права
+    вернуться через новую функцию."""
+    article = "https://a.example/ref-twice"
+    http_routes["https://a.example/ref-twice-feed/"] = _Route(
+        200,
+        _ATOM,
+        body=_atom_feed(
+            f"{article}?ref=newsletter&utm_source=one",
+            f"{article}?ref=social&utm_source=two",
+        ),
+    )
+    http_routes[article] = _Route(200, _HTML, body=_load_fixture("unit42_article_1.html"))
+    source = await _feed_source(session, "ref-twice", "https://a.example/ref-twice-feed/")
+
+    await crawl_source(pipeline, session, source)
+
+    tasks = await session.execute(
+        select(func.count())
+        .select_from(Task)
+        .where(Task.kind == TaskKind.FETCH_PAGE, Task.url_normalized == article)
+    )
+    assert tasks.scalar_one() == 1, "ref просочился в ключ дедупликации: задача задвоилась"
+    assert len(await fetches_of(session, article)) == 1
+
+
 async def test_a_relative_feed_link_is_requested_against_the_final_feed_address(
     session, pipeline, http_routes, recorded_requests
 ):

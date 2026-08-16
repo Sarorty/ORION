@@ -9,6 +9,7 @@ from orion_aggregator.domain.url import (
     TRACKING_PARAMS,
     normalize_url,
     resolve_link,
+    without_tracking_params,
 )
 
 CANONICAL = "https://unit42.paloaltonetworks.com/threat-brief"
@@ -182,6 +183,61 @@ def test_nothing_beyond_the_listed_names_is_treated_as_tracking():
     поэтому список зафиксирован здесь буквально."""
     assert TRACKING_PARAMS == _TRACKING_PARAMS_EXPECTED
     assert TRACKING_PARAM_PREFIXES == _TRACKING_PARAM_PREFIXES_EXPECTED
+
+
+@pytest.mark.parametrize("prefix", sorted(_TRACKING_PARAM_PREFIXES_EXPECTED))
+def test_the_request_address_carries_no_vendor_campaign_tag(prefix):
+    """Адрес ЗАПРОСА (не ключа дедупликации) от вендорских меток очищается —
+    иначе `Disallow: /*?*utm_` у хоста отклоняет весь его выпуск, как это и
+    случилось с Habr на приёмочном прогоне этапа 1 (40 адресов из 40)."""
+    assert without_tracking_params(f"https://example.com/a?{prefix}source=x") == (
+        "https://example.com/a"
+    )
+
+
+@pytest.mark.parametrize("name", sorted(_TRACKING_PARAMS_EXPECTED))
+def test_the_request_address_keeps_every_name_that_is_only_a_dedup_key(name):
+    """ГРАНИЦА, И ОНА НЕ СОВПАДАЕТ С `_is_tracking_param` — намеренно.
+
+    `TRACKING_PARAMS` перечисляет ИМЕНА, и `ref` среди них: для сравнения он
+    шум, а для запроса — нет, потому что обычное слово сайт вправе использовать
+    для маршрутизации. Решение «в сеть уходит исходный адрес со всеми такими
+    параметрами» принято сверкой 3.2 и сторожится в
+    `tests/pipeline/test_gate_and_request_address.py`; здесь оно закреплено
+    поимённо, чтобы расширение очистки до имён было ОСОЗНАННЫМ, а не
+    случайным следствием правки одной строки: выброшенный маршрутизирующий
+    параметр даёт другую страницу МОЛЧА."""
+    address = f"https://example.com/a?{name}=x"
+    assert without_tracking_params(address) == address
+
+
+def test_the_request_address_changes_in_nothing_but_the_campaign_tags():
+    """Схема, регистр, завершающий слэш, порядок оставшихся параметров и
+    фрагмент обязаны пережить очистку побайтово: адрес запроса — не
+    каноническая форма, и любая «попутная» правка здесь есть ровно тот дефект
+    3.2, ради которого запрос и уехал с нормализованного адреса на исходный."""
+    assert (
+        without_tracking_params("http://A.Example/Path/?b=2&utm_medium=mail&a=1#part")
+        == "http://A.Example/Path/?b=2&a=1#part"
+    )
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://example.com/a?id=7",
+        "https://example.com/a/",
+        "https://example.com/a?",
+        "не адрес вовсе",
+    ],
+)
+def test_an_address_without_campaign_tags_is_returned_as_the_very_same_string(address):
+    """Нечего снимать — возвращается ТА ЖЕ строка, а не пересобранная.
+    Разбор и сборка обратно не идемпотентны на краях (пустой `?`, мусор вместо
+    адреса), и адрес, которого правка не касается, не имеет права измениться по
+    дороге. Проверяется тождеством объекта, а не равенством: равенство прошло бы
+    и на случайно совпавшей пересборке."""
+    assert without_tracking_params(address) is address
 
 
 def test_tracking_param_names_are_matched_regardless_of_their_case():
