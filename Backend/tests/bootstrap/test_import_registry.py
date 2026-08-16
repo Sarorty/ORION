@@ -1,10 +1,10 @@
-"""Сторожа импорта реестра предшественника (`scripts/import_registry.py`).
+"""Сторожа импорта реестра источников (`scripts/import_registry.py`).
 
-Импорт реестра — прод-путь приёмки: по нему в базе появляются те самые 72
-машинных источника, на которых считается приёмочная метрика. Значит, его
-правила отбора и отображения обязаны сторожиться сюитой, а не проверяться
-глазами на боевом прогоне: ошибка отбора здесь не падает, а тихо меняет
-состав подмножества, и расхождение со снимком обнаружилось бы уже метрикой.
+Импорт реестра — прод-путь приёмки: по нему в базе появляются машинные
+источники, на которых считается приёмочная метрика. Значит, его правила
+отбора и отображения обязаны сторожиться сюитой, а не проверяться глазами на
+боевом прогоне: ошибка отбора здесь не падает, а тихо меняет состав
+подмножества, и расхождение со снимком обнаружилось бы уже метрикой.
 
 Здесь два рода тестов, и они не заменяют друг друга:
 
@@ -12,8 +12,14 @@
   отображение полей. Синтетика умеет то, чего боевой файл не умеет: в нём
   нет ни записи с пустой строкой в `rss`, ни записи со всеми шестью ключами
   разбора сразу, ни битого адреса;
-* на НАСТОЯЩЕМ файле предшественника — счёт. Он лежит вне репозитория, в CI
-  его нет, поэтому такой тест пропускается по отсутствию файла, а не падает.
+* на НАСТОЯЩЕМ файле реестра (`registry/sources.json`) — счёт. До 17.08.2026
+  этот файл (тогда — реестр предшественника на 116 записей) лежал ВНЕ
+  репозитория, и тесты на нём пропускались по отсутствию файла (в CI его не
+  было). С переносом реестра в репозиторий (372 записи: 116 предшественника +
+  256 из выгрузки BD) файл есть всегда, поэтому пропуска здесь больше нет:
+  отсутствие файла или порча его состава роняют тест, а не молчат точкой в
+  выводе `-q`. Зависимость от внешнего каталога сторожится отдельно, кодом, а
+  не отсутствием файла, — раздел 12.
 
 ТРЕТИЙ РОД — СЦЕНЫ НА `main(argv)` (раздел 9), И ОН НЕ ИЗБЫТОЧЕН. Оба сторожа
 (`--expect-machine` и дефекты реестра) записаны в скрипте ДВАЖДЫ: внутри
@@ -29,7 +35,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
@@ -86,12 +91,13 @@ _NOW = datetime(2026, 8, 13, 12, 0, tzinfo=UTC)
 """Момент импорта. Задан явно, а не `datetime.now`: `next_crawl_at` проверяется
 на равенство, а плавающее «сейчас» превратило бы проверку в приблизительную."""
 
-_REGISTRY_PATH = Path(
-    os.environ.get("ORION_REGISTRY_FILE", "~/Desktop/ORION-данные/реестр/sources.json")
-).expanduser()
-"""Файл предшественника. Путь переопределяется переменной окружения — сам файл
-лежит ВНЕ репозитория (данные предшественника не наши и в git не едут), и
-прибивать его гвоздями к одной машине нельзя."""
+_REGISTRY_PATH = registry_tool.DEFAULT_REGISTRY_PATH
+"""Тот же файл, что `import_registry.py` читает по умолчанию, — единый
+источник истины о пути, а не вторая копия константы, которая могла бы
+разъехаться со скриптом. Файл лежит В РЕПОЗИТОРИИ (`registry/sources.json`) и
+обязан существовать всегда: тесты ниже, до 17.08.2026 пропускавшиеся при его
+отсутствии, теперь падают — отсутствующий файл значит порванный прод-путь
+приёмки, а не повод молчать."""
 
 
 def _feed_record(**overrides: Any) -> dict[str, Any]:
@@ -565,26 +571,21 @@ async def test_a_dry_run_counts_without_writing(session: AsyncSession) -> None:
     assert await _count_sources(session) == 0
 
 
-# --- 7. Настоящий файл предшественника --------------------------------------
+# --- 7. Настоящий файл реестра (`registry/sources.json`) --------------------
 
 
-async def test_the_real_registry_file_imports_seventy_two_machine_sources(
+async def test_the_real_registry_file_imports_every_machine_source_but_the_stoplisted_one(
     session: AsyncSession,
 ) -> None:
-    """Счёт на боевых данных. Числа зафиксированы: 116 записей на входе, 72
-    машинных (58 лент, 13 программных интерфейсов, 1 карта сайта), 44
-    листинга, ноль дефектов адресов. `machine_total` — это счёт ПО ФАЙЛУ, и
-    именно он сторожит `--expect-machine`; из этих 72 в базу едет 71: одна
-    запись, SecurityLab.ru, стоп-листа (см. раздел 11), а `--expect-machine`
-    остаётся 72, потому что он про то, изменился ли файл, а не про нашу
-    политику отказа от источника."""
-    if not _REGISTRY_PATH.exists():
-        pytest.skip(
-            f"нет файла реестра предшественника ({_REGISTRY_PATH}). Он лежит ВНЕ "
-            "репозитория (чужие данные, в git не едут), поэтому в CI этот тест "
-            "пропускается. Путь переопределяется переменной ORION_REGISTRY_FILE"
-        )
-
+    """Счёт на боевых данных. Числа зафиксированы: 372 записи на входе (116 —
+    реестр предшественника, 256 — добавлены 17.08.2026 из выгрузки BD), 328
+    машинных (303 ленты, 24 программных интерфейса, 1 карта сайта), 44
+    листинга (все — из предшественника, новые записи — все машинные), ноль
+    дефектов адресов. `machine_total` — это счёт ПО ФАЙЛУ, и именно он
+    сторожит `--expect-machine`; из этих 328 в базу едет 327: одна запись,
+    SecurityLab.ru, стоп-листа (см. раздел 11), а `--expect-machine` остаётся
+    328, потому что он про то, изменился ли файл, а не про нашу политику
+    отказа от источника."""
     records = load_records(_REGISTRY_PATH)
     plan = plan_import(records)
     assert plan.defects == (), f"адреса реестра не нормализуются: {plan.defects}"
@@ -593,14 +594,16 @@ async def test_the_real_registry_file_imports_seventy_two_machine_sources(
         session, records, now=_NOW, expect_machine=DEFAULT_EXPECT_MACHINE
     )
 
-    assert report.records_total == 116
-    assert report.machine_total == 72
-    assert report.imported == 71
+    assert report.records_total == 372
+    assert report.machine_total == 328
+    assert report.imported == 327
     assert report.skipped_existing == 0
     assert report.skipped_listing == 44
-    assert report.by_entry_point == {"feed": 57, "api": 13, "sitemap": 1}
-    assert await _count_sources(session) == 71
-    # Шесть пометок, машинная среди них ровно одна.
+    assert report.by_entry_point == {"feed": 302, "api": 24, "sitemap": 1}
+    assert await _count_sources(session) == 327
+    # Шесть пометок предшественника, машинная среди них ровно одна; новые 256
+    # записей поле note не объявляют вовсе (см. отчёт конвертации BD → формат
+    # предшественника), поэтому счёт не меняется расширением реестра.
     assert len(report.notes) == 6
     assert [note.name for note in report.notes if note.machine] == ["Recorded Future"]
     # SecurityLab.ru — за Qrator, приёмка этапа 1 дала 120/120 PAYWALL; заказчик
@@ -612,16 +615,13 @@ async def test_the_real_registry_file_imports_seventy_two_machine_sources(
 
 async def test_the_real_registry_file_is_idempotent(session: AsyncSession) -> None:
     """Тот же файл дважды: второй заход не пишет ничего."""
-    if not _REGISTRY_PATH.exists():
-        pytest.skip(f"нет файла реестра предшественника ({_REGISTRY_PATH})")
-
     records = load_records(_REGISTRY_PATH)
     await import_registry(session, records, now=_NOW, expect_machine=DEFAULT_EXPECT_MACHINE)
 
     again = await import_registry(session, records, now=_NOW, expect_machine=DEFAULT_EXPECT_MACHINE)
 
-    assert (again.imported, again.skipped_existing) == (0, 71)
-    assert await _count_sources(session) == 71
+    assert (again.imported, again.skipped_existing) == (0, 327)
+    assert await _count_sources(session) == 327
     assert [item.name for item in again.stoplisted] == ["SecurityLab.ru"]
 
 
@@ -630,12 +630,12 @@ def test_two_parse_rule_branches_are_dead_on_the_real_data() -> None:
     `date_class` и `exclude_patterns` объявлены ровно по одной записи, и обе
     эти записи — ЛИСТИНГИ. То есть на боевом файле обе ветки отображения не
     исполняются ни разу, и живыми их держат только синтетические тесты выше.
-    Если файл когда-нибудь изменится, этот тест скажет об этом вслух — а
-    молчаливо ожившая ветка означала бы, что правило разбора впервые поехало
-    в базу непроверенным."""
-    if not _REGISTRY_PATH.exists():
-        pytest.skip(f"нет файла реестра предшественника ({_REGISTRY_PATH})")
-
+    Оба ключа объявлены только в реестре предшественника: 256 записей,
+    добавленных из выгрузки BD, ни одного из шести ключей разбора не несут
+    вовсе (см. отчёт конвертации), поэтому расширение реестра число не
+    меняет. Если файл когда-нибудь изменится, этот тест скажет об этом вслух
+    — а молчаливо ожившая ветка означала бы, что правило разбора впервые
+    поехало в базу непроверенным."""
     plan = plan_import(load_records(_REGISTRY_PATH))
 
     assert plan.parse_rule_fields["date_class"] == 0
@@ -790,27 +790,28 @@ def test_a_source_whose_rules_have_no_api_section_fails_visibly() -> None:
     assert caught.value.outcome is Outcome.SOURCE_RULES_FAILED
 
 
-def test_the_real_registry_file_grants_the_shared_rules_to_fourteen_records() -> None:
-    """Счёт на боевых данных. В файле пятнадцать записей с ключом `api`;
-    четырнадцать из них — штатный WordPress REST, и ровно они получают набор.
-    Пятнадцатая — «ReversingLabs» (`/api/posts`) — не получает ничего, и это
-    ничем не грозит: в реестр она входит ЛЕНТОЙ.
+def test_the_real_registry_file_grants_the_shared_rules_to_twenty_five_records() -> None:
+    """Счёт на боевых данных. В файле двадцать шесть записей с ключом `api`
+    (пятнадцать — реестр предшественника, одиннадцать — добавлены 17.08.2026
+    из выгрузки BD); двадцать пять из двадцати шести — штатный WordPress REST,
+    и ровно они получают набор. «ReversingLabs» (`/api/posts`) — единственная,
+    что не получает ничего, и это ничем не грозит: в реестр она входит ЛЕНТОЙ.
+    Все одиннадцать новых записей типа api оказались тем же путём
+    `/wp-json/wp/v2/posts`, что и у предшественника, — совпадение состава
+    данных, а не особое правило для них.
 
     Про «ни одна лента набора не получила» — с оговоркой, и оговорка эта про
     данные, а не про код: одна получила. У «Fox-IT Blog» объявлены и лента, и
     интерфейс WordPress; собираем мы ленту, поэтому раздел `api` у неё верен и
     непрочитан. Тест называет её поимённо, чтобы вторая такая запись не
     появилась молча."""
-    if not _REGISTRY_PATH.exists():
-        pytest.skip(f"нет файла реестра предшественника ({_REGISTRY_PATH})")
-
     plan = plan_import(load_records(_REGISTRY_PATH))
     granted = set(plan.wordpress_rest_granted)
     api_sources = {item.name for item in plan.machine if item.type is SourceType.API}
     feeds = {item.name for item in plan.machine if item.type is SourceType.FEED}
 
-    assert len(plan.wordpress_rest_granted) == 14
-    assert len(api_sources) == 13
+    assert len(plan.wordpress_rest_granted) == 25
+    assert len(api_sources) == 24
     assert api_sources <= granted, (
         f"интерфейсы остались без правил разбора: {sorted(api_sources - granted)} — "
         "каждый из них не даст ни одной страницы"
@@ -834,15 +835,12 @@ async def test_the_real_registry_file_carries_the_shared_rules_into_the_column(
 ) -> None:
     """То же самое, но в базе: набор обязан доехать до колонки `parse_rules`
     целиком и вместе с сырыми полями предшественника, а не остаться в плане."""
-    if not _REGISTRY_PATH.exists():
-        pytest.skip(f"нет файла реестра предшественника ({_REGISTRY_PATH})")
-
     records = load_records(_REGISTRY_PATH)
     report = await import_registry(
         session, records, now=_NOW, expect_machine=DEFAULT_EXPECT_MACHINE
     )
 
-    assert len(report.wordpress_rest_granted) == 14
+    assert len(report.wordpress_rest_granted) == 25
     assert report.api_without_parse_rules == ()
     rows = {row.name: row for row in await _all_sources(session)}
     with_section = [name for name, row in rows.items() if "api" in (row.parse_rules or {})]
@@ -1512,4 +1510,72 @@ async def test_main_reports_a_stoplisted_source_by_name_and_writes_it_to_no_row(
     assert run.rows == ("лента",), f"запись стоп-листа попала в базу: {run.rows}"
     assert stoplisted.domain in run.printed, (
         "протокол не называет стоп-листный источник — куратор не узнает причину недостачи счёта"
+    )
+
+
+# --- 12. Реестр — часть репозитория, а не внешний каталог --------------------
+#
+# До 17.08.2026 реестр источников (`registry/sources.json`, тогда — 116
+# записей предшественника) жил ВНЕ репозитория
+# (`~/Desktop/ORION-данные/реестр/sources.json`): `--input` был `required=True`
+# именно потому, что умолчания у внешнего файла быть не могло, и импорт был
+# невозможен без ручного похода в каталог куратора — а значит, невозможен в
+# CI и на чужой машине без переменной `ORION_REGISTRY_FILE`. Раздел 7 выше
+# сторожит СОСТАВ файла; здесь — что путь к нему больше нигде не завязан на
+# конкретную машину.
+
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+"""Корень пакета (`Backend/`) — вычислен от расположения ЭТОГО файла
+(`tests/bootstrap/test_import_registry.py`), а не абсолютным путём одной
+машины: сторож обязан работать на любом клоне репозитория."""
+
+_FORBIDDEN_PATH_MARKERS: tuple[str, ...] = ("ORION-данные", "Desktop")
+"""Однозначные признаки жёстко зашитого пути к ВНЕШНЕМУ каталогу, а не слова
+вообще: до 17.08.2026 оба жили ровно в двух местах кода — примере команды в
+докстринге `import_registry.py` и умолчании `_REGISTRY_PATH` в этом файле.
+Историческим документам (`docs/`) эти слова разрешены — там протокол
+состоявшихся прогонов (например, `docs/приёмочный-прогон-этапа-1.md`,
+`docs/plans/...`), переписывать который значило бы исказить историю; здесь
+сторожатся КОД И ТЕСТЫ (`src/`, `scripts/`, `tests/`), которым доступ к
+внешнему каталогу отныне не нужен вовсе."""
+
+
+def test_the_default_input_path_points_inside_the_repository_registry() -> None:
+    """Главный сторож переноса реестра в репозиторий. Без `--input` скрипт
+    обязан читать файл ИЗ РЕПОЗИТОРИЯ, а не требовать похода во внешний
+    каталог: до этой правки `--input` был `required=True` именно потому, что
+    умолчания у внешнего файла быть не могло."""
+    args = registry_tool.parse_args([])
+
+    assert args.sources == _REPOSITORY_ROOT / "registry" / "sources.json"
+    assert args.sources.is_relative_to(_REPOSITORY_ROOT), (
+        f"путь реестра по умолчанию ({args.sources}) указывает вне репозитория"
+    )
+
+
+def test_no_python_source_or_test_hardcodes_a_path_to_the_external_catalog() -> None:
+    """Сторож всей задачи о переносе реестра, а не одного файла или одной
+    строки: ищет ПО ВСЕМУ дереву `src/`, `scripts/`, `tests/` буквальные
+    признаки внешнего каталога предшественника. Попадание — регресс независимо
+    от того, в каком именно файле он случился, а не только в `import_registry.py`
+    и в этом файле, где маркеры жили исторически.
+
+    СВОЙ ФАЙЛ ИСКЛЮЧЁН ИЗ ОБХОДА НАМЕРЕННО. Маркеры (`_FORBIDDEN_PATH_MARKERS`)
+    обязаны существовать здесь буквально, чтобы было что искать в остальных
+    файлах, — иначе сторож искал бы пустую строку. Их присутствие в СВОЁМ
+    тексте — инструмент находки, а не находка."""
+    self_path = Path(__file__).resolve()
+    hits: list[str] = []
+    for directory in ("src", "scripts", "tests"):
+        for path in (_REPOSITORY_ROOT / directory).rglob("*.py"):
+            if path.resolve() == self_path or "__pycache__" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            for marker in _FORBIDDEN_PATH_MARKERS:
+                if marker in text:
+                    hits.append(f"{path.relative_to(_REPOSITORY_ROOT)}: содержит {marker!r}")
+
+    assert hits == [], (
+        "код или тесты жёстко ссылаются на путь вне репозитория:\n" + "\n".join(hits)
     )
