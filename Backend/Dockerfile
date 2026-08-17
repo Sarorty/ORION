@@ -74,6 +74,14 @@ COPY alembic.ini ./
 COPY src/ src/
 COPY scripts/ scripts/
 COPY migrations/ migrations/
+# Реестр источников переехал в репозиторий 17.08.2026, и с этого дня
+# `scripts/import_registry.py` читает его по умолчанию из `registry/sources.json`
+# — то есть из пути ВНУТРИ образа. Без этой строки умолчание указывает в пустоту:
+# шаги 1–3 приёмочного протокола падают в контейнере на ненайденном файле, хотя
+# на хосте те же команды проходят. Проверено запуском: до правки
+# `docker run --rm --entrypoint ls backend-app:latest -la /app` каталога
+# `registry` не показывал вовсе.
+COPY registry/ registry/
 
 # Второй sync ставит уже сам пакет. Проект — пакет (hatchling, wheel-таргет
 # `src/orion_aggregator`), и `uv sync` ставит его editable по умолчанию, так
