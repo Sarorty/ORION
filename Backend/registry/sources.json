@@ -1,0 +1,2793 @@
+{
+  "sources": [
+    {
+      "name": "Krebs on Security",
+      "url": "https://krebsonsecurity.com",
+      "rss": "https://krebsonsecurity.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "The DFIR Report",
+      "url": "https://thedfirreport.com/reports/",
+      "api": "https://thedfirreport.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Talos Intelligence",
+      "url": "https://blog.talosintelligence.com",
+      "rss": "https://blog.talosintelligence.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "F6",
+      "url": "https://www.f6.ru/blog/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "\\d{1,2}\\s+[а-я]+,\\s+\\d{4}",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1,
+      "note": "No connection(VPN)"
+    },
+    {
+      "name": "Unit 42",
+      "url": "https://unit42.paloaltonetworks.com/category/threat-research/",
+      "rss": "https://unit42.paloaltonetworks.com/category/threat-research/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Mandiant (Google Cloud)",
+      "url": "https://cloud.google.com/security/resources?topic=Threat%20Intelligence",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_class": "dEogG",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "CYFIRMA",
+      "url": "https://www.cyfirma.com/research/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<date>Published On : (\\d{4}-\\d{2}-\\d{2})</date>",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "BI.ZONE",
+      "url": "https://bi.zone/expertise/blog/",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1
+    },
+    {
+      "name": "CrowdStrike",
+      "url": "https://www.crowdstrike.com/en-us/blog/category.counter-adversary-operations/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1,
+      "note": "No connection(VPN)"
+    },
+    {
+      "name": "SentinelOne",
+      "url": "https://www.sentinelone.com/blog",
+      "rss": "https://www.sentinelone.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "SecureList (Kaspersky)",
+      "url": "https://securelist.com/category/soc-ti-and-ir-posts/",
+      "api": "https://securelist.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Check Point Research",
+      "url": "https://research.checkpoint.com/",
+      "rss": "https://research.checkpoint.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Intezer",
+      "url": "https://intezer.com/blog",
+      "api": "https://intezer.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "ReversingLabs",
+      "url": "https://www.reversinglabs.com/blog",
+      "rss": "https://www.reversinglabs.com/blog/rss.xml",
+      "api": "https://www.reversinglabs.com/api/posts",
+      "type": "api",
+      "date_source": "publishedAt",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Bleeping Computer",
+      "url": "https://www.bleepingcomputer.com/news/security/",
+      "rss": "https://www.bleepingcomputer.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Abuse.ch",
+      "url": "https://abuse.ch/blog",
+      "rss": "https://abuse.ch/rss/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Malwarebytes Labs",
+      "url": "https://www.malwarebytes.com/blog/category/news",
+      "api": "https://www.malwarebytes.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Elastic Security Labs",
+      "url": "https://www.elastic.co/security-labs/topics/threat-intelligence",
+      "rss": "https://www.elastic.co/blog/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Microsoft Security",
+      "url": "https://www.microsoft.com/en-us/security/blog/topic/threat-intelligence/",
+      "rss": "https://www.microsoft.com/en-us/security/blog/topic/threat-intelligence/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "AWS Security",
+      "url": "https://aws.amazon.com/blogs/security",
+      "rss": "https://aws.amazon.com/blogs/security/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 3
+    },
+    {
+      "name": "NTT Security",
+      "url": "https://sect.iij.ad.jp/en/cat/malware-analysis/",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Eclypsium",
+      "url": "https://eclypsium.com/blog",
+      "rss": "https://eclypsium.com/category/blog/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "SecureList RU",
+      "url": "https://securelist.ru/threat-categories/",
+      "rss": "https://securelist.ru/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1
+    },
+    {
+      "name": "SecureList RU TR",
+      "url": "https://securelist.ru/tr/",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1
+    },
+    {
+      "name": "RT Solar",
+      "url": "https://rt-solar.ru/solar-4rays/blog/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "\\d{2}\\.\\d{2}\\.\\d{4}",
+      "date_format": "%d.%m.%Y",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1
+    },
+    {
+      "name": "ThreatFabric",
+      "url": "https://www.threatfabric.com/blogs",
+      "rss": "https://www.threatfabric.com/blogs/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Arctic Wolf",
+      "url": "https://arcticwolf.com/resources/blog",
+      "api": "https://arcticwolf.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Fortinet Blog",
+      "url": "https://www.fortinet.com/bin/fortinet/allnewsxml",
+      "type": "sitemap",
+      "filter_url": "/blog/",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Sophos News",
+      "url": "https://news.sophos.com",
+      "rss": "https://www.sophos.com/en-us/blog/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Trend Micro",
+      "url": "https://www.trendmicro.com/vinfo/us/security/news",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Bitdefender Labs",
+      "url": "https://www.bitdefender.com/en-us/blog/labs/",
+      "rss": "https://www.bitdefender.com/nuxt/api/en-us/rss/labs/iot-research/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Bitdefender Business Insights",
+      "url": "https://www.bitdefender.com/en-us/blog/businessinsights/",
+      "rss": "https://www.bitdefender.com/nuxt/api/en-us/rss/businessinsights/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "ESET WeLiveSecurity",
+      "url": "https://www.welivesecurity.com/en/",
+      "rss": "https://www.welivesecurity.com/en/rss/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Gen Digital Research",
+      "url": "https://www.gendigital.com/blog/insights/research",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "NCC Group Research",
+      "url": "https://research.nccgroup.com/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "day_month_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "WithSecure Labs",
+      "url": "https://labs.withsecure.com/publications",
+      "rss": "https://www.withsecure.com/en/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Fox-IT Blog",
+      "url": "https://blog.fox-it.com",
+      "rss": "https://blog.fox-it.com/feed/",
+      "api": "https://blog.fox-it.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "NVISO Labs",
+      "url": "https://blog.nviso.eu",
+      "api": "https://blog.nviso.eu/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Dark Reading",
+      "url": "https://www.darkreading.com/threat-intelligence",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "SecurityWeek",
+      "url": "https://www.securityweek.com/category/threat-intelligence/",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1,
+      "note": "No connection(VPN)"
+    },
+    {
+      "name": "Recorded Future",
+      "url": "https://www.recordedfuture.com/blog",
+      "rss": "https://www.recordedfuture.com/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1,
+      "note": "No connection(VPN)"
+    },
+    {
+      "name": "Flashpoint",
+      "url": "https://flashpoint.io/blog",
+      "rss": "https://flashpoint.io/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "ZDI Upcoming Advisories",
+      "url": "https://www.zerodayinitiative.com/advisories/upcoming/",
+      "rss": "https://www.zerodayinitiative.com/rss/upcoming/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "ZDI Blog",
+      "url": "https://www.zerodayinitiative.com/blog",
+      "rss": "https://www.zerodayinitiative.com/blog/?format=rss",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Rapid7",
+      "url": "https://www.rapid7.com/blog/?blog_category=Threat+Research",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Qualys",
+      "url": "https://blog.qualys.com/vulnerabilities-threat-research",
+      "rss": "https://blog.qualys.com/vulnerabilities-threat-research/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Tenable",
+      "url": "https://www.tenable.com/blog/search?field_blog_section_tid=49&combine=",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "CISA",
+      "url": "https://www.cisa.gov",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en"
+    },
+    {
+      "name": "NCSC UK",
+      "url": "https://www.ncsc.gov.uk",
+      "rss": "https://www.ncsc.gov.uk/api/1/services/v1/all-rss-feed.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en"
+    },
+    {
+      "name": "Xakep.ru",
+      "url": "https://xakep.ru",
+      "rss": "https://xakep.ru/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru"
+    },
+    {
+      "name": "Anti-Malware.ru",
+      "url": "https://anti-malware.ru",
+      "rss": "https://www.anti-malware.ru/news1/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru"
+    },
+    {
+      "name": "SecurityLab.ru",
+      "url": "https://www.securitylab.ru",
+      "rss": "https://www.securitylab.ru/_services/export/rss/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru"
+    },
+    {
+      "name": "guardsix",
+      "url": "https://guardsix.com/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "dd_mm_yyyy",
+      "date_pattern": "\\d{1,2}\\s+[а-я]+,\\s+\\d{4}",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1
+    },
+    {
+      "name": "Habr - Information Security",
+      "url": "https://habr.com/ru/flows/information_security/articles/",
+      "rss": "https://habr.com/ru/rss/flows/information_security/articles/?fl=ru",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 2
+    },
+    {
+      "name": "PT Swarm",
+      "url": "https://swarm.ptsecurity.com",
+      "rss": "https://swarm.ptsecurity.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru"
+    },
+    {
+      "name": "F.A.C.C.T.",
+      "url": "https://www.facct.ru/blog/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "dd_mm_yyyy",
+      "date_pattern": "\\d{1,2}\\s+[а-я]+,\\s+\\d{4}",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1,
+      "note": "Site returns 403, may need proper User-Agent and headers"
+    },
+    {
+      "name": "Positive Technologies Research",
+      "url": "https://ptsecurity.com/research/pt-esc-threat-intelligence/",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "dd_mm_yyyy",
+      "date_pattern": "\\d{1,2}\\s+[а-я]+\\s+\\d{4}",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 1
+    },
+    {
+      "name": "InfoWatch",
+      "url": "https://www.infowatch.ru/analytics",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_format": "dd_mm_yyyy",
+      "date_pattern": "\\d{2}\\s+[а-я]+\\s+\\d{4}",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 2
+    },
+    {
+      "name": "Kaspersky Daily",
+      "url": "https://www.kaspersky.ru/blog/",
+      "rss": "https://www.kaspersky.ru/blog/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ru",
+      "priority": 2
+    },
+    {
+      "name": "Kaspersky ICS CERT",
+      "url": "https://ics-cert.kaspersky.ru",
+      "api": "https://ics-cert.kaspersky.ru/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "JFrog Research",
+      "url": "https://research.jfrog.com",
+      "rss": "https://jfrog.com/blog/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Aryaka",
+      "url": "https://www.aryaka.com/threat-research-lab/",
+      "type": "html",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "SANS ISC",
+      "url": "https://isc.sans.edu/diaryarchive.html",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "Published</b>:\\s*(\\d{4}-\\d{2}-\\d{2})\\.",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en"
+    },
+    {
+      "name": "Dragos",
+      "url": "https://www.dragos.com/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<div class=\"Page-datePublished\">([A-Z][a-z]+\\s+\\d{1,2},\\s+\\d{4})",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Industrial Cyber",
+      "url": "https://industrialcyber.co",
+      "api": "https://industrialcyber.co/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "ThreatPost",
+      "url": "https://threatpost.com",
+      "api": "https://threatpost.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Cyble",
+      "url": "https://cyble.com/blog",
+      "rss": "https://cyble.com/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Group-IB",
+      "url": "https://www.group-ib.com/",
+      "rss": "https://www.group-ib.com/feed/blogfeed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Permiso",
+      "url": "https://permiso.io/blog",
+      "rss": "https://permiso.io/blog/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Newton Paul",
+      "url": "https://newtonpaul.com/blog",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Lorenzo Meacci",
+      "url": "https://lorenzomeacci.com/blog-list",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "\\d{1,2}/\\d{1,2}/\\d{4}",
+      "date_format": "%m/%d/%Y",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Step Security",
+      "url": "https://www.stepsecurity.io/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<p class=\"text-size-small\">([A-Z][a-z]+\\s+\\d{1,2},\\s+\\d{4})</p>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Netskope Threat Labs",
+      "url": "https://www.netskope.com/the-lens/threat-research",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<div class=\"hero-two-column__date\">([A-Z][a-z]+\\s+\\d{1,2},\\s+\\d{4})</div>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Lumen Blog",
+      "url": "https://www.lumen.com/blog/en-us/home",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<div class=\"eyebrow\"><p>([A-Z][a-z]+ \\d{1,2}, \\d{4})</p></div>|<div class=\"published-details\">Published on ([A-Z][a-z]+ \\d{1,2}, \\d{4})",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Cookie Engineer",
+      "url": "https://cookie.engineer/weblog",
+      "rss": "https://cookie.engineer/weblog/feed.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "CloudSEK",
+      "url": "https://cloudsek.com/blog",
+      "rss": "https://www.cloudsek.com/blog/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Derp Research",
+      "url": "https://www.derp.ca/research",
+      "rss": "https://www.derp.ca/feed.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Opensource malware",
+      "url": "https://opensourcemalware.com/blog",
+      "rss": "https://opensourcemalware.com/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Point Wild",
+      "url": "https://www.pointwild.com/threat-intelligence",
+      "api": "https://www.pointwild.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Flare IO",
+      "url": "https://flare.io/learn/resources/blog",
+      "rss": "https://flare.io/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Intrinsec",
+      "url": "https://www.intrinsec.com/blog/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<span class=\"ui-blog-date ui-published\">([A-Z][a-z]+ \\d{1,2}, \\d{4})</span>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "IBM X-Force",
+      "url": "https://www.ibm.com/think/x-force",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "Published\\s+(\\d{1,2}\\s+[A-Z][a-z]+\\s+\\d{4})",
+      "date_format": "day_month_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Cofense",
+      "url": "https://cofense.com/blog",
+      "rss": "https://cofense.com/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Alyac Blog",
+      "url": "https://blog.alyac.co.kr",
+      "rss": "https://blog.alyac.co.kr/rss",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "ko",
+      "priority": 3
+    },
+    {
+      "name": "GData",
+      "url": "https://www.gdatasoftware.com/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "<p class=\"nm-article-subtitle\">\\s*(\\d{2}\\/\\d{2}\\/\\d{4})\\s*<\\/p>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Endor Labs",
+      "url": "https://www.endorlabs.com/blog",
+      "rss": "https://www.endorlabs.com/learn/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Socket",
+      "url": "https://socket.dev/blog",
+      "rss": "https://socket.dev/api/blog/feed.json",
+      "type": "rss",
+      "date_source": "date_published",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Snyk",
+      "url": "https://snyk.io/blog",
+      "rss": "https://snyk.io/blog/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Aqua Security",
+      "url": "https://www.aquasec.com/blog/",
+      "rss": "https://www.aquasec.com/category/research/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Wiz",
+      "url": "https://www.wiz.io/blog",
+      "rss": "https://www.wiz.io/feed/tag/research/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Orca Security",
+      "url": "https://orca.security/resources/blog",
+      "api": "https://orca.security/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_pattern": "<time\\s+class=\"post-header__date\"\\s+datetime=\"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[-+][0-9]{2}:[0-9]{2})\"",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Claroty Team82",
+      "url": "https://claroty.com/team82/research",
+      "rss": "https://claroty.com/team82/disclosure-dashboard/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Volexity",
+      "url": "https://www.volexity.com/blog",
+      "api": "https://www.volexity.com/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "SecureWorks",
+      "url": "https://www.secureworks.com/blog",
+      "rss": "https://www.secureworks.com/feed",
+      "type": "rss",
+      "date_pattern": "<p\\s+class=\"body-small[^\\\"]*\">([A-Z][a-z]+\\s+\\d{1,2},\\s+\\d{4})</p>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Red Canary",
+      "url": "https://redcanary.com/blog",
+      "rss": "https://redcanary.com/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "ReliaQuest",
+      "url": "https://www.reliaquest.com/blog",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Huntress",
+      "url": "https://www.huntress.com/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "[A-Z][a-z]+ \\d{1,2}, \\d{4}",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Binary Defense",
+      "url": "https://www.binarydefense.com/resources/blog",
+      "type": "html",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Anomali",
+      "url": "https://www.anomali.com/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "[A-Z][a-z]+ \\d{1,2}, \\d{4}",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "EclecticIQ",
+      "url": "https://blog.eclecticiq.com",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "class=\"[^\"]*c-copy[^\"]*\">([A-Z][a-z]+ \\d{1,2}, \\d{4})</div>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Sekoia",
+      "url": "https://blog.sekoia.io",
+      "rss": "https://blog.sekoia.io/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Genians Blog",
+      "url": "https://www.genians.co.kr/blog/threat_intelligence",
+      "rss": "https://www.genians.co.kr/blog/threat_intelligence/rss.xml",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "Cato Networks",
+      "url": "https://www.catonetworks.com/blog/",
+      "rss": "https://www.catonetworks.com/feed/",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "Hunt.io Blog",
+      "url": "https://hunt.io/blog",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "iso",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "SOCRadar",
+      "url": "https://socradar.io/blog",
+      "rss": "https://socradar.io/feed",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "Ctrl Alt Intel",
+      "url": "https://ctrlaltintel.com/categories/#research",
+      "rss": "https://ctrlaltintel.com/feed.xml",
+      "type": "rss",
+      "date_source": "published",
+      "date_format": "atom",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Acronis TRU",
+      "url": "https://www.acronis.com/en/tru/posts/",
+      "type": "html",
+      "date_pattern": "<span\\s+[^>]*data-slice-name=\"blog-date-localized\"[^>]*>\\s*([A-Z][a-z]+\\s+\\d{1,2},\\s+\\d{4})\\s*</span>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1
+    },
+    {
+      "name": "Darktrace Blog",
+      "url": "https://www.darktrace.com/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "text-size-small text-color-grey\">([A-Z][a-z]+ \\d{1,2}, \\d{4})</div>",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "Seqrite Blog",
+      "url": "https://www.seqrite.com/blog",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "%Y-%m-%d",
+      "enabled": true,
+      "priority": 2,
+      "timeout": 90,
+      "note": "No connection(VPN)"
+    },
+    {
+      "name": "Iverify",
+      "url": "https://iverify.io/blog",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "IC3 (FBI)",
+      "url": "https://www.ic3.gov",
+      "rss": "https://www.ic3.gov/CSA/RSS",
+      "type": "rss",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "lang": "en",
+      "priority": 1,
+      "category": "government"
+    },
+    {
+      "name": "Synaptic Systems",
+      "url": "https://blog.synapticsystems.de",
+      "api": "https://blog.synapticsystems.de/wp-json/wp/v2/posts",
+      "type": "api",
+      "date_source": "date",
+      "date_format": "iso",
+      "enabled": true,
+      "lang": "en",
+      "priority": 2
+    },
+    {
+      "name": "Aikido Security",
+      "url": "https://www.aikido.dev/blog",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "[A-Z][a-z]+ \\d{1,2}, \\d{4}",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "K7 Computing Labs",
+      "url": "https://labs.k7computing.com/index.php/lab-blog/",
+      "type": "html",
+      "date_source": "html_regex",
+      "date_pattern": "[A-Z][a-z]+ \\d{1,2}, \\d{4}",
+      "date_format": "month_day_year",
+      "enabled": true,
+      "priority": 2,
+      "exclude_patterns": [
+        "/vulnerability/",
+        "/category/vulnerability"
+      ]
+    },
+    {
+      "name": "www.intel471.com",
+      "url": "https://www.intel471.com/blog/categories/threat-hunting",
+      "rss": "https://www.intel471.com/blog/feed",
+      "date_source": "pubDate",
+      "date_format": "rfc2822",
+      "enabled": true,
+      "priority": 3,
+      "type": "rss",
+      "added_from_discovery": true,
+      "added_at": "2026-03-18T07:13:45.783026",
+      "quality_score": 45,
+      "avg_score": 54.0
+    },
+    {
+      "name": "www.infosecurity-magazine.com",
+      "url": "https://www.infosecurity-magazine.com/blogs/",
+      "type": "html",
+      "date_source": "time_tag",
+      "date_format": "iso",
+      "enabled": true,
+      "priority": 2
+    },
+    {
+      "name": "4hou.com",
+      "url": "https://4hou.com/",
+      "rss": "https://www.4hou.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "9to5mac.com",
+      "url": "https://9to5mac.com/",
+      "rss": "https://9to5mac.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "acronis.com",
+      "url": "https://acronis.com/",
+      "rss": "https://www.acronis.com/en-us/blog/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "adex.com",
+      "url": "https://adex.com/",
+      "rss": "https://adex.com/blog/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "aibaranov.github.io",
+      "url": "https://aibaranov.github.io/armyplus/",
+      "rss": "https://aibaranov.github.io/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "aikido.dev",
+      "url": "https://aikido.dev/",
+      "rss": "https://www.aikido.dev/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "allsydevs.com",
+      "url": "https://allsydevs.com/",
+      "rss": "https://allsydevs.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "alyacofficialblog.tistory.com",
+      "url": "https://alyacofficialblog.tistory.com/",
+      "rss": "https://alyacofficialblog.tistory.com/rss",
+      "type": "rss"
+    },
+    {
+      "name": "analyst1.com",
+      "url": "https://analyst1.com/",
+      "api": "https://analyst1.com/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "antiy.net",
+      "url": "https://antiy.net/",
+      "rss": "https://www.antiy.net/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "api2.cloudns.net",
+      "url": "https://api2.cloudns.net/",
+      "rss": "https://www.cloudns.net/rss",
+      "type": "rss"
+    },
+    {
+      "name": "aryaka.com",
+      "url": "https://aryaka.com/",
+      "rss": "https://www.aryaka.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "asec.ahnlab.com",
+      "url": "https://asec.ahnlab.com/",
+      "rss": "https://asec.ahnlab.com/ko/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "attackd.com",
+      "url": "https://attackd.com/",
+      "rss": "https://attackd.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "attackiq.com",
+      "url": "https://attackiq.com/",
+      "rss": "https://www.attackiq.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "avertium.com",
+      "url": "https://avertium.com/",
+      "rss": "https://www.avertium.com/flash-notices/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "bfore.ai",
+      "url": "https://bfore.ai/",
+      "rss": "https://bfore.ai/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "bishopfox.com",
+      "url": "https://bishopfox.com/",
+      "rss": "https://bishopfox.com/feeds/technology.rss",
+      "type": "rss"
+    },
+    {
+      "name": "bitsight.com",
+      "url": "https://bitsight.com/",
+      "rss": "https://www.bitsight.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blackfog.com",
+      "url": "https://blackfog.com/",
+      "rss": "https://www.blackfog.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "blog.amberwolf.com",
+      "url": "https://blog.amberwolf.com/",
+      "rss": "https://blog.amberwolf.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.apnic.net",
+      "url": "https://blog.apnic.net/",
+      "rss": "https://blog.apnic.net/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "blog.atsika.ninja",
+      "url": "https://blog.atsika.ninja/",
+      "rss": "https://blog.atsika.ninja/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.axelarator.net",
+      "url": "https://blog.axelarator.net/",
+      "rss": "https://blog.axelarator.net/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.bushidotoken.net",
+      "url": "https://blog.bushidotoken.net/",
+      "rss": "https://blog.bushidotoken.net/feeds/posts/default",
+      "type": "rss"
+    },
+    {
+      "name": "blog.calif.io",
+      "url": "https://blog.calif.io/",
+      "rss": "https://blog.calif.io/feed",
+      "type": "rss"
+    },
+    {
+      "name": "blog.confiant.com",
+      "url": "https://blog.confiant.com/",
+      "rss": "https://blog.confiant.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "blog.deception.pro",
+      "url": "https://blog.deception.pro/",
+      "rss": "https://blog.deception.pro/blog?format=rss",
+      "type": "rss"
+    },
+    {
+      "name": "blog.eclecticiq.com",
+      "url": "https://blog.eclecticiq.com/",
+      "rss": "https://blog.eclecticiq.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.exatrack.com",
+      "url": "https://blog.exatrack.com/",
+      "rss": "https://blog.exatrack.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.fndsec.net",
+      "url": "https://blog.fndsec.net/",
+      "rss": "https://blog.fndsec.net/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "blog.gdatasoftware.com",
+      "url": "https://blog.gdatasoftware.com/",
+      "rss": "https://feeds.feedblitz.com/GDataSecurityBlog-DE&x=1",
+      "type": "rss"
+    },
+    {
+      "name": "blog.himanshuanand.com",
+      "url": "https://blog.himanshuanand.com/",
+      "rss": "https://blog.himanshuanand.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.knowbe4.com",
+      "url": "https://blog.knowbe4.com/",
+      "rss": "https://blog.knowbe4.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.lukeacha.com",
+      "url": "https://blog.lukeacha.com/",
+      "rss": "https://blog.lukeacha.com/feeds/posts/default",
+      "type": "rss"
+    },
+    {
+      "name": "blog.nicter.jp",
+      "url": "https://blog.nicter.jp/",
+      "rss": "https://blog.nicter.jp/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.polyswarm.io",
+      "url": "https://blog.polyswarm.io/",
+      "rss": "https://blog.polyswarm.io/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.pulsedive.com",
+      "url": "https://blog.pulsedive.com/",
+      "rss": "https://blog.pulsedive.com/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "blog.reconinfosec.com",
+      "url": "https://blog.reconinfosec.com/",
+      "rss": "https://blog.reconinfosec.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blogs.infoblox.com",
+      "url": "https://blogs.infoblox.com/",
+      "rss": "https://www.infoblox.com/blog/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "blog.sshh.io",
+      "url": "https://blog.sshh.io/",
+      "rss": "https://blog.sshh.io/feed",
+      "type": "rss"
+    },
+    {
+      "name": "blog.sucuri.net",
+      "url": "https://blog.sucuri.net/",
+      "rss": "https://blog.sucuri.net/feed",
+      "type": "rss"
+    },
+    {
+      "name": "blog.technopathy.club",
+      "url": "https://blog.technopathy.club/",
+      "rss": "https://blog.technopathy.club/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "blog.xlab.qianxin.com",
+      "url": "https://blog.xlab.qianxin.com/",
+      "rss": "https://blog.xlab.qianxin.com/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "blog.zsec.uk",
+      "url": "https://blog.zsec.uk/",
+      "rss": "https://blog.zsec.uk/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "bluecyber.hashnode.dev",
+      "url": "https://bluecyber.hashnode.dev/mustang-panda-x-plugx-analysis-of-the-january-2026-sample-a-multi-layer-execution-chain/",
+      "rss": "https://bluecyber.hashnode.dev/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "brennan.day",
+      "url": "https://brennan.day/",
+      "rss": "https://brennan.day/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "brutecat.com",
+      "url": "https://brutecat.com/",
+      "rss": "https://brutecat.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "buaq.net",
+      "url": "https://buaq.net/",
+      "rss": "https://buaq.net/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "catalyst.prodaft.com",
+      "url": "https://catalyst.prodaft.com/",
+      "rss": "https://catalyst.prodaft.com/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "censys.com",
+      "url": "https://censys.com/",
+      "rss": "https://censys.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cert-agid.gov.it",
+      "url": "https://cert-agid.gov.it/",
+      "rss": "https://cert-agid.gov.it/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cert.pl",
+      "url": "https://cert.pl/",
+      "rss": "https://cert.pl/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "cert.ssi.gouv.fr",
+      "url": "https://cert.ssi.gouv.fr/",
+      "rss": "https://cert.ssi.gouv.fr/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "checkmarx.com",
+      "url": "https://checkmarx.com/",
+      "rss": "https://checkmarx.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cisa.gov",
+      "url": "https://cisa.gov/",
+      "rss": "https://www.cisa.gov/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "cisecurity.org",
+      "url": "https://cisecurity.org/",
+      "rss": "https://www.cisecurity.org/feed/blog",
+      "type": "rss"
+    },
+    {
+      "name": "cisoclub.ru",
+      "url": "https://cisoclub.ru/",
+      "api": "https://cisoclub.ru/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "citizenlab.ca",
+      "url": "https://citizenlab.ca/",
+      "rss": "https://citizenlab.ca/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cloud.google.com",
+      "url": "https://cloud.google.com/",
+      "rss": "https://cloudblog.withgoogle.com/topics/threat-intelligence/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "cnews.ru",
+      "url": "https://cnews.ru/",
+      "rss": "https://www.cnews.ru/inc/rss/biz.xml",
+      "type": "rss"
+    },
+    {
+      "name": "codeaintel.com",
+      "url": "https://codeaintel.com/",
+      "rss": "https://www.codeaintel.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "cognyte.com",
+      "url": "https://cognyte.com/",
+      "rss": "https://www.cognyte.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "conscia.com",
+      "url": "https://conscia.com/",
+      "rss": "https://conscia.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "core-jmp.org",
+      "url": "https://core-jmp.org/",
+      "rss": "https://core-jmp.org/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "courier.co.il",
+      "url": "https://courier.co.il/",
+      "rss": "https://courier.co.il/rss.php",
+      "type": "rss"
+    },
+    {
+      "name": "cryptika.com",
+      "url": "https://cryptika.com/",
+      "rss": "https://www.cryptika.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cside.dev",
+      "url": "https://cside.dev/",
+      "rss": "https://cside.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "cyberaccord.com",
+      "url": "https://cyberaccord.com/",
+      "rss": "https://www.cyberaccord.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cyberandramen.net",
+      "url": "https://cyberandramen.net/",
+      "rss": "https://cyberandramen.net/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cyberhub.am",
+      "url": "https://cyberhub.am/",
+      "rss": "https://cyberhub.am/hy/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cyberproof.com",
+      "url": "https://cyberproof.com/",
+      "api": "https://www.cyberproof.com/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "cybersecuritynews.com",
+      "url": "https://cybersecuritynews.com/",
+      "rss": "https://cybersecuritynews.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "cyderes.com",
+      "url": "https://cyderes.com/",
+      "rss": "https://www.cyderes.com/howler-cell/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "cydome.io",
+      "url": "https://cydome.io/",
+      "api": "https://cydome.io/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "d3lab.net",
+      "url": "https://d3lab.net/",
+      "rss": "https://www.d3lab.net/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "darktrace.com",
+      "url": "https://darktrace.com/",
+      "rss": "https://www.darktrace.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "dataminr.com",
+      "url": "https://dataminr.com/",
+      "rss": "https://www.dataminr.com/feed/intelbriefs/",
+      "type": "rss"
+    },
+    {
+      "name": "dev.to",
+      "url": "https://dev.to/",
+      "rss": "https://dev.to/feed",
+      "type": "rss"
+    },
+    {
+      "name": "dexpose.io",
+      "url": "https://dexpose.io/",
+      "rss": "https://www.dexpose.io/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "disconinja.hatenablog.com",
+      "url": "https://disconinja.hatenablog.com/",
+      "rss": "https://disconinja.hatenablog.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "dmpdump.github.io",
+      "url": "https://dmpdump.github.io/posts/",
+      "rss": "https://dmpdump.github.io/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "dshield.org",
+      "url": "https://dshield.org/",
+      "rss": "https://dshield.org/rssfeed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "dti.domaintools.com",
+      "url": "https://dti.domaintools.com/",
+      "rss": "https://rss.app/feeds/_6EavJGnrhVEC22vA.xml",
+      "type": "rss"
+    },
+    {
+      "name": "easydmarc.com",
+      "url": "https://easydmarc.com/",
+      "rss": "https://easydmarc.com/blog/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "evalian.co.uk",
+      "url": "https://evalian.co.uk/",
+      "rss": "https://evalian.co.uk/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "expel.com",
+      "url": "https://expel.com/",
+      "api": "https://expel.com/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "extrahop.com",
+      "url": "https://extrahop.com/",
+      "rss": "https://www.extrahop.com/api/rss/blog.xml",
+      "type": "rss"
+    },
+    {
+      "name": "fbi.gov",
+      "url": "https://fbi.gov/",
+      "rss": "https://www.fbi.gov/news/stories/RSS",
+      "type": "rss"
+    },
+    {
+      "name": "fieldeffect.com",
+      "url": "https://fieldeffect.com/",
+      "rss": "https://fieldeffect.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "fluxsec.red",
+      "url": "https://fluxsec.red/",
+      "rss": "https://fluxsec.red/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "forescout.com",
+      "url": "https://forescout.com/",
+      "rss": "https://www.forescout.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "gbhackers.com",
+      "url": "https://gbhackers.com/",
+      "rss": "https://gbhackers.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "gdatasoftware.com",
+      "url": "https://gdatasoftware.com/",
+      "rss": "https://feeds.feedblitz.com/gdata-pressecenterdeutschland",
+      "type": "rss"
+    },
+    {
+      "name": "gitb.org",
+      "url": "https://gitb.org/",
+      "rss": "https://gitb.org/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "github.security.telekom.com",
+      "url": "https://github.security.telekom.com/",
+      "rss": "https://github.security.telekom.com/atom.xml",
+      "type": "rss"
+    },
+    {
+      "name": "gmo-cybersecurity.com",
+      "url": "https://gmo-cybersecurity.com/",
+      "rss": "https://gmo-cybersecurity.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "greynoise.io",
+      "url": "https://greynoise.io/",
+      "rss": "https://www.greynoise.io/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "guardsix.com",
+      "url": "https://guardsix.com/",
+      "rss": "https://guardsix.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "guidepointsecurity.com",
+      "url": "https://guidepointsecurity.com/",
+      "rss": "https://www.guidepointsecurity.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "halcyon.ai",
+      "url": "https://halcyon.ai/",
+      "rss": "https://www.halcyon.ai/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "haxmac.cc",
+      "url": "https://haxmac.cc/",
+      "api": "https://haxmac.cc/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "helpnetsecurity.com",
+      "url": "https://helpnetsecurity.com/",
+      "rss": "https://www.helpnetsecurity.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "hexastrike.com",
+      "url": "https://hexastrike.com/",
+      "api": "https://hexastrike.com/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "huggingface.co",
+      "url": "https://huggingface.co/",
+      "rss": "https://huggingface.co/blog/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "huntress.com",
+      "url": "https://huntress.com/",
+      "rss": "https://www.huntress.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "hybrid-analysis.blogspot.com",
+      "url": "https://hybrid-analysis.blogspot.com/2026/",
+      "rss": "https://hybrid-analysis.blogspot.com/feeds/posts/default",
+      "type": "rss"
+    },
+    {
+      "name": "ics-cert.kaspersky.com",
+      "url": "https://ics-cert.kaspersky.com/",
+      "rss": "https://ics-cert.kaspersky.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "infostealers.com",
+      "url": "https://infostealers.com/",
+      "rss": "https://www.infostealers.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "innostage-group.ru",
+      "url": "https://innostage-group.ru/",
+      "rss": "https://innostage-group.ru/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "intel.breakglass.tech",
+      "url": "https://intel.breakglass.tech/",
+      "rss": "https://intel.breakglass.tech/rss",
+      "type": "rss"
+    },
+    {
+      "name": "intelinsights.substack.com",
+      "url": "https://intelinsights.substack.com/",
+      "rss": "https://intelinsights.substack.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "intrinsec.com",
+      "url": "https://intrinsec.com/",
+      "rss": "https://www.intrinsec.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "invictus-ir.com",
+      "url": "https://invictus-ir.com/",
+      "rss": "https://www.invictus-ir.com/news/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "invokere.com",
+      "url": "https://invokere.com/",
+      "rss": "https://invokere.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "iproov.com",
+      "url": "https://iproov.com/",
+      "rss": "https://www.iproov.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "ipurple.team",
+      "url": "https://ipurple.team/",
+      "rss": "https://ipurple.team/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "isc.sans.edu",
+      "url": "https://isc.sans.edu/",
+      "rss": "https://isc.sans.edu/rssfeed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "ish.com.br",
+      "url": "https://ish.com.br/",
+      "rss": "https://ish.com.br/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "island.io",
+      "url": "https://island.io/",
+      "rss": "https://www.island.io/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "itch.io",
+      "url": "https://itch.io/",
+      "rss": "https://itch.io/feed/featured.xml",
+      "type": "rss"
+    },
+    {
+      "name": "iverify.io",
+      "url": "https://iverify.io/",
+      "rss": "https://rss.iverify.io/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "jamf.com",
+      "url": "https://jamf.com/",
+      "rss": "https://www.jamf.com/blog/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "joesecurity.org",
+      "url": "https://joesecurity.org/",
+      "rss": "https://joesecurity.org/rss",
+      "type": "rss"
+    },
+    {
+      "name": "jscrambler.com",
+      "url": "https://jscrambler.com/",
+      "rss": "https://jscrambler.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "jumpsec.com",
+      "url": "https://jumpsec.com/",
+      "rss": "https://www.jumpsec.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "kaspersky.com",
+      "url": "https://kaspersky.com/",
+      "rss": "https://www.kaspersky.com/blog/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "kb.cert.org",
+      "url": "https://kb.cert.org/",
+      "rss": "https://kb.cert.org/vuls/atomfeed/",
+      "type": "rss"
+    },
+    {
+      "name": "kienmanowar.wordpress.com",
+      "url": "https://kienmanowar.wordpress.com/2026/",
+      "rss": "https://kienmanowar.wordpress.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "kmsec.uk",
+      "url": "https://kmsec.uk/",
+      "rss": "https://kmsec.uk/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "knifecoat.com",
+      "url": "https://knifecoat.com/",
+      "rss": "https://knifecoat.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "krypt3ia.wordpress.com",
+      "url": "https://krypt3ia.wordpress.com/2026/",
+      "rss": "https://krypt3ia.wordpress.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "kudelskisecurity.com",
+      "url": "https://kudelskisecurity.com/",
+      "rss": "https://kudelskisecurity.com/research/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "lab52.io",
+      "url": "https://lab52.io/",
+      "rss": "https://lab52.io/blog/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "labs.infoguard.ch",
+      "url": "https://labs.infoguard.ch/",
+      "rss": "https://labs.infoguard.ch/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "labs.itresit.es",
+      "url": "https://labs.itresit.es/",
+      "rss": "https://labs.itresit.es/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "labs.k7computing.com",
+      "url": "https://labs.k7computing.com/",
+      "rss": "https://labs.k7computing.com/index.php/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "labs.watchtowr.com",
+      "url": "https://labs.watchtowr.com/",
+      "rss": "https://labs.watchtowr.com/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "labs.yarix.com",
+      "url": "https://labs.yarix.com/",
+      "rss": "https://labs.yarix.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "lab.wallarm.com",
+      "url": "https://lab.wallarm.com/",
+      "rss": "https://lab.wallarm.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "lac.co.jp",
+      "url": "https://lac.co.jp/",
+      "rss": "https://www.lac.co.jp/lacwatch/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "layerxsecurity.com",
+      "url": "https://layerxsecurity.com/",
+      "rss": "https://layerxsecurity.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "letsdiskuss.com",
+      "url": "https://letsdiskuss.com/",
+      "rss": "https://www.letsdiskuss.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "levelblue.com",
+      "url": "https://levelblue.com/",
+      "rss": "https://www.levelblue.com/blogs/spiderlabs-blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "malwareanalysisspace.blogspot.com",
+      "url": "https://malwareanalysisspace.blogspot.com/2026/",
+      "rss": "https://malwareanalysisspace.blogspot.com/feeds/posts/default",
+      "type": "rss"
+    },
+    {
+      "name": "malwr-analysis.com",
+      "url": "https://malwr-analysis.com/",
+      "rss": "https://malwr-analysis.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "maorsabag.github.io",
+      "url": "https://maorsabag.github.io/posts/",
+      "rss": "https://maorsabag.github.io/posts/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "meltedinhex.com",
+      "url": "https://meltedinhex.com/",
+      "rss": "https://meltedinhex.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "mobile-hacker.com",
+      "url": "https://mobile-hacker.com/",
+      "rss": "https://www.mobile-hacker.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "moonlock.com",
+      "url": "https://moonlock.com/",
+      "rss": "https://moonlock.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "netlify.app",
+      "url": "https://netlify.app/",
+      "rss": "https://www.netlify.com/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "netscout.com",
+      "url": "https://netscout.com/",
+      "rss": "https://www.netscout.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "netskope.com",
+      "url": "https://netskope.com/",
+      "rss": "https://www.netskope.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "new-blog.artlist.io",
+      "url": "https://new-blog.artlist.io/",
+      "rss": "https://new-blog.artlist.io/blog/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "news.drweb.com",
+      "url": "https://news.drweb.com/",
+      "rss": "https://news.drweb.com/rss/get?c=5&lng=en",
+      "type": "rss"
+    },
+    {
+      "name": "news.drweb.ru",
+      "url": "https://news.drweb.ru/",
+      "rss": "https://news.drweb.ru/rss/get?c=5&lng=ru",
+      "type": "rss"
+    },
+    {
+      "name": "newtonpaul.com",
+      "url": "https://newtonpaul.com/",
+      "rss": "https://newtonpaul.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "nextron-systems.com",
+      "url": "https://nextron-systems.com/",
+      "rss": "https://www.nextron-systems.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "noma.security",
+      "url": "https://noma.security/",
+      "rss": "https://noma.security/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "notepad-plus-plus.org",
+      "url": "https://notepad-plus-plus.org/",
+      "rss": "https://notepad-plus-plus.org/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "nsfocusglobal.com",
+      "url": "https://nsfocusglobal.com/",
+      "rss": "https://nsfocusglobal.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "odiesec.io",
+      "url": "https://odiesec.io/",
+      "rss": "https://odiesec.io/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "onapsis.com",
+      "url": "https://onapsis.com/",
+      "rss": "https://onapsis.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "op-c.net",
+      "url": "https://op-c.net/",
+      "rss": "https://op-c.net/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "ox.security",
+      "url": "https://ox.security/",
+      "rss": "https://www.ox.security/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "patchstack.com",
+      "url": "https://patchstack.com/",
+      "rss": "https://patchstack.com/feed/1.xml",
+      "type": "rss"
+    },
+    {
+      "name": "pawns.app",
+      "url": "https://pawns.app/",
+      "rss": "https://pawns.app/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "picussecurity.com",
+      "url": "https://picussecurity.com/",
+      "rss": "https://www.picussecurity.com/resource/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "potato.id",
+      "url": "https://potato.id/",
+      "rss": "https://potato.id/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "praetorian.com",
+      "url": "https://praetorian.com/",
+      "rss": "https://www.praetorian.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "profero.io",
+      "url": "https://profero.io/",
+      "rss": "https://profero.io/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "proofpoint.com",
+      "url": "https://proofpoint.com/",
+      "rss": "https://www.proofpoint.com/us/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "pushsecurity.com",
+      "url": "https://pushsecurity.com/",
+      "rss": "https://pushsecurity.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "quointelligence.eu",
+      "url": "https://quointelligence.eu/",
+      "rss": "https://quointelligence.eu/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "r136a1.dev",
+      "url": "https://r136a1.dev/",
+      "rss": "https://r136a1.dev/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "radar.offseq.com",
+      "url": "https://radar.offseq.com/",
+      "rss": "https://radar.offseq.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "radar.securityalliance.org",
+      "url": "https://radar.securityalliance.org/",
+      "rss": "https://radar.securityalliance.org/rss/",
+      "type": "rss"
+    },
+    {
+      "name": "ransom-isac.org",
+      "url": "https://ransom-isac.org/",
+      "rss": "https://ransom-isac.org/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "ransomware.live",
+      "url": "https://ransomware.live/",
+      "rss": "https://ransomware.live/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "rapid7.com",
+      "url": "https://rapid7.com/",
+      "rss": "https://www.rapid7.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "redasgard.com",
+      "url": "https://redasgard.com/",
+      "rss": "https://redasgard.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "redhotcyber.com",
+      "url": "https://redhotcyber.com/",
+      "rss": "https://redhotcyber.com/feed/gn",
+      "type": "rss"
+    },
+    {
+      "name": "reliaquest.com",
+      "url": "https://reliaquest.com/",
+      "rss": "https://reliaquest.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "research.eye.security",
+      "url": "https://research.eye.security/",
+      "rss": "https://research.eye.security/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "research.hisolutions.com",
+      "url": "https://research.hisolutions.com/",
+      "rss": "https://research.hisolutions.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "research.openanalysis.net",
+      "url": "https://research.openanalysis.net/",
+      "rss": "https://research.openanalysis.net/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "resecurity.com",
+      "url": "https://resecurity.com/",
+      "rss": "https://www.resecurity.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "rexorvc0.com",
+      "url": "https://rexorvc0.com/",
+      "rss": "https://rexorvc0.com/atom.xml",
+      "type": "rss"
+    },
+    {
+      "name": "riskinsight-wavestone.com",
+      "url": "https://riskinsight-wavestone.com/",
+      "rss": "https://www.riskinsight-wavestone.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "rstcloud.com",
+      "url": "https://rstcloud.com/",
+      "api": "https://www.rstcloud.com/wp-json/wp/v2/posts/",
+      "type": "api"
+    },
+    {
+      "name": "rt-solar.ru",
+      "url": "https://rt-solar.ru/",
+      "rss": "https://rt-solar.ru/bitrix/rss.php?ID=40&LIMIT=-1&SECTION_ID=208LANG%3Dru&TYPE=Solar4RAYS",
+      "type": "rss"
+    },
+    {
+      "name": "rustdesk.com",
+      "url": "https://rustdesk.com/",
+      "rss": "https://rustdesk.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "sadsec.com",
+      "url": "https://sadsec.com/",
+      "rss": "https://sadsec.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "safedep.io",
+      "url": "https://safedep.io/",
+      "rss": "https://safedep.io/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "sansec.io",
+      "url": "https://sansec.io/",
+      "rss": "https://sansec.io/atom.xml",
+      "type": "rss"
+    },
+    {
+      "name": "sec.okta.com",
+      "url": "https://sec.okta.com/",
+      "rss": "https://sec.okta.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "secpost.ru",
+      "url": "https://secpost.ru/",
+      "rss": "https://secpost.ru/feed",
+      "type": "rss"
+    },
+    {
+      "name": "sect.iij.ad.jp",
+      "url": "https://sect.iij.ad.jp/",
+      "rss": "https://sect.iij.ad.jp/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "secureannex.com",
+      "url": "https://secureannex.com/",
+      "rss": "https://annex.security/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "securityaffairs.com",
+      "url": "https://securityaffairs.com/",
+      "rss": "https://securityaffairs.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "security.com",
+      "url": "https://security.com/",
+      "rss": "https://www.security.com/rss/v1/blogs/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "securitylab.amnesty.org",
+      "url": "https://securitylab.amnesty.org/",
+      "rss": "https://securitylab.amnesty.org/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "securitylabs.datadoghq.com",
+      "url": "https://securitylabs.datadoghq.com/",
+      "rss": "https://securitylabs.datadoghq.com/rss/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "security.lookout.com",
+      "url": "https://security.lookout.com/",
+      "rss": "https://security.lookout.com/threat-intelligence/article/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "sekoia.com",
+      "url": "https://sekoia.com/",
+      "rss": "https://www.sekoia.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "semperis.com",
+      "url": "https://semperis.com/",
+      "api": "https://www.semperis.com/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "sensepost.com",
+      "url": "https://sensepost.com/",
+      "rss": "https://sensepost.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "silentpush.com",
+      "url": "https://silentpush.com/",
+      "rss": "https://www.silentpush.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "socprime.com",
+      "url": "https://socprime.com/",
+      "rss": "https://socprime.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "sosintel.co.uk",
+      "url": "https://sosintel.co.uk/",
+      "rss": "https://sosintel.co.uk/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "s-rminform.com",
+      "url": "https://s-rminform.com/",
+      "rss": "https://www.s-rminform.com/latest-thinking/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "stairwell.com",
+      "url": "https://stairwell.com/",
+      "rss": "https://stairwell.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "stealthmole-intelligence-hub.blogspot.com",
+      "url": "https://stealthmole-intelligence-hub.blogspot.com/2026/",
+      "rss": "https://stealthmole-intelligence-hub.blogspot.com/feeds/posts/default",
+      "type": "rss"
+    },
+    {
+      "name": "stepsecurity.io",
+      "url": "https://stepsecurity.io/",
+      "rss": "https://www.stepsecurity.io/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "stormshield.com",
+      "url": "https://stormshield.com/",
+      "rss": "https://www.stormshield.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "straiker.ai",
+      "url": "https://straiker.ai/",
+      "rss": "https://www.straiker.ai/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "stream.kontur.ru",
+      "url": "https://stream.kontur.ru/",
+      "rss": "https://kontur.ru/press/news/rss",
+      "type": "rss"
+    },
+    {
+      "name": "swisspost-cybersecurity.ch",
+      "url": "https://swisspost-cybersecurity.ch/",
+      "rss": "https://www.swisspost-cybersecurity.ch/news/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "sygnia.co",
+      "url": "https://sygnia.co/",
+      "rss": "https://www.sygnia.co/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "synacktiv.com",
+      "url": "https://synacktiv.com/",
+      "rss": "https://www.synacktiv.com/feed/lastblog.xml",
+      "type": "rss"
+    },
+    {
+      "name": "synthient.com",
+      "url": "https://synthient.com/",
+      "rss": "https://synthient.com/blog/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "sysdig.com",
+      "url": "https://sysdig.com/",
+      "rss": "https://www.sysdig.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "t0asts.com",
+      "url": "https://t0asts.com/",
+      "rss": "https://t0asts.com/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "tabplugins.com",
+      "url": "https://tabplugins.com/",
+      "rss": "https://tabplugins.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "tadviser.ru",
+      "url": "https://tadviser.ru/",
+      "rss": "https://www.tadviser.ru/xml/tadviser.xml",
+      "type": "rss"
+    },
+    {
+      "name": "tanstack.com",
+      "url": "https://tanstack.com/",
+      "rss": "https://tanstack.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "taogoldi.github.io",
+      "url": "https://taogoldi.github.io/reverse-engineer/",
+      "rss": "https://taogoldi.github.io/reverse-engineer/feed",
+      "type": "rss"
+    },
+    {
+      "name": "team-cymru.com",
+      "url": "https://team-cymru.com/",
+      "rss": "https://www.team-cymru.com/post/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "techcommunity.microsoft.com",
+      "url": "https://techcommunity.microsoft.com/",
+      "rss": "https://techcommunity.microsoft.com/t5/s/gxcuf89792/rss/Community",
+      "type": "rss"
+    },
+    {
+      "name": "theravenfile.com",
+      "url": "https://theravenfile.com/",
+      "rss": "https://theravenfile.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "threatdown.com",
+      "url": "https://threatdown.com/",
+      "rss": "https://www.threatdown.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "threatlocker.com",
+      "url": "https://threatlocker.com/",
+      "rss": "https://www.threatlocker.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "todyl.com",
+      "url": "https://todyl.com/",
+      "rss": "https://www.todyl.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "truesec.com",
+      "url": "https://truesec.com/",
+      "rss": "https://www.truesec.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "upwind.io",
+      "url": "https://upwind.io/",
+      "api": "https://www.upwind.io/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "validin.com",
+      "url": "https://validin.com/",
+      "rss": "https://www.validin.com/index.xml",
+      "type": "rss"
+    },
+    {
+      "name": "varonis.com",
+      "url": "https://varonis.com/",
+      "rss": "https://www.varonis.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "vc.ru",
+      "url": "https://vc.ru/",
+      "rss": "https://vc.ru/rss",
+      "type": "rss"
+    },
+    {
+      "name": "vectra.ai",
+      "url": "https://vectra.ai/",
+      "rss": "https://www.vectra.ai/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "vulners.com",
+      "url": "https://vulners.com/",
+      "rss": "https://vulners.com/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "watchguard.com",
+      "url": "https://watchguard.com/",
+      "rss": "https://www.watchguard.com/wgrd-security-hub/secplicity-blog/feed",
+      "type": "rss"
+    },
+    {
+      "name": "wazuh.com",
+      "url": "https://wazuh.com/",
+      "rss": "https://wazuh.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "webflow.sysdig.com",
+      "url": "https://webflow.sysdig.com/",
+      "rss": "https://webflow.sysdig.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "wezard4u.tistory.com",
+      "url": "https://wezard4u.tistory.com/",
+      "rss": "https://wezard4u.tistory.com/rss",
+      "type": "rss"
+    },
+    {
+      "name": "wired.com",
+      "url": "https://wired.com/",
+      "rss": "https://www.wired.com/feed/rss",
+      "type": "rss"
+    },
+    {
+      "name": "wordfence.com",
+      "url": "https://wordfence.com/",
+      "rss": "https://www.wordfence.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "xbz0n.sh",
+      "url": "https://xbz0n.sh/",
+      "rss": "https://xbz0n.sh/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "xiazailianjieoss.com",
+      "url": "https://xiazailianjieoss.com/",
+      "rss": "https://xiazailianjieoss.com/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "xint.io",
+      "url": "https://xint.io/",
+      "rss": "https://xint.io/blog/rss",
+      "type": "rss"
+    },
+    {
+      "name": "xz.aliyun.com",
+      "url": "https://xz.aliyun.com/",
+      "rss": "https://xz.aliyun.com/feed",
+      "type": "rss"
+    },
+    {
+      "name": "zenox.ai",
+      "url": "https://zenox.ai/",
+      "rss": "https://zenox.ai/en/feed/",
+      "type": "rss"
+    },
+    {
+      "name": "zensec.co.uk",
+      "url": "https://zensec.co.uk/",
+      "api": "https://zensec.co.uk/wp-json/wp/v2/posts",
+      "type": "api"
+    },
+    {
+      "name": "zerobec.com",
+      "url": "https://zerobec.com/",
+      "rss": "https://zerobec.com/feed.xml",
+      "type": "rss"
+    },
+    {
+      "name": "zerosalarium.com",
+      "url": "https://zerosalarium.com/",
+      "rss": "https://www.zerosalarium.com/feeds/posts/default",
+      "type": "rss"
+    },
+    {
+      "name": "zimperium.com",
+      "url": "https://zimperium.com/",
+      "rss": "https://zimperium.com/blog/rss.xml",
+      "type": "rss"
+    },
+    {
+      "name": "zscaler.com",
+      "url": "https://zscaler.com/",
+      "rss": "https://www.zscaler.com/blogs/feeds/security-research",
+      "type": "rss"
+    }
+  ]
+}
