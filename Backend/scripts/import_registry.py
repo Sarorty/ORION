@@ -1,9 +1,37 @@
-"""Импорт реестра источников предшественника в таблицу `sources`.
+"""Импорт реестра источников в таблицу `sources`.
 
 Это ИНСТРУМЕНТ ПРИЁМКИ, а не часть конвейера: он читает один файл
-(`sources.json` предшественника, 116 записей) и заводит в базе строки для тех
-источников, которые вообще можно обходить машинно, — 72 записи. Запускается
-руками, повторный запуск безопасен.
+(`registry/sources.json`, ЧАСТЬ РЕПОЗИТОРИЯ) и заводит в базе строки для тех
+источников, которые вообще можно обходить машинно. В файле 372 записи: 116 —
+реестр предшественника, 256 — добавлены 17.08.2026 из выгрузки ветки BD.
+Машинных записей 328 (72 предшественника + все 256 расширения — они все
+машинные), листингов (`type == "html"`) 44, все — из предшественника.
+Запускается руками, повторный запуск безопасен.
+
+РЕЕСТР — ЧАСТЬ РЕПОЗИТОРИЯ, А НЕ ВНЕШНИЙ КАТАЛОГ. До 17.08.2026 файл жил в
+домашнем каталоге куратора, вне репозитория (чужие данные предшественника, в
+git не ехали): `--input` был обязателен, а сторож состава пропускался в CI по
+отсутствию файла (история — `tests/bootstrap/test_import_registry.py`, раздел
+7, до правки от 17.08.2026; буквальный путь того каталога, если он нужен, —
+там же, раздел 12). Теперь путь по умолчанию — `DEFAULT_REGISTRY_PATH`
+(`registry/sources.json`, вычислен от расположения ЭТОГО файла, а не
+абсолютным путём одной машины); `--input` остаётся аргументом ДЛЯ ОТКЛОНЕНИЯ
+от умолчания (боевой прогон исторической приёмки этапа 1 монтировал файл
+докером под `/data/...`, см. README), а не обязательным на каждый запуск.
+
+О ПОЛЯХ РИТМА (`crawl_interval_s`, `median_publish_interval_s`) У 256 НОВЫХ
+ЗАПИСЕЙ. Выгрузка BD измеряла оба поля, но проверка показала, что
+`crawl_interval_s` там — не измерение, а копия расписания обхода: у 141
+записи из 270, где заполнены оба поля, он побитово равен
+`median_publish_interval_s`, а у оставшихся 129 из тех же 270 принимает ровно
+одно из двух круглых значений — 604800 с (неделя, 90 записей) или 3600 с (час,
+39 записей), то есть тоже расписание, просто из другого набора чисел. Заказчик
+решил поля ритма не переносить, а оставить пустыми до честного измерения:
+формат предшественника (`ENTRY_POINT_FIELDS`, ниже) их не несёт вовсе, поэтому
+`реестр-к-импорту.json` → `registry/sources.json` эти поля не содержит, и
+после импорта у всех 256 новых записей `crawl_interval_s` — общее умолчание
+(см. `CRAWL_INTERVAL_S` ниже, как и у всех остальных источников), а
+`median_publish_interval_s` — `NULL`: не чужое число и не наша догадка.
 
 ЧТО ТАКОЕ МАШИННЫЙ ИСТОЧНИК. Запись, у которой объявлена лента (`rss`) или
 программный интерфейс (`api`), либо тип которой — карта сайта
@@ -58,6 +86,13 @@
 дал бы разбор, похожий на работающий, — записи с чужими путями просто не
 находились бы, а источник выглядел бы молчащим.
 
+После расширения реестра 256 записями (17.08.2026) точек входа типа `api`
+стало двадцать четыре: тринадцать — из реестра предшественника (разобрано
+выше), одиннадцать — из выгрузки BD. Все одиннадцать новых оказались тем же
+путём `/wp-json/wp/v2/posts` — совпадение состава ЭТИХ данных, а не особое
+правило для них: набор по-прежнему один и тот же, и выдаётся он той же
+проверкой формы адреса.
+
 `items` в наборе НЕТ намеренно: WordPress отдаёт массив записей в КОРНЕ ответа
 (разведка подтверждает форму у восьми из девяти интерфейсов достижимого
 подмножества: `top_level == "array"`, по десять записей), а
@@ -89,11 +124,20 @@
 описание поломки, а не образец»: унаследовать `date` значило бы унаследовать
 молчаливый сдвиг, который глобальные ограничения этапа прямо запрещают.
 
-`--expect-machine` (по умолчанию 72) — сторож на сами входные данные. Скрипт
+`--expect-machine` (по умолчанию 328) — сторож на сами входные данные. Скрипт
 печатает свой счёт машинных записей и падает при расхождении ДО всякой
 записи в базу: разойтись он может только от правки `sources.json`, а тогда
 снимок достижимого подмножества перестаёт соответствовать реестру, и молча
 импортировать «сколько получилось» значит потерять это несоответствие.
+
+СТОП-ЛИСТ ИСТОЧНИКОВ (`SOURCE_STOPLIST`). Запись реестра, чей домен в этом
+списке, машинной быть не перестаёт (файл её так и объявляет) и в
+`machine_total` считается по-прежнему — но в базу не идёт: в протокол уходит
+как «пропущено (стоп-лист)» с причиной. Отказ живёт в коде намеренно: рабочая
+база пуста и заливается этим скриптом заново из файла реестра, поэтому
+удаление строки из данных ничего не гарантирует, а исключение здесь
+переживает любую следующую заливку. Разбор устройства и порядок пополнения —
+в докстринге самого `SOURCE_STOPLIST`.
 
 ИДЕМПОТЕНТНОСТЬ. Ключ — `home_url_normalized` (он `unique`). У уже
 существующей строки НЕ ТРОГАЕТСЯ НИЧЕГО: ни `consecutive_failures`, ни
@@ -108,11 +152,10 @@
 `--expect-machine`; 3 — дефект реестра (адрес не нормализуется, либо два
 адреса схлопываются в один).
 
-Пример:
+Пример (реестр берётся из репозитория, `--input` не нужен):
 
     ORION_DATABASE_URL=postgresql+asyncpg://orion:orion@localhost:55432/orion \\
     uv run python scripts/import_registry.py \\
-        --input ~/Desktop/ORION-данные/реестр/sources.json \\
         --json-out var/import-registry.json
 """
 
@@ -138,18 +181,34 @@ from orion_aggregator.domain.source_state import SourceState, SourceType
 from orion_aggregator.domain.url import normalize_url
 from orion_aggregator.models.source import Source
 
-DEFAULT_EXPECT_MACHINE = 72
-"""Сколько машинных записей в реестре предшественника. Не «примерно столько»,
-а измеренное число: 58 лент + 13 программных интерфейсов + 1 карта сайта."""
+DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parent.parent / "registry" / "sources.json"
+"""Путь к реестру источников по умолчанию — файл лежит В РЕПОЗИТОРИИ
+(`registry/sources.json`), а не во внешнем каталоге предшественника
+(до 17.08.2026 было наоборот, разбор — в докстринге модуля). Вычисляется от
+расположения ЭТОГО файла (`scripts/import_registry.py`), а не абсолютным
+путём одной машины: скрипт обязан находить реестр на любом клоне
+репозитория, а не только там, где его писали."""
+
+DEFAULT_EXPECT_MACHINE = 328
+"""Сколько машинных записей в реестре по умолчанию (`registry/sources.json`).
+Не «примерно столько», а измеренное число: 72 источника предшественника (58
+лент + 13 программных интерфейсов + 1 карта сайта, вместе со SecurityLab.ru —
+стоп-лист исключает его ПОСЛЕ этого счёта, см. `SOURCE_STOPLIST`) + 256
+источников, добавленных 17.08.2026 из выгрузки ветки BD (245 лент + 11
+программных интерфейсов, карт сайта среди новых нет)."""
 
 CRAWL_INTERVAL_S = 86400
 """Интервал обхода у всех импортированных источников. Одинаковый намеренно:
 частота обхода — измеряемая величина (по `median_publish_interval_s`), а из
-файла предшественника её взять неоткуда, и `priority` ею не является."""
+формата реестра её взять неоткуда — ни у предшественника, ни у 256 записей
+расширения (заказчик решил не переносить чужие поля ритма, см. докстринг
+модуля), — и `priority` ею не является."""
 
 ENTRY_POINT_FIELDS: tuple[str, ...] = ("rss", "api", "url")
 """Порядок предпочтения точки входа. Лента выигрывает у интерфейса, интерфейс
-— у домашнего адреса; именно этот порядок даёт 72 источника вместо 74."""
+— у домашнего адреса; именно этот порядок даёт на реестре предшественника 72
+источника вместо 74 (два источника, «ReversingLabs» и «Fox-IT Blog», не
+удваиваются, см. докстринг модуля)."""
 
 PARSE_RULE_FIELDS: tuple[str, ...] = (
     "date_source",
@@ -255,6 +314,82 @@ DROPPED_FIELD_REASONS: Mapping[str, str] = {
 украшение докстринга: по нему строится раздел протокола, поэтому забыть
 причину, добавив поле, физически нельзя."""
 
+@dataclass(frozen=True, slots=True)
+class StoplistEntry:
+    """Одна запись стоп-листа отказанных источников.
+
+    ПОЧЕМУ СТОП-ЛИСТ, А НЕ ПРАВКА `sources.json`. Рабочая база пуста, а
+    заливает её именно этот скрипт из файла реестра. Реестр с 17.08.2026 живёт
+    В РЕПОЗИТОРИИ (`registry/sources.json`, см. докстринг модуля) — редактировать
+    его можно, но правка ничего не гарантирует: файл читается ЗАНОВО при каждом
+    запуске, и строка, вычеркнутая один раз, либо вернётся, если кто-то отменит
+    эту правку, либо (при следующем расширении реестра, тем же путём, каким в
+    файл попали 256 записей BD) может появиться заново в новой выгрузке —
+    исключение по коду от состояния файла на диске не зависит вовсе. Единственный
+    отказ, переживающий повторный импорт, — код, сторожимый сюитой: запись здесь,
+    а не молчаливое отсутствие строки где-то в данных.
+    """
+
+    domain: str
+    """Нормализованный хост домашнего адреса (`NormalizedUrl.host` из
+    `normalize_url`) — без `www.`, в нижнем регистре, без схемы и порта.
+    Сравнение идёт по хосту, а не по имени записи или сырой строке `url`:
+    имя в файле — произвольная строка человека («SecurityLab.ru»,
+    возможные варианты написания), а хост после нормализации один и тот же
+    для любого написания одного и того же сайта."""
+    decided_on: str
+    """Дата решения заказчика, формат ДД.ММ.ГГГГ — тот, которым решение
+    названо в переписке, а не ISO: это протокол решения, не машинный ключ."""
+    reason: str
+    """Причина ОДНОЙ СТРОКОЙ — печатается в протоколе импорта (см.
+    `format_report`, `report_as_json`), а не только лежит в комментарии кода:
+    куратор, недосчитавшийся источника, обязан узнать причину из вывода
+    скрипта, а не идти читать исходники."""
+
+
+SOURCE_STOPLIST: tuple[StoplistEntry, ...] = (
+    StoplistEntry(
+        domain="securitylab.ru",
+        decided_on="16.08.2026",
+        reason=(
+            "источник за защитой от ботов Qrator; приёмочный прогон этапа 1 дал "
+            "120 адресов источника, все с исходом PAYWALL (ни одной страницы); "
+            "заказчик решил не тратить работу на обход защиты и убрать источник "
+            "совсем, а не оставить попытку меньшего масштаба"
+        ),
+    ),
+)
+"""Источники, которым отказано во ввозе НАВСЕГДА — что бы ни лежало в файле
+реестра на момент запуска. Это ЯВНЫЙ И ДОКУМЕНТИРОВАННЫЙ отказ (см.
+`StoplistEntry`), а не удаление строки где-то в данных.
+
+ПОПОЛНЕНИЕ. Одна запись `StoplistEntry` на источник: домен — нормализованный
+хост его домашнего адреса, дата и причина решения заказчика — как в примере
+выше. Добавление записи не требует правки ни `plan_import` (см.
+`stoplist_entry_for`, вызывается для каждой машинной записи), ни теста-сторожа
+(`tests/bootstrap/test_import_registry.py`, раздел 11 — параметризован по
+ЭТОМУ кортежу целиком).
+
+ЧЕГО СТОП-ЛИСТ НЕ ДЕЛАЕТ. Не меняет `machine_total` (см. `plan_import`) и не
+похож на `RegistryDefect`: попадание записи в стоп-лист — не дефект реестра и
+не смена входных данных, а наша политика, поэтому `--expect-machine`
+продолжает сторожить ровно то, для чего заведён, — совпадает ли файл с тем,
+что было на приёмке этапа 1, — независимо от того, сколько записей в
+стоп-листе сегодня."""
+
+
+def stoplist_entry_for(domain: str) -> StoplistEntry | None:
+    """Запись стоп-листа по нормализованному хосту, либо `None`.
+
+    Линейный проход по кортежу, а не словарь: список короткий (штучные записи
+    по решению заказчика, не тысячи), и словарь ради нескольких элементов —
+    лишняя структура данных без выигрыша."""
+    for entry in SOURCE_STOPLIST:
+        if entry.domain == domain:
+            return entry
+    return None
+
+
 _TYPE_BY_ENTRY_POINT_FIELD: Mapping[str, SourceType] = {
     "rss": SourceType.FEED,
     "api": SourceType.API,
@@ -317,11 +452,28 @@ class PlannedSource:
     name: str
     home_url: str
     home_url_normalized: str
+    home_url_host: str
+    """Нормализованный хост домашнего адреса (`NormalizedUrl.host`) — рядом с
+    `home_url_normalized`, а не вычисляется из него заново: `plan_import`
+    сверяет его со стоп-листом (`stoplist_entry_for`) для КАЖДОЙ машинной
+    записи, и вычисление хоста заново разбором строки было бы тем же самым
+    кодом дважды, один раз в `normalize_url`, другой — реконструкцией."""
     entry_point_url: str
     entry_point_field: str
     type: SourceType
     language: str | None
     parse_rules: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StoplistedSource:
+    """Машинная запись, исключённая стоп-листом. НЕ дефект реестра (адрес
+    разбирается и обходить его умеем) и не листинг (это не про способ сбора):
+    исключение — наша политика, и у неё есть причина, а не только имя."""
+
+    name: str
+    domain: str
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +503,11 @@ class ImportPlan:
     machine: tuple[PlannedSource, ...]
     listings: tuple[str, ...]
     defects: tuple[RegistryDefect, ...]
+    stoplisted: tuple[StoplistedSource, ...]
+    """Машинные записи, исключённые стоп-листом (`SOURCE_STOPLIST`). НЕ
+    вычитается из `machine_total`: этот счёт сторожит `--expect-machine`,
+    то есть отвечает на вопрос «изменился ли файл», а стоп-лист — наша
+    политика, а не свойство файла (см. докстринг `SOURCE_STOPLIST`)."""
     dropped_fields: Mapping[str, int]
     parse_rule_fields: Mapping[str, int]
     notes: tuple[NoteEntry, ...]
@@ -378,6 +535,8 @@ class ImportReport:
     skipped_existing_names: tuple[str, ...]
     skipped_listing: int
     skipped_listing_names: tuple[str, ...]
+    skipped_stoplisted: int
+    stoplisted: tuple[StoplistedSource, ...]
     by_entry_point: Mapping[str, int]
     dropped_fields: Mapping[str, int]
     parse_rule_fields: Mapping[str, int]
@@ -541,6 +700,7 @@ def _plan_one(record: Mapping[str, Any]) -> PlannedSource | RegistryDefect:
         name=name,
         home_url=home_url,
         home_url_normalized=normalized.value,
+        home_url_host=normalized.host,
         entry_point_url=entry_point,
         entry_point_field=entry_point_field,
         type=source_type_of(entry_point_field),
@@ -564,6 +724,7 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
     machine: list[PlannedSource] = []
     listings: list[str] = []
     defects: list[RegistryDefect] = []
+    stoplisted: list[StoplistedSource] = []
     notes: list[NoteEntry] = []
     overridden: list[str] = []
     wordpress_rest: list[str] = []
@@ -588,6 +749,21 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
         planned = _plan_one(record)
         if isinstance(planned, RegistryDefect):
             defects.append(planned)
+            continue
+        # Стоп-лист проверяется здесь, а не в `_plan_one`: до этой строки запись
+        # уже прошла нормализацию (значит, домен у неё есть и он настоящий), а
+        # исключение по стоп-листу — не дефект адреса, и останавливать на нём
+        # весь импорт (как `RegistryDefects` делает для дефектов) нельзя —
+        # остальные записи файла ни при чём. Запись просто не идёт дальше в
+        # `machine`, но `machine_total` уже посчитан строкой выше и не
+        # уменьшается: см. докстринг `SOURCE_STOPLIST`.
+        stoplist_entry = stoplist_entry_for(planned.home_url_host)
+        if stoplist_entry is not None:
+            stoplisted.append(
+                StoplistedSource(
+                    name=name, domain=planned.home_url_host, reason=stoplist_entry.reason
+                )
+            )
             continue
         first_owner = seen_normalized.get(planned.home_url_normalized)
         if first_owner is not None:
@@ -627,6 +803,7 @@ def plan_import(records: Sequence[Mapping[str, Any]]) -> ImportPlan:
         machine=tuple(machine),
         listings=tuple(listings),
         defects=tuple(defects),
+        stoplisted=tuple(stoplisted),
         dropped_fields=dropped,
         parse_rule_fields=parse_rule_hits,
         notes=tuple(notes),
@@ -653,7 +830,7 @@ async def _existing_normalized(session: AsyncSession, wanted: Sequence[str]) -> 
 
     Спрашиваем ровно про свои адреса, а не читаем таблицу целиком: реестр
     будет расти автопоиском, и «прочитать всё» превратилось бы в вычитку
-    таблицы ради 72 сравнений.
+    таблицы ради 328 сравнений.
     """
     if not wanted:
         return set()
@@ -735,8 +912,9 @@ async def import_registry(
     return ImportReport(
         records_total=plan.records_total,
         # Дефектов здесь уже быть не может (проверено выше), поэтому
-        # `machine_total` и длина `machine` совпадают — берём первое как то,
-        # что описывает ВХОД, а не результат отбора.
+        # `machine_total` — это `len(machine) + len(stoplisted)`: счёт ПО ФАЙЛУ,
+        # что описывает ВХОД, а не результат ни отбора, ни нашей политики
+        # стоп-листа (см. докстринг `SOURCE_STOPLIST`).
         machine_total=plan.machine_total,
         imported=len(imported),
         imported_names=tuple(imported),
@@ -744,6 +922,8 @@ async def import_registry(
         skipped_existing_names=tuple(skipped_existing),
         skipped_listing=len(plan.listings),
         skipped_listing_names=plan.listings,
+        skipped_stoplisted=len(plan.stoplisted),
+        stoplisted=plan.stoplisted,
         by_entry_point=by_entry_point_of(plan.machine),
         dropped_fields=plan.dropped_fields,
         parse_rule_fields=plan.parse_rule_fields,
@@ -777,6 +957,14 @@ def format_report(report: ImportReport) -> str:
         f"  пропущено (листинги):            {report.skipped_listing:>4}"
         f"   причина: {LISTING_SKIP_REASON}"
     )
+    lines.append(
+        f"  пропущено (стоп-лист):           {report.skipped_stoplisted:>4}"
+        "   причина: заказчик решил не ввозить источник, см. ниже"
+    )
+    for stoplisted_item in report.stoplisted:
+        lines.append(
+            f"    {stoplisted_item.name} ({stoplisted_item.domain}): {stoplisted_item.reason}"
+        )
 
     lines.append("")
     lines.append("Разбивка МАШИННЫХ записей по точке входа (описывает вход, а не запись):")
@@ -856,6 +1044,11 @@ def report_as_json(report: ImportReport) -> dict[str, Any]:
         "skipped_listing": report.skipped_listing,
         "skipped_listing_reason": LISTING_SKIP_REASON,
         "skipped_listing_names": list(report.skipped_listing_names),
+        "skipped_stoplisted": report.skipped_stoplisted,
+        "stoplisted": [
+            {"name": item.name, "domain": item.domain, "reason": item.reason}
+            for item in report.stoplisted
+        ],
         "by_entry_point": dict(report.by_entry_point),
         "entry_point_overrides_declared_type": list(report.entry_point_overrides_declared_type),
         "parse_rule_fields": dict(report.parse_rule_fields),
@@ -888,9 +1081,10 @@ def report_as_json(report: ImportReport) -> dict[str, Any]:
 def load_records(path: Path) -> list[dict[str, Any]]:
     """Читает файл реестра. Форма — `{"sources": [...]}`.
 
-    Проверки формы явные: файл лежит ВНЕ репозитория и в CI его нет, поэтому
-    единственный способ узнать, что подсунули не тот файл, — сказать об этом
-    вслух при чтении.
+    Проверки формы явные, а не понадеявшиеся на структуру: `--input` умеет
+    принимать путь ВЗАМЕН умолчания (`DEFAULT_REGISTRY_PATH`), и единственный
+    способ узнать, что вместо реестра подсунули не тот файл, — сказать об этом
+    вслух при чтении, а не упасть неведомой ошибкой доступа к ключу глубже.
     """
     with path.open(encoding="utf-8") as handle:
         payload: object = json.load(handle)
@@ -924,7 +1118,7 @@ class ImportArgs:
 def parse_args(argv: Sequence[str] | None = None) -> ImportArgs:
     parser = argparse.ArgumentParser(
         description=(
-            "Импорт реестра источников предшественника в таблицу sources. "
+            "Импорт реестра источников в таблицу sources. "
             "Идемпотентен: повторный запуск не создаёт дублей и не трогает здоровье."
         ),
     )
@@ -938,10 +1132,12 @@ def parse_args(argv: Sequence[str] | None = None) -> ImportArgs:
         "--sources",
         dest="sources",
         type=Path,
-        required=True,
+        default=DEFAULT_REGISTRY_PATH,
         help=(
-            "путь к реестру предшественника (sources.json). Обязателен намеренно: "
-            "файл лежит вне репозитория, и значения по умолчанию у него быть не может"
+            "путь к реестру источников. По умолчанию — файл в репозитории "
+            "(registry/sources.json, DEFAULT_REGISTRY_PATH); домашний каталог "
+            "куратора для импорта больше не нужен, аргумент остаётся для "
+            "ОТКЛОНЕНИЯ от умолчания (например, монтирование докером своего файла)"
         ),
     )
     parser.add_argument(
@@ -949,7 +1145,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ImportArgs:
         type=int,
         default=DEFAULT_EXPECT_MACHINE,
         help=(
-            "сколько машинных записей ожидается (по умолчанию 72). При расхождении "
+            "сколько машинных записей ожидается (по умолчанию 328). При расхождении "
             "скрипт печатает свой счёт и падает ДО всякой записи в базу: разойтись "
             "он может только от правки входных данных, а тогда снимок достижимого "
             "подмножества перестаёт соответствовать реестру"
