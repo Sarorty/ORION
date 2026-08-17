@@ -1576,6 +1576,4 @@ def test_no_python_source_or_test_hardcodes_a_path_to_the_external_catalog() -> 
                 if marker in text:
                     hits.append(f"{path.relative_to(_REPOSITORY_ROOT)}: содержит {marker!r}")
 
-    assert hits == [], (
-        "код или тесты жёстко ссылаются на путь вне репозитория:\n" + "\n".join(hits)
-    )
+    assert hits == [], "код или тесты жёстко ссылаются на путь вне репозитория:\n" + "\n".join(hits)
