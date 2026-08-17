@@ -1,0 +1,3543 @@
+{
+  "subset": "этап-2",
+  "started_at": "2026-08-17T06:27:13.178673+00:00",
+  "finished_at": "2026-08-17T08:57:08.181660+00:00",
+  "duration_s": 8995.002987,
+  "memory_limit_bytes": 2147483648,
+  "rss_samples": [
+    {
+      "elapsed_s": 60.002567086950876,
+      "rss_bytes": 123105280
+    },
+    {
+      "elapsed_s": 120.00497990398435,
+      "rss_bytes": 240615424
+    },
+    {
+      "elapsed_s": 180.005401073955,
+      "rss_bytes": 250421248
+    },
+    {
+      "elapsed_s": 240.00653295399388,
+      "rss_bytes": 257126400
+    },
+    {
+      "elapsed_s": 300.00922759698005,
+      "rss_bytes": 258064384
+    },
+    {
+      "elapsed_s": 360.16643534897594,
+      "rss_bytes": 261169152
+    },
+    {
+      "elapsed_s": 420.1697246779804,
+      "rss_bytes": 261955584
+    },
+    {
+      "elapsed_s": 480.173440679966,
+      "rss_bytes": 261955584
+    },
+    {
+      "elapsed_s": 540.1772917509661,
+      "rss_bytes": 261955584
+    },
+    {
+      "elapsed_s": 600.1779843209661,
+      "rss_bytes": 261955584
+    },
+    {
+      "elapsed_s": 660.1790509439888,
+      "rss_bytes": 261955584
+    },
+    {
+      "elapsed_s": 720.1802283389843,
+      "rss_bytes": 261955584
+    },
+    {
+      "elapsed_s": 780.1815101609682,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 840.18433194299,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 900.1873290209915,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 960.1893882629811,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1020.1904531939654,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1080.1936849720078,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1140.195304421999,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1200.1973249589792,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1260.198990934994,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1320.2018271120032,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1380.2033824289683,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1440.2052396819927,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1500.2076963129803,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1560.2100845699897,
+      "rss_bytes": 265932800
+    },
+    {
+      "elapsed_s": 1620.2128923769924,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1680.2155836370075,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1740.2185166309937,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1800.2216276839608,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1860.222350698954,
+      "rss_bytes": 265932800
+    },
+    {
+      "elapsed_s": 1920.2241529099992,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 1980.2265088999993,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2040.2294152379618,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2100.231120772951,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2160.233450261003,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2220.235432003974,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2280.2375209769816,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2340.239367013972,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2400.24320048996,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2460.246159878967,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2520.2482797770062,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2580.250233098981,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2640.2521970579983,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2700.254124906962,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2760.256472034962,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2820.2585905719898,
+      "rss_bytes": 265932800
+    },
+    {
+      "elapsed_s": 2880.266363111965,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 2940.2692293360014,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3000.272309330001,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3060.273503972974,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3120.2754319919623,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3180.277309823956,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3240.2795332839596,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3300.2814981809934,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3360.2832828990067,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3420.2851798069896,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3480.28482108796,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3540.2872423999943,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3600.290875818988,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3660.2926488849916,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3720.295808615978,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3780.298137767997,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3840.308672787971,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3900.311887408956,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 3960.3143275289913,
+      "rss_bytes": 265928704
+    },
+    {
+      "elapsed_s": 4020.316347936983,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4080.323615871952,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4140.3354205249925,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4200.337594073964,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4260.340910261963,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4320.343500549963,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4380.34549067897,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4440.347538592003,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4500.3490729139885,
+      "rss_bytes": 264007680
+    },
+    {
+      "elapsed_s": 4560.350823979999,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4620.353936654981,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4680.356531284982,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4740.358189816994,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4800.360596473969,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4860.3622695249505,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4920.3658741259715,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 4980.368439830956,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5040.370642349997,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5100.3735617499915,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5160.376421264955,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5220.381902522,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5280.383346683986,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5340.386254781974,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5400.389340185968,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5460.3923992319615,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5520.3947480369825,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5580.396527828998,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5640.39940005797,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5700.401800779975,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5760.404918916989,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5820.407473205007,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5880.410865006968,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 5940.413367676956,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6000.416561533988,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6060.420376172988,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6120.4224978779675,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6180.424827080977,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6240.427834789967,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6300.430398055003,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6360.4302089609555,
+      "rss_bytes": 264007680
+    },
+    {
+      "elapsed_s": 6420.432860328001,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6480.435047923005,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6540.438259632967,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6600.441401980002,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6660.441713111999,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6720.442585676967,
+      "rss_bytes": 264007680
+    },
+    {
+      "elapsed_s": 6780.446537630982,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6840.450838218967,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6900.454190916964,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 6960.457602750976,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7020.461156876001,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7080.463553363981,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7140.464263658971,
+      "rss_bytes": 264007680
+    },
+    {
+      "elapsed_s": 7200.468363864988,
+      "rss_bytes": 264007680
+    },
+    {
+      "elapsed_s": 7260.472263128962,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7320.475547042966,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7380.479899349972,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7440.483647927002,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7500.486283998995,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7560.48939921899,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7620.491569251986,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7680.495662790956,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7740.500634333002,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7800.504468697996,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7860.507579194964,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7920.510482598969,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 7980.513273943972,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8040.516868610983,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8100.519609749957,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8160.526365508966,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8220.532302423962,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8280.534083132981,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8340.539244010986,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8400.544370185002,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8460.549587774964,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8520.553650034999,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8580.557274296996,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8640.561319226981,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8700.566433864995,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8760.570599387982,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8820.574469168962,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8880.578848723962,
+      "rss_bytes": 264003584
+    },
+    {
+      "elapsed_s": 8940.582541782001,
+      "rss_bytes": 264003584
+    }
+  ],
+  "memory_watchdog_available": true,
+  "rounds": 4594,
+  "claimed": 14484,
+  "settled": 13986,
+  "quiet_rounds": 3,
+  "converged": true,
+  "ceiling": null,
+  "window": {
+    "since": "2026-08-17T06:26:14.202759+00:00",
+    "until": "2026-08-17T08:57:57.327490+00:00"
+  },
+  "decisions_by_stage": {
+    "collect": 319,
+    "fetch": 14166,
+    "gate": 320,
+    "queue": 120
+  },
+  "fetch_outcomes": {
+    "accepted": 13321,
+    "bot_protection": 321,
+    "address_moved": 234,
+    "redirect_offsite": 145,
+    "paywall": 100,
+    "text_not_extracted": 27,
+    "source_unreachable": 10,
+    "page_not_found": 8
+  },
+  "generic_outcome_share": 0.0,
+  "generic_outcome_share_by_source": [
+    {
+      "source_id": "673e68c9-38cb-485f-b8a9-20423459cd03",
+      "source_name": "vulners.com",
+      "generic": 0,
+      "total": 300,
+      "share": 0.0
+    },
+    {
+      "source_id": "7d297d2a-9f72-46c6-9af4-ac1c229f1aa4",
+      "source_name": "Cato Networks",
+      "generic": 0,
+      "total": 147,
+      "share": 0.0
+    },
+    {
+      "source_id": "1a658513-bbb6-49de-a3c7-a24556b43e06",
+      "source_name": "techcommunity.microsoft.com",
+      "generic": 0,
+      "total": 120,
+      "share": 0.0
+    },
+    {
+      "source_id": "1679cc75-6ba3-4ed5-9870-c953b49020f8",
+      "source_name": "gdatasoftware.com",
+      "generic": 0,
+      "total": 60,
+      "share": 0.0
+    },
+    {
+      "source_id": "1ea80fe8-8f28-439d-b4bf-be9eb47fa0a2",
+      "source_name": "blog.gdatasoftware.com",
+      "generic": 0,
+      "total": 60,
+      "share": 0.0
+    },
+    {
+      "source_id": "74cf2567-90ee-47d5-9143-970d8ee10d97",
+      "source_name": "wordfence.com",
+      "generic": 0,
+      "total": 60,
+      "share": 0.0
+    },
+    {
+      "source_id": "c629f09d-b4f8-4f56-ba66-d2bb4364a22e",
+      "source_name": "tadviser.ru",
+      "generic": 0,
+      "total": 50,
+      "share": 0.0
+    },
+    {
+      "source_id": "cf943cdc-3e24-4207-b98c-312e3207de7c",
+      "source_name": "proofpoint.com",
+      "generic": 0,
+      "total": 42,
+      "share": 0.0
+    },
+    {
+      "source_id": "63987301-0849-470d-9683-7760c0cd063c",
+      "source_name": "IC3 (FBI)",
+      "generic": 0,
+      "total": 30,
+      "share": 0.0
+    },
+    {
+      "source_id": "233d264e-d61f-4479-8aa6-5a08eb110e4d",
+      "source_name": "huntress.com",
+      "generic": 0,
+      "total": 18,
+      "share": 0.0
+    },
+    {
+      "source_id": "ddc76d27-473b-4fe7-874d-f3344bc8efcf",
+      "source_name": "Check Point Research",
+      "generic": 0,
+      "total": 16,
+      "share": 0.0
+    },
+    {
+      "source_id": "45bba1b2-e881-4006-aa5f-e07f9566d724",
+      "source_name": "Snyk",
+      "generic": 0,
+      "total": 15,
+      "share": 0.0
+    },
+    {
+      "source_id": "c8636005-26b1-4147-81f3-3c5adfa86d96",
+      "source_name": "new-blog.artlist.io",
+      "generic": 0,
+      "total": 12,
+      "share": 0.0
+    },
+    {
+      "source_id": "2906dcaf-8d41-4f1a-8230-1a8c77f41a8d",
+      "source_name": "silentpush.com",
+      "generic": 0,
+      "total": 8,
+      "share": 0.0
+    },
+    {
+      "source_id": "ae20d16a-83b6-42be-88c1-53ea4b680314",
+      "source_name": "news.drweb.com",
+      "generic": 0,
+      "total": 8,
+      "share": 0.0
+    },
+    {
+      "source_id": "1a6ad060-c879-4e51-8e52-f4f53dbcd8e3",
+      "source_name": "Industrial Cyber",
+      "generic": 0,
+      "total": 6,
+      "share": 0.0
+    },
+    {
+      "source_id": "5e529c1b-461d-4e50-afc1-ea371883929c",
+      "source_name": "SecureWorks",
+      "generic": 0,
+      "total": 6,
+      "share": 0.0
+    },
+    {
+      "source_id": "d31806b9-11d4-441c-81fb-c6790a3e9746",
+      "source_name": "Sekoia",
+      "generic": 0,
+      "total": 6,
+      "share": 0.0
+    },
+    {
+      "source_id": "e25fecb2-cc93-4c51-9039-a456c7c0439f",
+      "source_name": "news.drweb.ru",
+      "generic": 0,
+      "total": 4,
+      "share": 0.0
+    },
+    {
+      "source_id": "7a0f813d-c984-49b8-b187-260741d6be8a",
+      "source_name": "t0asts.com",
+      "generic": 0,
+      "total": 3,
+      "share": 0.0
+    },
+    {
+      "source_id": "cc0ab730-a70e-4e23-9acd-20c084c59ce4",
+      "source_name": "Arctic Wolf",
+      "generic": 0,
+      "total": 3,
+      "share": 0.0
+    },
+    {
+      "source_id": "c2afd99b-46bd-4184-8334-57fcab9ef9bd",
+      "source_name": "letsdiskuss.com",
+      "generic": 0,
+      "total": 2,
+      "share": 0.0
+    },
+    {
+      "source_id": "e5e2f2c6-fe19-4bd2-873e-2a4b62ab6812",
+      "source_name": "fluxsec.red",
+      "generic": 0,
+      "total": 2,
+      "share": 0.0
+    },
+    {
+      "source_id": "11531c9d-f6ef-414f-91b8-5a1d5d9c4799",
+      "source_name": "brennan.day",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    },
+    {
+      "source_id": "15433701-d8d5-4ea8-bfa1-c37d3c79fef5",
+      "source_name": "Qualys",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    },
+    {
+      "source_id": "35705aba-9c68-4f68-9e65-114340f9a5e0",
+      "source_name": "buaq.net",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    },
+    {
+      "source_id": "e0907eb7-0a77-4b2e-9628-d4270e0cae57",
+      "source_name": "Elastic Security Labs",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    },
+    {
+      "source_id": "eed8ac8b-4dc3-4f50-8e8c-711d8f94a4fa",
+      "source_name": "innostage-group.ru",
+      "generic": 0,
+      "total": 1,
+      "share": 0.0
+    }
+  ],
+  "refetch_ratio": 1.0355263157894736,
+  "download_success_rate": {
+    "value": 0.9737573099415204,
+    "threshold": 0.9,
+    "pages_taken": 13321,
+    "pages_settled": 13680,
+    "attempts": 14166,
+    "attempts_per_page": 1.0355263157894736,
+    "subset_size": 306,
+    "coverage": {
+      "subset_size": 306,
+      "sources_settled": 299,
+      "sources_silent": 7,
+      "robots_forbidden": 0,
+      "unreachable": 3,
+      "not_crawled": 0,
+      "crawled_without_pages": 4
+    }
+  },
+  "by_source": [
+    {
+      "source_id": "45bba1b2-e881-4006-aa5f-e07f9566d724",
+      "source_name": "Snyk",
+      "pages_taken": 1657,
+      "pages_settled": 1662,
+      "value": 0.9969915764139591,
+      "attempts": 1670,
+      "share_of_denominator": 0.12149122807017544
+    },
+    {
+      "source_id": "d78f58cb-71fb-438a-933c-0b38f2b01a6b",
+      "source_name": "huggingface.co",
+      "pages_taken": 842,
+      "pages_settled": 842,
+      "value": 1.0,
+      "attempts": 842,
+      "share_of_denominator": 0.06154970760233918
+    },
+    {
+      "source_id": "7d297d2a-9f72-46c6-9af4-ac1c229f1aa4",
+      "source_name": "Cato Networks",
+      "pages_taken": 652,
+      "pages_settled": 797,
+      "value": 0.8180677540777918,
+      "attempts": 799,
+      "share_of_denominator": 0.05826023391812866
+    },
+    {
+      "source_id": "233d264e-d61f-4479-8aa6-5a08eb110e4d",
+      "source_name": "huntress.com",
+      "pages_taken": 632,
+      "pages_settled": 650,
+      "value": 0.9723076923076923,
+      "attempts": 650,
+      "share_of_denominator": 0.04751461988304093
+    },
+    {
+      "source_id": "a820ee95-1738-465a-9542-a8ea151ddcd8",
+      "source_name": "sensepost.com",
+      "pages_taken": 578,
+      "pages_settled": 578,
+      "value": 1.0,
+      "attempts": 578,
+      "share_of_denominator": 0.042251461988304095
+    },
+    {
+      "source_id": "5cbfe4ca-c358-4873-b8b6-c8037f135ab7",
+      "source_name": "www.intel471.com",
+      "pages_taken": 569,
+      "pages_settled": 569,
+      "value": 1.0,
+      "attempts": 569,
+      "share_of_denominator": 0.04159356725146199
+    },
+    {
+      "source_id": "b3c8801d-a79c-4734-a622-4f9eaba1e38d",
+      "source_name": "cside.dev",
+      "pages_taken": 326,
+      "pages_settled": 326,
+      "value": 1.0,
+      "attempts": 326,
+      "share_of_denominator": 0.023830409356725146
+    },
+    {
+      "source_id": "11531c9d-f6ef-414f-91b8-5a1d5d9c4799",
+      "source_name": "brennan.day",
+      "pages_taken": 258,
+      "pages_settled": 258,
+      "value": 1.0,
+      "attempts": 258,
+      "share_of_denominator": 0.018859649122807017
+    },
+    {
+      "source_id": "6f00f0ff-b10e-4cb7-b8e5-000a3d60523f",
+      "source_name": "Wiz",
+      "pages_taken": 224,
+      "pages_settled": 224,
+      "value": 1.0,
+      "attempts": 224,
+      "share_of_denominator": 0.016374269005847954
+    },
+    {
+      "source_id": "30cc5d6d-625a-4a3a-bd70-77312940e442",
+      "source_name": "ransomware.live",
+      "pages_taken": 200,
+      "pages_settled": 200,
+      "value": 1.0,
+      "attempts": 200,
+      "share_of_denominator": 0.014619883040935672
+    },
+    {
+      "source_id": "c0b65a66-0133-4fbd-b0b7-d69fe03e5e61",
+      "source_name": "watchguard.com",
+      "pages_taken": 130,
+      "pages_settled": 130,
+      "value": 1.0,
+      "attempts": 130,
+      "share_of_denominator": 0.009502923976608187
+    },
+    {
+      "source_id": "4e487e3e-6ee0-4a46-81fd-98719e3ca77e",
+      "source_name": "safedep.io",
+      "pages_taken": 127,
+      "pages_settled": 127,
+      "value": 1.0,
+      "attempts": 127,
+      "share_of_denominator": 0.009283625730994153
+    },
+    {
+      "source_id": "d4e78513-31bd-4d13-8ad6-bbaf4cc37c4a",
+      "source_name": "sansec.io",
+      "pages_taken": 106,
+      "pages_settled": 106,
+      "value": 1.0,
+      "attempts": 106,
+      "share_of_denominator": 0.0077485380116959065
+    },
+    {
+      "source_id": "21388f6b-0095-469c-8acf-2ceb65a419ca",
+      "source_name": "darktrace.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "3490e9c7-2139-4c78-8021-9539d592f32c",
+      "source_name": "cnews.ru",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "380c59d7-ca0c-4681-8683-ed5874339538",
+      "source_name": "aikido.dev",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "491a8c22-efae-4481-a90c-e012a44c20f8",
+      "source_name": "ESET WeLiveSecurity",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "4b8cf717-9596-4c16-8f59-6c7e1cf4aef4",
+      "source_name": "xz.aliyun.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "4e92a8eb-ea95-4f81-bd5b-dd59c13bc4c0",
+      "source_name": "halcyon.ai",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "59192e09-f4a4-4d07-989a-38c737c1105a",
+      "source_name": "CloudSEK",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "7de640c8-e9f5-45d6-8d66-f5fc41a115e4",
+      "source_name": "9to5mac.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "9132c547-4c98-4cb4-a213-1c7ac8a1f0e2",
+      "source_name": "greynoise.io",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "918d479f-6f13-4c1e-ac23-de46a1cc5e34",
+      "source_name": "stepsecurity.io",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "976220d1-f6f9-4a1e-a4ae-d434b0ad7afe",
+      "source_name": "team-cymru.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "98167f6d-64d9-427f-999b-725b04b12d43",
+      "source_name": "Endor Labs",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "a2d43eb3-3b21-4099-9353-272f38873202",
+      "source_name": "cert.pl",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "a9feb4cb-9ac3-43fa-982d-94dccfa74fe1",
+      "source_name": "sekoia.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "b0b189e8-cb2c-446f-b03b-23c513be2c57",
+      "source_name": "security.lookout.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "b41eab2f-6189-4d83-bc67-367f1c7ee5da",
+      "source_name": "island.io",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "c2afd99b-46bd-4184-8334-57fcab9ef9bd",
+      "source_name": "letsdiskuss.com",
+      "pages_taken": 98,
+      "pages_settled": 100,
+      "value": 0.98,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "c62a90a3-52c3-408f-962c-63638b3fa339",
+      "source_name": "sysdig.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "ddc13f2d-4cb2-4730-9371-43af711ce619",
+      "source_name": "vectra.ai",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "e46f4abb-7812-42e9-8e79-43333d71efa7",
+      "source_name": "threatlocker.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "f2496283-9ebb-4195-b572-8163f0ed6c8d",
+      "source_name": "todyl.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "f4b12cc4-f739-445b-8e88-1e4e80e199f6",
+      "source_name": "kudelskisecurity.com",
+      "pages_taken": 100,
+      "pages_settled": 100,
+      "value": 1.0,
+      "attempts": 100,
+      "share_of_denominator": 0.007309941520467836
+    },
+    {
+      "source_id": "84d0afb0-699f-4642-9f7d-c1537b1c5a53",
+      "source_name": "straiker.ai",
+      "pages_taken": 96,
+      "pages_settled": 96,
+      "value": 1.0,
+      "attempts": 96,
+      "share_of_denominator": 0.007017543859649123
+    },
+    {
+      "source_id": "ecce2ae1-3356-4fff-a013-e6ba93403fa0",
+      "source_name": "validin.com",
+      "pages_taken": 94,
+      "pages_settled": 94,
+      "value": 1.0,
+      "attempts": 94,
+      "share_of_denominator": 0.006871345029239766
+    },
+    {
+      "source_id": "019a4c78-3b6e-4b71-896a-80aee0f6a2a7",
+      "source_name": "sec.okta.com",
+      "pages_taken": 85,
+      "pages_settled": 85,
+      "value": 1.0,
+      "attempts": 85,
+      "share_of_denominator": 0.0062134502923976605
+    },
+    {
+      "source_id": "33f4c9b2-e568-4f84-a178-8aaa637d0fc5",
+      "source_name": "profero.io",
+      "pages_taken": 81,
+      "pages_settled": 81,
+      "value": 1.0,
+      "attempts": 81,
+      "share_of_denominator": 0.0059210526315789476
+    },
+    {
+      "source_id": "19fdfb9c-f6d0-4a84-8804-0ce698996a1c",
+      "source_name": "knifecoat.com",
+      "pages_taken": 79,
+      "pages_settled": 79,
+      "value": 1.0,
+      "attempts": 79,
+      "share_of_denominator": 0.005774853801169591
+    },
+    {
+      "source_id": "749b04f3-b987-412a-ab25-7dbb5d79636a",
+      "source_name": "potato.id",
+      "pages_taken": 69,
+      "pages_settled": 69,
+      "value": 1.0,
+      "attempts": 69,
+      "share_of_denominator": 0.005043859649122807
+    },
+    {
+      "source_id": "ec7d62fb-5cd4-4191-8d39-24914706f198",
+      "source_name": "invictus-ir.com",
+      "pages_taken": 68,
+      "pages_settled": 68,
+      "value": 1.0,
+      "attempts": 68,
+      "share_of_denominator": 0.004970760233918129
+    },
+    {
+      "source_id": "f8356def-1e23-4145-8a38-54f55e74da05",
+      "source_name": "blog.nicter.jp",
+      "pages_taken": 67,
+      "pages_settled": 67,
+      "value": 1.0,
+      "attempts": 67,
+      "share_of_denominator": 0.00489766081871345
+    },
+    {
+      "source_id": "d1167e3b-3e0d-4c50-81a5-58b3ac7af0be",
+      "source_name": "Opensource malware",
+      "pages_taken": 64,
+      "pages_settled": 64,
+      "value": 1.0,
+      "attempts": 64,
+      "share_of_denominator": 0.004678362573099415
+    },
+    {
+      "source_id": "eed8ac8b-4dc3-4f50-8e8c-711d8f94a4fa",
+      "source_name": "innostage-group.ru",
+      "pages_taken": 56,
+      "pages_settled": 57,
+      "value": 0.9824561403508771,
+      "attempts": 57,
+      "share_of_denominator": 0.004166666666666667
+    },
+    {
+      "source_id": "e5e2f2c6-fe19-4bd2-873e-2a4b62ab6812",
+      "source_name": "fluxsec.red",
+      "pages_taken": 52,
+      "pages_settled": 53,
+      "value": 0.9811320754716981,
+      "attempts": 53,
+      "share_of_denominator": 0.0038742690058479533
+    },
+    {
+      "source_id": "1f051fba-abee-4660-84fd-56739dc8873e",
+      "source_name": "extrahop.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "2d828386-4e2c-4320-aff9-1054b72e234c",
+      "source_name": "tanstack.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "37c03d8b-1a9b-4111-a086-0b48a94e8be6",
+      "source_name": "intel.breakglass.tech",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "39dd22d6-fa5f-4d7d-a196-b4cfc8667196",
+      "source_name": "wired.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "657a9f20-b4a9-4004-9fd4-b15ba5f12790",
+      "source_name": "ReversingLabs",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "673e68c9-38cb-485f-b8a9-20423459cd03",
+      "source_name": "vulners.com",
+      "pages_taken": 0,
+      "pages_settled": 50,
+      "value": 0.0,
+      "attempts": 250,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "68a00d92-55e9-4bfa-a2d8-57550c702aea",
+      "source_name": "bishopfox.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "6a8b06ed-167f-4728-a4d2-3d64cecf4722",
+      "source_name": "pushsecurity.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "6c937fe3-f7f0-4958-a3ed-ba785ca6ee26",
+      "source_name": "Recorded Future",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "6ee2eb19-d77b-4f76-a0e0-3c58c01a1d86",
+      "source_name": "cisecurity.org",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "78e386d8-83a3-4eb7-b07b-3a1e19de6b3a",
+      "source_name": "iverify.io",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "88a2009a-2395-48cb-9a81-66b5f3ea20a1",
+      "source_name": "zscaler.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "9cbe9268-da52-468a-83e0-0409efa03205",
+      "source_name": "radar.offseq.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "a63d6bbd-bb26-4a66-9525-52ef0cd89c3e",
+      "source_name": "alyacofficialblog.tistory.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "b20d08d7-5112-48c7-be52-c55c3ab6da81",
+      "source_name": "wezard4u.tistory.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "c629f09d-b4f8-4f56-ba66-d2bb4364a22e",
+      "source_name": "tadviser.ru",
+      "pages_taken": 0,
+      "pages_settled": 50,
+      "value": 0.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "e923afc4-7808-43bb-8170-8150832cf93b",
+      "source_name": "Alyac Blog",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "ebe6cf6b-4af8-4ea9-924a-5acf69705dfa",
+      "source_name": "netscout.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "edca5ea1-ec8b-4dcc-b61c-1c9ab6b0d567",
+      "source_name": "riskinsight-wavestone.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "f1e47912-892e-436d-ab4f-fc290ec66444",
+      "source_name": "jamf.com",
+      "pages_taken": 50,
+      "pages_settled": 50,
+      "value": 1.0,
+      "attempts": 50,
+      "share_of_denominator": 0.003654970760233918
+    },
+    {
+      "source_id": "d801a39b-7a3b-441d-9899-691d0078a0a9",
+      "source_name": "dataminr.com",
+      "pages_taken": 47,
+      "pages_settled": 47,
+      "value": 1.0,
+      "attempts": 47,
+      "share_of_denominator": 0.003435672514619883
+    },
+    {
+      "source_id": "99e8ab09-e6f9-4004-a202-7ef338ba2dae",
+      "source_name": "blog.amberwolf.com",
+      "pages_taken": 41,
+      "pages_settled": 41,
+      "value": 1.0,
+      "attempts": 41,
+      "share_of_denominator": 0.002997076023391813
+    },
+    {
+      "source_id": "5d2ad2c9-c326-415b-b622-57b492dbc10b",
+      "source_name": "cert.ssi.gouv.fr",
+      "pages_taken": 40,
+      "pages_settled": 40,
+      "value": 1.0,
+      "attempts": 40,
+      "share_of_denominator": 0.0029239766081871343
+    },
+    {
+      "source_id": "e0907eb7-0a77-4b2e-9628-d4270e0cae57",
+      "source_name": "Elastic Security Labs",
+      "pages_taken": 39,
+      "pages_settled": 40,
+      "value": 0.975,
+      "attempts": 40,
+      "share_of_denominator": 0.0029239766081871343
+    },
+    {
+      "source_id": "eece1719-80e4-4925-a6db-5572f1296056",
+      "source_name": "Habr - Information Security",
+      "pages_taken": 40,
+      "pages_settled": 40,
+      "value": 1.0,
+      "attempts": 40,
+      "share_of_denominator": 0.0029239766081871343
+    },
+    {
+      "source_id": "01724383-b387-4b33-93a3-ca24e9417d86",
+      "source_name": "rustdesk.com",
+      "pages_taken": 35,
+      "pages_settled": 35,
+      "value": 1.0,
+      "attempts": 35,
+      "share_of_denominator": 0.0025584795321637425
+    },
+    {
+      "source_id": "31a68e1e-f3d0-459a-885e-eeed7a2c5530",
+      "source_name": "Derp Research",
+      "pages_taken": 34,
+      "pages_settled": 34,
+      "value": 1.0,
+      "attempts": 34,
+      "share_of_denominator": 0.0024853801169590645
+    },
+    {
+      "source_id": "fda04a49-72ac-45f2-91ba-ce38c7bee0d6",
+      "source_name": "xint.io",
+      "pages_taken": 34,
+      "pages_settled": 34,
+      "value": 1.0,
+      "attempts": 34,
+      "share_of_denominator": 0.0024853801169590645
+    },
+    {
+      "source_id": "0166b241-4d57-49ea-b922-a452824084d6",
+      "source_name": "asec.ahnlab.com",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "02738a69-7f55-4a7d-b88e-7dd36aae2de6",
+      "source_name": "netlify.app",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "2188fea2-805a-438f-bb74-154e9aeab0e2",
+      "source_name": "securitylabs.datadoghq.com",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "59df769b-4a35-42e5-bf40-16041d194070",
+      "source_name": "disconinja.hatenablog.com",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "7c6dec88-d851-43a0-ab91-5f188790f65d",
+      "source_name": "synacktiv.com",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "93313a01-cf88-402e-9219-a877421ad2e3",
+      "source_name": "Claroty Team82",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "c3e1a39a-ffb1-48dc-a2d8-b6637a3816d7",
+      "source_name": "blog.apnic.net",
+      "pages_taken": 30,
+      "pages_settled": 30,
+      "value": 1.0,
+      "attempts": 30,
+      "share_of_denominator": 0.0021929824561403508
+    },
+    {
+      "source_id": "def38b24-bc28-49e0-91d5-431cb85a73c0",
+      "source_name": "ransom-isac.org",
+      "pages_taken": 28,
+      "pages_settled": 28,
+      "value": 1.0,
+      "attempts": 28,
+      "share_of_denominator": 0.0020467836257309943
+    },
+    {
+      "source_id": "a10b347d-5aef-4331-b913-87af9e4a7984",
+      "source_name": "redasgard.com",
+      "pages_taken": 27,
+      "pages_settled": 27,
+      "value": 1.0,
+      "attempts": 27,
+      "share_of_denominator": 0.001973684210526316
+    },
+    {
+      "source_id": "0d693ee8-da02-4632-848f-5152658b479c",
+      "source_name": "blog.himanshuanand.com",
+      "pages_taken": 26,
+      "pages_settled": 26,
+      "value": 1.0,
+      "attempts": 26,
+      "share_of_denominator": 0.0019005847953216374
+    },
+    {
+      "source_id": "070c5632-7177-49f8-bf58-c8c0bf3c88fb",
+      "source_name": "stealthmole-intelligence-hub.blogspot.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "35705aba-9c68-4f68-9e65-114340f9a5e0",
+      "source_name": "buaq.net",
+      "pages_taken": 24,
+      "pages_settled": 25,
+      "value": 0.96,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "5a1c1093-2680-4f41-aa9e-5450672d1d03",
+      "source_name": "fieldeffect.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "62ad6d80-1061-4d85-8665-a391cbd42c10",
+      "source_name": "blog.lukeacha.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "6d6f2950-0ca4-463e-829a-61c39c86fe3f",
+      "source_name": "malwareanalysisspace.blogspot.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "781ad117-74a2-4428-9bf0-d79719eb55ef",
+      "source_name": "hybrid-analysis.blogspot.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "7d0bd5da-e3fa-4520-937a-f48cc0e1823f",
+      "source_name": "dti.domaintools.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "9704cf43-860b-4872-ada2-0b29cf4ba8cc",
+      "source_name": "zerosalarium.com",
+      "pages_taken": 25,
+      "pages_settled": 25,
+      "value": 1.0,
+      "attempts": 25,
+      "share_of_denominator": 0.001827485380116959
+    },
+    {
+      "source_id": "347f15e3-e3bd-4c21-abb5-fb3bf81ffe2b",
+      "source_name": "rexorvc0.com",
+      "pages_taken": 24,
+      "pages_settled": 24,
+      "value": 1.0,
+      "attempts": 24,
+      "share_of_denominator": 0.0017543859649122807
+    },
+    {
+      "source_id": "b311b61d-4b2b-4ac5-a263-fe9e1b8a202f",
+      "source_name": "newtonpaul.com",
+      "pages_taken": 24,
+      "pages_settled": 24,
+      "value": 1.0,
+      "attempts": 24,
+      "share_of_denominator": 0.0017543859649122807
+    },
+    {
+      "source_id": "5dd6908b-cf7c-478c-a4fd-36c8c012244c",
+      "source_name": "zerobec.com",
+      "pages_taken": 23,
+      "pages_settled": 23,
+      "value": 1.0,
+      "attempts": 23,
+      "share_of_denominator": 0.0016812865497076023
+    },
+    {
+      "source_id": "a41886ae-b6a4-4737-b541-b6ff93344e27",
+      "source_name": "secureannex.com",
+      "pages_taken": 21,
+      "pages_settled": 21,
+      "value": 1.0,
+      "attempts": 21,
+      "share_of_denominator": 0.0015350877192982456
+    },
+    {
+      "source_id": "050c3dd1-fc97-49f7-bebd-83fac2b18298",
+      "source_name": "blog.sshh.io",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "05eccbc9-d45c-40e4-bf8d-54824d4b5ece",
+      "source_name": "bluecyber.hashnode.dev",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "0aa8df9b-ccc2-48b4-b80d-4e13cfa2faba",
+      "source_name": "blog.bushidotoken.net",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "1a658513-bbb6-49de-a3c7-a24556b43e06",
+      "source_name": "techcommunity.microsoft.com",
+      "pages_taken": 0,
+      "pages_settled": 20,
+      "value": 0.0,
+      "attempts": 100,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "1e1e8037-0cbc-4950-84a5-ec8dd9319444",
+      "source_name": "4hou.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "3d94ff1d-8bec-4414-b0ae-5283f36fa94a",
+      "source_name": "resecurity.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "44c18105-b9d4-4023-8a63-5fade601b2af",
+      "source_name": "ZDI Blog",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "64ccd12b-f8b1-48be-a8f0-1f7f34c16f81",
+      "source_name": "github.security.telekom.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "7a53c4d6-c012-427e-82c5-458f6541f68a",
+      "source_name": "lac.co.jp",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "8325e264-1d80-40fd-ab35-1edcf697bfca",
+      "source_name": "notepad-plus-plus.org",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "8b927007-2edb-47d8-8705-b029de2f1f50",
+      "source_name": "blog.calif.io",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "ab127191-3185-443e-8519-4d7be6f61411",
+      "source_name": "codeaintel.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "ae20d16a-83b6-42be-88c1-53ea4b680314",
+      "source_name": "news.drweb.com",
+      "pages_taken": 12,
+      "pages_settled": 20,
+      "value": 0.6,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "b139364b-a37c-4dc7-985c-bb157a127562",
+      "source_name": "blog.confiant.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "bf56cd01-7f9c-4221-a2dd-1c6cb90f68f1",
+      "source_name": "NCSC UK",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "c34f751e-a76b-431d-97b1-408e8bf42ef5",
+      "source_name": "intelinsights.substack.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "c47423d9-b306-498f-be31-18919ec5eb27",
+      "source_name": "cloud.google.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "e25fecb2-cc93-4c51-9039-a456c7c0439f",
+      "source_name": "news.drweb.ru",
+      "pages_taken": 16,
+      "pages_settled": 20,
+      "value": 0.8,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "e4772e87-b3d6-4460-b151-3d42d129db04",
+      "source_name": "blog.technopathy.club",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "e7476da8-5508-46ec-828e-e5cfd1f4ae60",
+      "source_name": "patchstack.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "ea552798-850a-4ecd-b772-9eefdc6b5e6a",
+      "source_name": "AWS Security",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "ec97c9ce-8960-4091-92ae-feff398ad9ee",
+      "source_name": "acronis.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "f33bd83f-e10a-412a-a63f-8ae6783c2540",
+      "source_name": "rapid7.com",
+      "pages_taken": 20,
+      "pages_settled": 20,
+      "value": 1.0,
+      "attempts": 20,
+      "share_of_denominator": 0.0014619883040935672
+    },
+    {
+      "source_id": "fb503af6-d91f-45f4-815d-168c65670979",
+      "source_name": "Abuse.ch",
+      "pages_taken": 19,
+      "pages_settled": 19,
+      "value": 1.0,
+      "attempts": 19,
+      "share_of_denominator": 0.001388888888888889
+    },
+    {
+      "source_id": "6f8815f0-638f-4356-8dcb-f00677a85a69",
+      "source_name": "labs.infoguard.ch",
+      "pages_taken": 18,
+      "pages_settled": 18,
+      "value": 1.0,
+      "attempts": 18,
+      "share_of_denominator": 0.0013157894736842105
+    },
+    {
+      "source_id": "e514ddca-f2b6-4945-94bd-544608ac1266",
+      "source_name": "invokere.com",
+      "pages_taken": 18,
+      "pages_settled": 18,
+      "value": 1.0,
+      "attempts": 18,
+      "share_of_denominator": 0.0013157894736842105
+    },
+    {
+      "source_id": "25e1e0fe-7944-4316-b1da-c7e495c0ae1e",
+      "source_name": "meltedinhex.com",
+      "pages_taken": 17,
+      "pages_settled": 17,
+      "value": 1.0,
+      "attempts": 17,
+      "share_of_denominator": 0.0012426900584795323
+    },
+    {
+      "source_id": "cb935c64-c44a-4c4d-bfa1-f49971572325",
+      "source_name": "blog.axelarator.net",
+      "pages_taken": 16,
+      "pages_settled": 16,
+      "value": 1.0,
+      "attempts": 16,
+      "share_of_denominator": 0.0011695906432748538
+    },
+    {
+      "source_id": "fb2d094d-aabc-4bb8-96c5-cbcbe782646d",
+      "source_name": "blog.deception.pro",
+      "pages_taken": 16,
+      "pages_settled": 16,
+      "value": 1.0,
+      "attempts": 16,
+      "share_of_denominator": 0.0011695906432748538
+    },
+    {
+      "source_id": "09b4313e-9125-46f7-9818-2b41234dbc9c",
+      "source_name": "blog.xlab.qianxin.com",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "2a36b080-174f-4fd0-9681-e29f6cb04463",
+      "source_name": "Bitdefender Labs",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "32006ce1-24b2-4415-8662-02060f15ca1e",
+      "source_name": "fbi.gov",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "3517f7c6-7f31-4eba-9584-353a53fa444a",
+      "source_name": "kb.cert.org",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "42be2fd4-97a9-4e61-92ee-d821b446e2b2",
+      "source_name": "labs.watchtowr.com",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "584ee0ff-2e2b-45fb-9406-acdc035052ed",
+      "source_name": "blog.zsec.uk",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "61f205ce-83a2-4992-8c6a-382e86b20b1e",
+      "source_name": "Talos Intelligence",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "65123274-43ea-4200-8ef2-15df3b462f10",
+      "source_name": "Bitdefender Business Insights",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "6965508b-80ce-4deb-ad49-5be8b566eec6",
+      "source_name": "Bleeping Computer",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "6e44f7e1-37d6-4da0-b938-e726da7b17e9",
+      "source_name": "radar.securityalliance.org",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "6fceda2a-d746-43ce-9608-811d8f78765f",
+      "source_name": "blog.pulsedive.com",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "8e78daee-042a-4f6d-8a1e-e419b70deaaa",
+      "source_name": "courier.co.il",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "9e3d8267-3446-453f-a760-364c1919303b",
+      "source_name": "xbz0n.sh",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "b300c23b-b50e-4e36-9d89-392e417e6d83",
+      "source_name": "kmsec.uk",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "b302ad18-6d1c-4806-b92d-0fdd1eb289ba",
+      "source_name": "Unit 42",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "d2081d12-7b3f-4288-9b4b-c5b8729529a8",
+      "source_name": "antiy.net",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 15,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "ddc76d27-473b-4fe7-874d-f3344bc8efcf",
+      "source_name": "Check Point Research",
+      "pages_taken": 15,
+      "pages_settled": 15,
+      "value": 1.0,
+      "attempts": 31,
+      "share_of_denominator": 0.0010964912280701754
+    },
+    {
+      "source_id": "0718bc5d-5946-4725-b769-544bc0b50ffb",
+      "source_name": "dev.to",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "25cbf471-93b6-4653-a343-578ad32db07c",
+      "source_name": "vc.ru",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "3a44c694-6275-4004-ad33-a276774c7737",
+      "source_name": "Eclypsium",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "51a83fee-f0ee-4148-9e4d-75039b2877ba",
+      "source_name": "blog.exatrack.com",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "91d46292-c834-4a09-a12e-8c96badd1770",
+      "source_name": "dexpose.io",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "94786484-9a8b-4daf-b097-447030a003e6",
+      "source_name": "blogs.infoblox.com",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "97110656-706a-444d-85d6-4bf8e3ab4998",
+      "source_name": "guidepointsecurity.com",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "c8636005-26b1-4147-81f3-3c5adfa86d96",
+      "source_name": "new-blog.artlist.io",
+      "pages_taken": 10,
+      "pages_settled": 12,
+      "value": 0.8333333333333334,
+      "attempts": 20,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "cfb05be3-1076-4fe0-bef5-50790e378683",
+      "source_name": "aryaka.com",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "e439bfd2-4352-43b7-ab40-dce2b8b9dbf8",
+      "source_name": "securitylab.amnesty.org",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "e77d62d2-52bb-4bc8-bf7e-e2a20947ca96",
+      "source_name": "Cofense",
+      "pages_taken": 12,
+      "pages_settled": 12,
+      "value": 1.0,
+      "attempts": 12,
+      "share_of_denominator": 0.0008771929824561404
+    },
+    {
+      "source_id": "62fb9947-8e9f-42ef-8272-dae02ef3aca0",
+      "source_name": "blog.sucuri.net",
+      "pages_taken": 11,
+      "pages_settled": 11,
+      "value": 1.0,
+      "attempts": 11,
+      "share_of_denominator": 0.000804093567251462
+    },
+    {
+      "source_id": "0099d5f3-c8c5-4aa1-bdd2-1996d7113922",
+      "source_name": "semperis.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "03cc645b-bf48-4422-97d9-6e24931ac487",
+      "source_name": "Anti-Malware.ru",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "069ff847-317f-42d0-805e-0ce5e9cb2063",
+      "source_name": "upwind.io",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "08cb9007-aa08-470d-9c3e-212b5c69a9c6",
+      "source_name": "jscrambler.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "08fcfa2a-3846-436e-b0c8-9c78fe1b1eb2",
+      "source_name": "security.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "09ea7d6d-db75-467c-9792-9b2a02ec73a3",
+      "source_name": "wazuh.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "0aea1a67-4b24-4437-a6a3-4b44821edbab",
+      "source_name": "SOCRadar",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "0b46dc4e-cf88-4cbd-970b-3e6a52000374",
+      "source_name": "intrinsec.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "0c3a49b3-9bf4-4357-93e3-1a1c952d553e",
+      "source_name": "cyberproof.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "0e073776-202e-4a9d-81d7-b6e13d4fc198",
+      "source_name": "Ctrl Alt Intel",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "11cff8da-4a9a-456d-a0cb-5c4414d15e77",
+      "source_name": "bitsight.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "121b0179-6840-41a4-9538-ea2af69e5791",
+      "source_name": "sadsec.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "150ff7c6-6e36-4266-ad7c-95a4ec7a1f95",
+      "source_name": "Permiso",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "1679cc75-6ba3-4ed5-9870-c953b49020f8",
+      "source_name": "gdatasoftware.com",
+      "pages_taken": 0,
+      "pages_settled": 10,
+      "value": 0.0,
+      "attempts": 50,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "19263273-cdf7-49c9-a115-ad1569db2924",
+      "source_name": "cryptika.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "1db0f3c6-0d7c-4471-a115-119d89c63fd3",
+      "source_name": "picussecurity.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "1ea80fe8-8f28-439d-b4bf-be9eb47fa0a2",
+      "source_name": "blog.gdatasoftware.com",
+      "pages_taken": 0,
+      "pages_settled": 10,
+      "value": 0.0,
+      "attempts": 50,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "20b4e97e-4d5d-41ab-b2aa-1e1fd33b0ba1",
+      "source_name": "cyberhub.am",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2116d32f-b290-4126-94a3-79f64c903c97",
+      "source_name": "ThreatFabric",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "273999ac-1931-45e7-96a6-9bc66eda86d6",
+      "source_name": "research.hisolutions.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2a1e5957-4357-4cbb-888b-cff95eda1b56",
+      "source_name": "threatdown.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2afa6a4c-96b4-4ba6-9ac3-9f4626c61a53",
+      "source_name": "Synaptic Systems",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2d7e6bc0-3bb3-4550-ab86-d0e56504564b",
+      "source_name": "swisspost-cybersecurity.ch",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2e71fa6c-ea0c-43db-aeb1-131ad639d0a4",
+      "source_name": "Microsoft Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2eef8a06-e2c0-4bf8-8193-de264e215623",
+      "source_name": "blog.reconinfosec.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "306d5a5f-865a-47c6-adf9-a2c373d97042",
+      "source_name": "dshield.org",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "34f2d4da-bb04-4630-9008-404246f17ed7",
+      "source_name": "zensec.co.uk",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "3692ddfa-5cfb-4787-a2ac-6e354df8b1a7",
+      "source_name": "synthient.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "376a8245-182e-4844-9d21-c2b916d368dc",
+      "source_name": "stairwell.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "3a54fa3d-0574-4143-9649-b91f275cb558",
+      "source_name": "quointelligence.eu",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "3d949f83-6ec5-4c95-ba2d-6faf7c667277",
+      "source_name": "levelblue.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "3dfaa0ce-6490-4120-b9a9-e6228ee3e670",
+      "source_name": "sosintel.co.uk",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "42a52d5f-a34a-4034-80ce-33eb1809dcc3",
+      "source_name": "cyberandramen.net",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "4bb146c2-37d5-4cd8-9162-9aa2a64fcb5b",
+      "source_name": "securityaffairs.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "51b5cb22-dc42-4bc3-92e0-a2f2df15be95",
+      "source_name": "layerxsecurity.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "556afd12-5325-4dbf-b935-8d23a9968213",
+      "source_name": "noma.security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "59655e9c-b2c8-4077-84cf-e22c98fb7ee1",
+      "source_name": "gbhackers.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "5aee8b2a-5d62-4048-b65e-3a32afb70a79",
+      "source_name": "ipurple.team",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "5b81b995-3010-44d2-943f-6b8245d974e9",
+      "source_name": "cyderes.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "5de263c0-dac4-435a-aff0-ed3292fe740b",
+      "source_name": "ish.com.br",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "5e461460-ae37-408a-806e-e7fc031cfc06",
+      "source_name": "iproov.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "5e751fae-3095-4192-aeab-36347ccff8d2",
+      "source_name": "s-rminform.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "604ec20c-004c-47d0-925d-b630933d6a5d",
+      "source_name": "krypt3ia.wordpress.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "61004c2a-9b79-44f6-80e8-1072952b6724",
+      "source_name": "Point Wild",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "66e68983-2458-428a-a898-9ec067d79f3a",
+      "source_name": "malwr-analysis.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "67906c07-dd48-4da9-8e95-8f055905fbbe",
+      "source_name": "core-jmp.org",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "6891eb45-8395-4290-8469-21668957a5e9",
+      "source_name": "blog.knowbe4.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "6b5c349a-0978-4562-9b82-01a17c90ea83",
+      "source_name": "sect.iij.ad.jp",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "6c4e0519-9e88-4dff-a968-f4012f2462b0",
+      "source_name": "reliaquest.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "6ccc604f-fa56-4eb2-a845-62b0a46c9365",
+      "source_name": "Malwarebytes Labs",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "6efb9752-f359-4a62-a29c-d7feb5f0e404",
+      "source_name": "research.eye.security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "6f5794f2-3462-4ed0-96d8-bb8a9e6de8d2",
+      "source_name": "praetorian.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "732b5962-1379-4c15-a8cb-b99a4534e76f",
+      "source_name": "jumpsec.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "74cf2567-90ee-47d5-9143-970d8ee10d97",
+      "source_name": "wordfence.com",
+      "pages_taken": 0,
+      "pages_settled": 10,
+      "value": 0.0,
+      "attempts": 50,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "76d55770-cdea-4489-ad26-b0c0dbc9a9a8",
+      "source_name": "theravenfile.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "782fa988-c9c7-49c6-ba6f-f0002127e69c",
+      "source_name": "citizenlab.ca",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "788be13d-042d-4d0b-a1db-4d37d86a6268",
+      "source_name": "lab.wallarm.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "7f00ac20-c718-45f9-8797-306023afa8b0",
+      "source_name": "Aqua Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "812c180a-b457-482e-a359-3064b6011e4c",
+      "source_name": "expel.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "82b7b47f-0dd6-4c21-b012-58cdfee07183",
+      "source_name": "Xakep.ru",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "83693a99-df6c-4e49-9b60-338d30ed0669",
+      "source_name": "labs.yarix.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "84acec54-97d8-4943-92f8-1cdafdbbe3df",
+      "source_name": "joesecurity.org",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "858fefd8-35c2-4c7c-95f7-a04c72e1ae04",
+      "source_name": "conscia.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "8a2920c2-f171-4d52-ba87-c185177ac659",
+      "source_name": "redhotcyber.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "912a4daf-58d6-4621-bcad-61726fba9cf5",
+      "source_name": "analyst1.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "942bbe55-0566-415e-8829-0f56c30a8af9",
+      "source_name": "cognyte.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "96a27e57-da40-48f0-8a48-61d1c5e9c68d",
+      "source_name": "cybersecuritynews.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "97bae319-00f2-455c-a0c8-fe38475634f1",
+      "source_name": "Flare IO",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "9ae18934-0f28-43cf-8714-71306e2a2fa5",
+      "source_name": "blog.polyswarm.io",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "9ae1edaf-f36a-480a-bfb5-8c29f3504f67",
+      "source_name": "aibaranov.github.io",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "9c14e49c-6b9f-4b46-969e-88e15993b0d2",
+      "source_name": "censys.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "9ef80132-4915-49a7-96ac-920f8b98b2f9",
+      "source_name": "cisa.gov",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "a0228147-3121-4e4d-aaa6-b5611b08d136",
+      "source_name": "forescout.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "a096aeaa-458d-48e2-902f-c1649175fd11",
+      "source_name": "api2.cloudns.net",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "ab3b86f5-3351-472c-b541-fe59e233465f",
+      "source_name": "The DFIR Report",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "abbec281-4218-44c7-b256-adb23f99d09d",
+      "source_name": "attackiq.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "aff46431-a011-43d6-bdd9-810d0ec0f081",
+      "source_name": "avertium.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "b23540ac-7748-4e1d-8d95-755ed1c68cd5",
+      "source_name": "gmo-cybersecurity.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "b2fccd27-e906-4e26-823b-d75ee6ce3976",
+      "source_name": "attackd.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "bb051f7e-2b86-45ae-b2ab-03cecef6704a",
+      "source_name": "NVISO Labs",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "be3a6850-8c7d-4bbf-804f-da68cf23fe4e",
+      "source_name": "bfore.ai",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "be534a1a-4a39-47d4-8a77-f5530dde5247",
+      "source_name": "cydome.io",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "bfae625d-d3ef-4d90-9430-e44912e0779b",
+      "source_name": "guardsix.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "c0d710f8-2395-4af4-aa96-5f54fe375880",
+      "source_name": "varonis.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "c53630e0-1179-4ebc-a513-0045a21cb2b1",
+      "source_name": "cert-agid.gov.it",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "c92fc73a-7a77-4fbf-a9b3-4347036379d4",
+      "source_name": "ox.security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "c9470265-5558-47a4-b658-8558a39c0758",
+      "source_name": "helpnetsecurity.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "c990c955-b479-4e7e-8e9d-ecf23dfeffa1",
+      "source_name": "d3lab.net",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "cc0ab730-a70e-4e23-9acd-20c084c59ce4",
+      "source_name": "Arctic Wolf",
+      "pages_taken": 7,
+      "pages_settled": 10,
+      "value": 0.7,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "cf943cdc-3e24-4207-b98c-312e3207de7c",
+      "source_name": "proofpoint.com",
+      "pages_taken": 3,
+      "pages_settled": 10,
+      "value": 0.3,
+      "attempts": 38,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d144f749-7eb9-4aab-8199-4968d034d3fe",
+      "source_name": "catalyst.prodaft.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d507a61d-6363-4af6-8b50-5d283a2598ad",
+      "source_name": "zenox.ai",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d50c0ff3-d7c2-4337-b9a9-6848d430813e",
+      "source_name": "Kaspersky Daily",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d6a137b0-e187-4564-846b-54ccbfa8fef9",
+      "source_name": "cyberaccord.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d779b4a9-5ec9-4d64-b022-e52f76080521",
+      "source_name": "Volexity",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d7990cc6-dc31-4389-9e7e-cea12db8b5c9",
+      "source_name": "checkmarx.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d98322df-4017-4a51-817a-b2529f120f85",
+      "source_name": "blog.fndsec.net",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "d9d7425c-0c0f-4481-a133-e4a651c4bf17",
+      "source_name": "SentinelOne",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "da934134-fb7d-43b3-9fa8-0d25af17651c",
+      "source_name": "stormshield.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "db052325-77af-4238-bb76-af3ce0116740",
+      "source_name": "blog.eclecticiq.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "dc535804-7611-4b49-bec5-46872c5d4135",
+      "source_name": "kaspersky.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "dcec5fcf-f01e-40f9-9bc7-f3bec41090d7",
+      "source_name": "Genians Blog",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "e1fc5a4d-a2a9-4dfa-9db7-22a464c74759",
+      "source_name": "Fox-IT Blog",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "e5b3852b-8b2f-4a4e-9942-98df3511bdc9",
+      "source_name": "infostealers.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "e69f0a7d-29de-4391-a884-43d632a8d2c5",
+      "source_name": "labs.itresit.es",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "e6d20e2f-d122-4248-ab27-e6bf8859ceba",
+      "source_name": "itch.io",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "ea8be12f-dd01-4d7a-b072-46c6528e718f",
+      "source_name": "secpost.ru",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "ebc141f2-db5d-4f3d-b6fb-bfe9d74d8c19",
+      "source_name": "op-c.net",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "ec6815d9-17bd-4ac4-9358-fa5f0ddda50d",
+      "source_name": "netskope.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "ee285c08-fca0-4a8c-993c-d3add5e71717",
+      "source_name": "pawns.app",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "ef7eac13-e6c7-4b9a-a5bb-ac3ccfc4998b",
+      "source_name": "Krebs on Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "f00a8a07-5171-4b58-a19f-ec9e2a13aea7",
+      "source_name": "Red Canary",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "f05dc5bd-4467-4341-841a-a26332843a6b",
+      "source_name": "nextron-systems.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "f063c06d-ca15-462d-b89d-48b6565d09ba",
+      "source_name": "Orca Security",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "f4baf14f-41f6-419b-865d-445d7ea7ab48",
+      "source_name": "rstcloud.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "f803d30e-e241-4ae0-9d7c-80e0cd023fd8",
+      "source_name": "Cyble",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "fac834ba-f98b-4c68-9cb7-ac0a714ab2a0",
+      "source_name": "hexastrike.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "fb334382-b060-4865-97b0-dd9f647dc204",
+      "source_name": "mobile-hacker.com",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "fde02a60-9eb6-425e-8d83-8592b5210ee1",
+      "source_name": "WithSecure Labs",
+      "pages_taken": 10,
+      "pages_settled": 10,
+      "value": 1.0,
+      "attempts": 10,
+      "share_of_denominator": 0.0007309941520467836
+    },
+    {
+      "source_id": "2906dcaf-8d41-4f1a-8230-1a8c77f41a8d",
+      "source_name": "silentpush.com",
+      "pages_taken": 7,
+      "pages_settled": 9,
+      "value": 0.7777777777777778,
+      "attempts": 13,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "5c286c28-1b21-495c-8b08-844c88cc4bad",
+      "source_name": "onapsis.com",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "60f84958-8a22-4c12-9413-7eb22710ede7",
+      "source_name": "sygnia.co",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "6f828a5c-cb41-427b-b619-9c09ff35110d",
+      "source_name": "moonlock.com",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "7a0f813d-c984-49b8-b187-260741d6be8a",
+      "source_name": "t0asts.com",
+      "pages_taken": 6,
+      "pages_settled": 9,
+      "value": 0.6666666666666666,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "9558a792-7a43-49b5-85a6-1d6675b7f996",
+      "source_name": "truesec.com",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "a1ecd280-7816-4ce5-88c7-1d9dd7018b0d",
+      "source_name": "Sophos News",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "eabcec32-d50d-482f-8f2f-c70fe3fcf812",
+      "source_name": "r136a1.dev",
+      "pages_taken": 9,
+      "pages_settled": 9,
+      "value": 1.0,
+      "attempts": 9,
+      "share_of_denominator": 0.0006578947368421052
+    },
+    {
+      "source_id": "299d4bb5-f476-4cb4-8f2a-cbac83e97efa",
+      "source_name": "odiesec.io",
+      "pages_taken": 8,
+      "pages_settled": 8,
+      "value": 1.0,
+      "attempts": 8,
+      "share_of_denominator": 0.0005847953216374269
+    },
+    {
+      "source_id": "37ece9a6-0aad-43bd-9ba7-3cf242a40b72",
+      "source_name": "blog.atsika.ninja",
+      "pages_taken": 8,
+      "pages_settled": 8,
+      "value": 1.0,
+      "attempts": 8,
+      "share_of_denominator": 0.0005847953216374269
+    },
+    {
+      "source_id": "8dc17bcf-d65c-449c-8270-a25092da8291",
+      "source_name": "evalian.co.uk",
+      "pages_taken": 8,
+      "pages_settled": 8,
+      "value": 1.0,
+      "attempts": 8,
+      "share_of_denominator": 0.0005847953216374269
+    },
+    {
+      "source_id": "bebf8196-1915-4f77-ab9d-3b3719bb54cb",
+      "source_name": "brutecat.com",
+      "pages_taken": 6,
+      "pages_settled": 6,
+      "value": 1.0,
+      "attempts": 6,
+      "share_of_denominator": 0.0004385964912280702
+    },
+    {
+      "source_id": "ccdc86fc-d9a6-4779-bc22-532b236cd253",
+      "source_name": "lab52.io",
+      "pages_taken": 6,
+      "pages_settled": 6,
+      "value": 1.0,
+      "attempts": 6,
+      "share_of_denominator": 0.0004385964912280702
+    },
+    {
+      "source_id": "0fda17c1-2542-4789-becb-5e65bdb79a56",
+      "source_name": "research.openanalysis.net",
+      "pages_taken": 5,
+      "pages_settled": 5,
+      "value": 1.0,
+      "attempts": 5,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "114751d1-975d-48c4-923b-1c8b21dc2d0a",
+      "source_name": "taogoldi.github.io",
+      "pages_taken": 5,
+      "pages_settled": 5,
+      "value": 1.0,
+      "attempts": 5,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "1b3c3fed-b191-48f6-921a-8a34483a9f5e",
+      "source_name": "xiazailianjieoss.com",
+      "pages_taken": 5,
+      "pages_settled": 5,
+      "value": 1.0,
+      "attempts": 5,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "63987301-0849-470d-9683-7760c0cd063c",
+      "source_name": "IC3 (FBI)",
+      "pages_taken": 0,
+      "pages_settled": 5,
+      "value": 0.0,
+      "attempts": 25,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "819af73c-f52c-4f35-80df-04d955a4c45d",
+      "source_name": "zimperium.com",
+      "pages_taken": 5,
+      "pages_settled": 5,
+      "value": 1.0,
+      "attempts": 5,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "82bc457b-a8c0-450b-8198-8bc9ef832398",
+      "source_name": "kienmanowar.wordpress.com",
+      "pages_taken": 5,
+      "pages_settled": 5,
+      "value": 1.0,
+      "attempts": 5,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "cfd298e2-2a8d-4438-b979-916fcf49148d",
+      "source_name": "dmpdump.github.io",
+      "pages_taken": 5,
+      "pages_settled": 5,
+      "value": 1.0,
+      "attempts": 5,
+      "share_of_denominator": 0.0003654970760233918
+    },
+    {
+      "source_id": "697911a4-97b5-4b8e-84fd-ac21816752dc",
+      "source_name": "gitb.org",
+      "pages_taken": 3,
+      "pages_settled": 3,
+      "value": 1.0,
+      "attempts": 3,
+      "share_of_denominator": 0.0002192982456140351
+    },
+    {
+      "source_id": "3939dc59-1ffd-4762-a25d-ede3f8a7f788",
+      "source_name": "maorsabag.github.io",
+      "pages_taken": 2,
+      "pages_settled": 2,
+      "value": 1.0,
+      "attempts": 2,
+      "share_of_denominator": 0.00014619883040935673
+    },
+    {
+      "source_id": "0302c17f-a518-4ab9-be08-924a040e05e3",
+      "source_name": "labs.k7computing.com",
+      "pages_taken": 1,
+      "pages_settled": 1,
+      "value": 1.0,
+      "attempts": 1,
+      "share_of_denominator": 7.309941520467836e-05
+    },
+    {
+      "source_id": "12324ab4-7f0e-46db-be85-563aca4f6b9f",
+      "source_name": "ZDI Upcoming Advisories",
+      "pages_taken": 1,
+      "pages_settled": 1,
+      "value": 1.0,
+      "attempts": 1,
+      "share_of_denominator": 7.309941520467836e-05
+    },
+    {
+      "source_id": "15433701-d8d5-4ea8-bfa1-c37d3c79fef5",
+      "source_name": "Qualys",
+      "pages_taken": 0,
+      "pages_settled": 1,
+      "value": 0.0,
+      "attempts": 1,
+      "share_of_denominator": 7.309941520467836e-05
+    },
+    {
+      "source_id": "4dd6ccc0-24b3-4a61-9e3b-2db941c1c115",
+      "source_name": "allsydevs.com",
+      "pages_taken": 1,
+      "pages_settled": 1,
+      "value": 1.0,
+      "attempts": 1,
+      "share_of_denominator": 7.309941520467836e-05
+    }
+  ]
+}
