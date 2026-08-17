@@ -1,0 +1,32 @@
+# Наложение для ПРИЁМОЧНОГО ПРОГОНА ПО РАСШИРЕННОМУ РЕЕСТРУ (327 источников).
+#
+# ЗАЧЕМ ОТДЕЛЬНЫЙ ФАЙЛ, А НЕ ПРАВКА БАЗОВОГО. На машине уже живут два корпуса,
+# и оба — свидетельства, по которым посчитаны опубликованные числа:
+#   orion2_blobs / orion2_pgdata_acceptance — приёмочный корпус этапа 1 (заморожен),
+#   backend_blobs / backend_pgdata_acceptance — прогон-1.
+# Прогон, пущенный в те же тома, затёр бы их молча: `acceptance_run.py` требует
+# свежую базу, но полку он просто дополняет. Поэтому новый прогон получает свой
+# проект (`-p orion3`), а с ним и свои тома `orion3_blobs`,
+# `orion3_pgdata_acceptance` — имена тома выводятся из имени проекта, так что
+# изоляция держится на одном ключе `-p`, а не на дисциплине.
+#
+# ЗАПУСКАТЬ ТОЛЬКО ТАК (иначе `-p` можно забыть, и прогон уйдёт в чужой том):
+#   DC="docker compose -p orion3 -f docker-compose.yml -f docker-compose.acceptance-3.yml"
+#   $DC up -d postgres-acceptance
+#
+# Сервисы `postgres` и `postgres-test` в этом проекте НЕ поднимаются: их порты
+# 55432 и 55433 заняты проектом `backend`, а прогону они не нужны вовсе.
+services:
+  postgres-acceptance:
+    environment:
+      POSTGRES_DB: orion_acceptance_3
+    # `!override` обязателен. Списки при слиянии compose-файлов КОНКАТЕНИРУЮТСЯ,
+    # а не заменяются: без тега сервис получил бы оба порта — 55434 и 55435, —
+    # и упал бы на занятом 55434 (его держит проект `backend`). Проверено
+    # `docker compose config`, а не вычитано из документации.
+    ports: !override ["127.0.0.1:55435:5432"]
+
+  app:
+    environment:
+      ORION_DATABASE_URL: postgresql+asyncpg://orion:orion@postgres-acceptance:5432/orion_acceptance_3
+      ORION_BLOB_ROOT: /var/lib/orion/blobs
