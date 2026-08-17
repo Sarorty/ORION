@@ -314,6 +314,7 @@ DROPPED_FIELD_REASONS: Mapping[str, str] = {
 украшение докстринга: по нему строится раздел протокола, поэтому забыть
 причину, добавив поле, физически нельзя."""
 
+
 @dataclass(frozen=True, slots=True)
 class StoplistEntry:
     """Одна запись стоп-листа отказанных источников.
