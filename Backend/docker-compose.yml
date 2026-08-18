@@ -22,8 +22,20 @@ services:
       POSTGRES_DB: orion
     ports: ["127.0.0.1:55432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
+    # `-d` В ПРОВЕРКЕ ЗДОРОВЬЯ ОБЯЗАТЕЛЕН, И ВОТ ПОЧЕМУ.
+    # `pg_isready` без `-d` подключается к базе, ОДНОИМЁННОЙ ПОЛЬЗОВАТЕЛЮ, то
+    # есть к `orion`. У этого сервиса `POSTGRES_DB` и есть `orion`, поэтому
+    # здесь совпало случайно; у двух соседей ниже базы называются иначе, и там
+    # проверка каждые две секунды писала в лог `FATAL: database "orion" does
+    # not exist`. Контейнер при этом оставался ЗЕЛЁНЫМ: `pg_isready` считает
+    # отказ в конкретной базе доказательством того, что сервер отвечает, и
+    # возвращает 0. Отказ поэтому был не громким, а бесшумным — он не ломал
+    # ничего, он делал журнал нечитаемым: к 17.08.2026 в `postgres-test`
+    # накопилось 50 947 строк FATAL, и настоящие события в них было не найти.
+    # Имя базы пишется явно во всех трёх сервисах, чтобы совпадение имён
+    # больше нигде не решало, работает проверка или только выглядит рабочей.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orion"]
+      test: ["CMD-SHELL", "pg_isready -U orion -d orion"]
       interval: 2s
       retries: 30
   postgres-test:
@@ -43,8 +55,9 @@ services:
     # раз падал ровно тест гонки. Отказ выглядел плавающим, хотя причина
     # детерминирована.
     command: ["postgres", "-c", "max_connections=400"]
+    # База здесь `orion_test`, а не `orion` — см. разбор `-d` у сервиса выше.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orion"]
+      test: ["CMD-SHELL", "pg_isready -U orion -d orion_test"]
       interval: 2s
       retries: 30
 
@@ -61,8 +74,12 @@ services:
       POSTGRES_DB: orion_acceptance
     ports: ["127.0.0.1:55434:5432"]
     volumes: ["pgdata_acceptance:/var/lib/postgresql/data"]
+    # База здесь `orion_acceptance` — см. разбор `-d` у сервиса `postgres`.
+    # Наложение `docker-compose.acceptance-3.yml` переименовывает базу этого
+    # сервиса в `orion_acceptance_3` и ОБЯЗАНО переопределить строку ниже
+    # вместе с ней: иначе прогон-3 получит проверку, ходящую в чужое имя.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orion"]
+      test: ["CMD-SHELL", "pg_isready -U orion -d orion_acceptance"]
       interval: 2s
       retries: 30
 
