@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	xmlns:wfw="http://wellformedweb.org/CommentAPI/"
+	xmlns:dc="http://purl.org/dc/elements/1.1/"
+	xmlns:atom="http://www.w3.org/2005/Atom"
+	xmlns:sy="http://purl.org/rss/1.0/modules/syndication/"
+	xmlns:slash="http://purl.org/rss/1.0/modules/slash/"
+	>
+
+<channel>
+	<title></title>
+	<atom:link href="https://secpost.ru/feed" rel="self" type="application/rss+xml" />
+	<link>https://secpost.ru</link>
+	<description></description>
+	<lastBuildDate>Sun, 16 Aug 2026 13:44:44 +0000</lastBuildDate>
+	<language>ru-RU</language>
+	<sy:updatePeriod>
+	hourly	</sy:updatePeriod>
+	<sy:updateFrequency>
+	1	</sy:updateFrequency>
+	
+
+<image>
+	<url>https://secpost.ru/wp-content/uploads/2025/10/cropped-icon-32x32.png</url>
+	<title></title>
+	<link>https://secpost.ru</link>
+	<width>32</width>
+	<height>32</height>
+</image> 
+	<item>
+		<title>«Расходы на ИБ ежегодно растут, т.к. все становится дороже», &#8212; ИТ-директор «Лиги Ставок» в интервью SecPost</title>
+		<link>https://secpost.ru/yurij-bulich-direktor-departamenta-informaczionnyh-tehnologij-ligi-stavok</link>
+		
+		<dc:creator><![CDATA[Kornev]]></dc:creator>
+		<pubDate>Mon, 17 Aug 2026 06:30:00 +0000</pubDate>
+				<category><![CDATA[Архитектура]]></category>
+		<category><![CDATA[Бюджет]]></category>
+		<category><![CDATA[Лица]]></category>
+		<category><![CDATA[Проекты]]></category>
+		<category><![CDATA[Угрозы]]></category>
+		<category><![CDATA[Эксклюзив]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17024</guid>
+
+					<description><![CDATA[В апреле SecPost сообщал, что DDoS-атаки на букмекерские конторы из-за Олимпиады и хоккея увеличились в 1,5 раза. Как вы это ощущали, как готовились к атакам и чем обернулось? &#8212; Год к году мы не увидели увеличения количества атак, однако они стали более «качественными» и целенаправленными, мощность атак на нашу инфраструктуру в последние года 2-3 увеличилась [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>Роскомнадзор фиксирует нарушения в обработке персональных данных у 90% проверяемых сайтов</title>
+		<link>https://secpost.ru/roskomnadzor-fiksiruet-narusheniya-v-obrabotke-personalnyh-dannyh-u-90-proveryaemyh-sajtov</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 17:49:06 +0000</pubDate>
+				<category><![CDATA[Регулирование]]></category>
+		<category><![CDATA[Угрозы]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17063</guid>
+
+					<description><![CDATA[Почти в 90% случаев автоматизированная информационная система Роскомнадзора находит признаки нарушений в области обработки персональных данных на проверяемых интернет-ресурсах, пишет «Российская газета». Как рассказал замглавы ведомства Милош Вагнер, система в первую очередь анализирует ресурсы, на которые жалуются граждане — за 2025 год и первое полугодие 2026 поступило более 145 тыс. таких обращений, что на 20% [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>Яблоко раздора: в России начались кибератаки на политические партии</title>
+		<link>https://secpost.ru/kto-atakoval-partiyu-yabloko</link>
+		
+		<dc:creator><![CDATA[Kornev]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 15:00:00 +0000</pubDate>
+				<category><![CDATA[Угрозы]]></category>
+		<category><![CDATA[Эксклюзив]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=16940</guid>
+
+					<description><![CDATA[Перед выборами в Государственную Думу, которые состоятся в России 18-20 сентября, партия «Яблоко» столкнулась с хакерской атакой, соответствующее сообщение появилось в Telegram-канале партии. В нем утверждается, что 3 августа с 10:30 по московскому времени сайт партии «Яблоко» подвергся массированной DDoS-атаке, в партии связывают эту атаку с запуском пожертвований на избирательную кампанию на сайте. В этот [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>Lamoda назначила офицера по защите данных и начала разработку единой платформы хранения ПДн</title>
+		<link>https://secpost.ru/lamoda-naznachila-oficzera-po-zashhite-dannyh-i-nachala-razrabotku-edinoj-platformy-hraneniya-pdn</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 14:09:55 +0000</pubDate>
+				<category><![CDATA[Проекты]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17057</guid>
+
+					<description><![CDATA[В 2025 году Lamoda продолжила развивать систему информационной безопасности и реализовала ряд инициатив, направленных на защиту данных пользователей, сотрудников и бизнес-процессов. Согласно отчёту об устойчивом развитии Lamoda, обнародованном в середине августа, в особом фокусе в 2025 году оказалась защита персональных данных пользователей и сотрудников, сообщает TAdviser. В компании был назначен офицер по защите данных (DPO) [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>Промышленные предприятия готовы к полной цифровизации: 60% планируют переход в ближайшие два года</title>
+		<link>https://secpost.ru/promyshlennye-predpriyatiya-gotovy-k-polnoj-czifrovizaczii-60-planiruyut-perehod-v-blizhajshie-dva-goda</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 13:56:07 +0000</pubDate>
+				<category><![CDATA[Аналитика]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17055</guid>
+
+					<description><![CDATA[Полностью перейти на цифровые технологии в течение ближайших двух лет рассчитывают 60% производственных предприятий по всему миру, тогда как на текущий момент полностью цифровыми себя считают лишь 9% компаний, такие данные приводятся в совместном исследовании «Лаборатории Касперского» и VDC Research. Об этом SecPost сообщили в компании «Лаборатория Касперского». Как указывается в сообщении компании, основными целями [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>HoneyMyte использует модернизированный бэкдор CoolClient в атаках на Россию и страны Азии</title>
+		<link>https://secpost.ru/honeymyte-ispolzuet-modernizirovannyj-bekdor-coolclient-v-atakah-na-rossiyu-i-strany-azii</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 13:02:33 +0000</pubDate>
+				<category><![CDATA[Аналитика]]></category>
+		<category><![CDATA[Угрозы]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17047</guid>
+
+					<description><![CDATA[Эксперты Глобального центра исследования и анализа угроз «Лаборатории Касперского» (Kaspersky GReAT) проанализировали недавнюю активность APT-группы HoneyMyte и обнаружили обновлённый вариант бэкдора CoolClient. Как сообщил SecPost в компании, злоумышленники использовали его в кампаниях кибершпионажа в 2026 году, которые были нацелены на государственные и частные организации в России, а также в Мьянме, Монголии, Пакистане и Индии. HoneyMyte [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>Неизвестная APT эксплуатируют новую уязвимость в VMware: Россия в зоне риска — у решения 39% доли рынка</title>
+		<link>https://secpost.ru/uyazvimost-v-vmware-eksperty-podcherkivayut-vysokij-risk-dlya-rossii</link>
+		
+		<dc:creator><![CDATA[Alexander Ryzhov]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 11:20:23 +0000</pubDate>
+				<category><![CDATA[Угрозы]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17023</guid>
+
+					<description><![CDATA[Критическая уязвимость CVE-2026-59310 в VMware vCenter стала объектом эксплуатации со стороны злоумышленников всего через несколько дней после ее публичного раскрытия. Атаки проводит один APT (Advanced Persistent Threat)-актор. Об этом пишет Dark Reading. VMware vCenter Server — это программа для централизованного управления виртуальной ИТ-инфраструктурой и гипервизорами ESXi через единую консоль. VMware занимает около 39% российского рынка [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>Мошенники пригоняют авто из Европы: социнженерия, поддельные сайты и реальные договоры юрлиц</title>
+		<link>https://secpost.ru/moshenniki-prigonyayut-avto-iz-evropy-soczinzheneriya-poddelnye-sajty-i-realnye-dogovory-yurlicz</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 11:00:35 +0000</pubDate>
+				<category><![CDATA[Аналитика]]></category>
+		<category><![CDATA[Угрозы]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17033</guid>
+
+					<description><![CDATA[В схемах мошенничества под видом продажи подержанных автомобилей из Европы злоумышленники стали использовать договоры, реквизиты реальных юридических лиц, банковские платежи и услуги «таможенных брокеров» как элементы социальной инженерии. Об этом SecPost сообщили эксперты в области информационной безопасности UserGate uFactor. Как указывается в сообщении компании, в диалогах собеседники не пытаются уклониться от проверки: клиентам предлагают изучить [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>В даркнете снизилась доля объявлений о продаже вредоносов до 38%</title>
+		<link>https://secpost.ru/v-darknete-snizilas-dolya-obyavlenij-o-prodazhe-vpo-do-38</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 09:33:59 +0000</pubDate>
+				<category><![CDATA[Аналитика]]></category>
+		<category><![CDATA[Угрозы]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17013</guid>
+
+					<description><![CDATA[Доля объявлений о продаже вредоносного ПО (ВПО) на теневых ресурсах сократилась с 46% в 2025 году до 38% в 2026-м, указано в готовящемся исследовании BI.ZONE «Threat Zone 2026: обратная сторона». Как сообщили SecPost в компании, в качестве одной из основных причин такой динамики в компании называют смещение спроса от монофункциональных инструментов в сторону комплексных решений. [&#8230;]]]></description>
+		
+		
+		
+			</item>
+		<item>
+		<title>«Аладдин» и «Газинформсервис» подтвердили совместимость JaCarta Management System 4LX для Linux с СУБД Jatoba</title>
+		<link>https://secpost.ru/aladdin-i-gazinformservis-podtverdili-sovmestimost-jacarta-management-system-4lx-dlya-linux-s-subd-jatoba</link>
+		
+		<dc:creator><![CDATA[Анастасия Габдуллина]]></dc:creator>
+		<pubDate>Fri, 14 Aug 2026 08:06:16 +0000</pubDate>
+				<category><![CDATA[Поставщики и продукты]]></category>
+		<guid isPermaLink="false">https://secpost.ru/?p=17011</guid>
+
+					<description><![CDATA[Компании «Аладдин» и «Газинформсервис» подтвердили корректность совместного функционирования корпоративной системы централизованного управления JaCarta Management System 4LX для Linux с защищённой системой управления базами данных Jatoba. Как сообщили SecPost в компаниях, совместимость решений подтверждена сертификатом, выданным по результатам испытаний. В состав JaCarta Management System 4LX для Linux входят сервер аутентификации JaCarta Authentication Server (JAS) с поддержкой [&#8230;]]]></description>
+		
+		
+		
+			</item>
+	</channel>
+</rss>
