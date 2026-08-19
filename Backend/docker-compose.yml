@@ -75,9 +75,14 @@ services:
     ports: ["127.0.0.1:55434:5432"]
     volumes: ["pgdata_acceptance:/var/lib/postgresql/data"]
     # База здесь `orion_acceptance` — см. разбор `-d` у сервиса `postgres`.
-    # Наложение `docker-compose.acceptance-3.yml` переименовывает базу этого
-    # сервиса в `orion_acceptance_3` и ОБЯЗАНО переопределить строку ниже
-    # вместе с ней: иначе прогон-3 получит проверку, ходящую в чужое имя.
+    # Наложения приёмочных прогонов переименовывают базу ЭТОГО сервиса и потому
+    # ОБЯЗАНЫ переопределять строку ниже вместе с ней: иначе прогон получит
+    # проверку, ходящую в чужое имя, — и останется зелёным, потому что
+    # `pg_isready` считает отказ в конкретной базе доказательством того, что
+    # сервер отвечает. Наложений сегодня два: `docker-compose.acceptance-3.yml`
+    # (база `orion_acceptance_3`, порт 55435) и `docker-compose.acceptance-4.yml`
+    # (база `orion_acceptance_4`, порт 55436). Оба переопределяют, и это
+    # проверено `docker compose config`, а не вычитано из документации.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U orion -d orion_acceptance"]
       interval: 2s
