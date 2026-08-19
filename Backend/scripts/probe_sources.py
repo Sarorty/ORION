@@ -21,6 +21,17 @@
 «Fox-IT Blog»). Число 72, а не 74, — это не потеря источников, а отсутствие
 двойного счёта: у каждого источника ровно одна точка входа.
 
+СТОП-ЛИСТ. Из подпавших под правило к опросу идут все, кроме источников
+`import_registry.SOURCE_STOPLIST` — тех, кому заказчик отказал во ввозе
+навсегда. Список берётся импортом из инструмента реестра, а не копируется
+сюда: снимок достижимого подмножества ложится в базу только тогда, когда
+отчёт разведки описывает РОВНО те строки, которые импорт завёл (проверка 1 в
+`import_reachable_subset.py`), а два разных списка отказанных разъехались бы
+молча. Отсеянные не пропадают: их имена, домены, причины и даты решения лежат
+в `meta.stoplisted`, а числа «сколько машинных в файле» и «сколько взято к
+опросу» стоят в `meta` порознь (`machine_sources_in_file` против
+`machine_sources_selected`).
+
 Метод, по одному источнику:
 
 1. Хост точки входа. Один раз на ПРОИСХОЖДЕНИЕ (схема+хост+порт) качается
@@ -116,6 +127,19 @@ from urllib.robotparser import RobotFileParser
 import feedparser
 import httpx
 
+# Стоп-лист берётся ИЗ ИНСТРУМЕНТА ИМПОРТА, а не копируется сюда списком.
+# Причина числовая: `import_reachable_subset` кладёт снимок подмножества только
+# при равенстве `len(probe.records) == machine_sources_selected ==
+# doc.machine_sources == len(registry)` (проверка 1), то есть отчёт разведки
+# обязан описывать РОВНО те строки, которые импорт завёл в базе. Два списка
+# отказанных источников — в разведке свой, в импорте свой — разъедутся на
+# второй же записи, и разойдутся они молча: увидит расхождение приёмочный
+# прогон, уже сходив в чужую сеть. Скрипт-к-скрипту импорт здесь такой же, как
+# `acceptance_run.py` → `import_reachable_subset.py`: у pytest
+# `pythonpath = ["scripts"]`, у mypy `mypy_path = "src:scripts"`, а при запуске
+# каталог скрипта и так первый в `sys.path`.
+from import_registry import stoplist_entry_for
+
 from orion_aggregator.collectors.feed import collect_feed
 from orion_aggregator.collectors.protocol import SkipReason
 from orion_aggregator.config import Settings, get_settings
@@ -191,6 +215,11 @@ _BOUNDARIES: tuple[str, ...] = (
         "robots.txt выписаны как вход для этапа 1."
     ),
     "Содержание не оценивалось: считались записи ленты и элементы JSON, а не статьи.",
+    (
+        "Источники стоп-листа (meta.stoplisted) не опрашивались вовсе: отчёт о "
+        "них не утверждает ничего — ни что они достижимы, ни что нет. Это "
+        "названное решение по источнику, а не результат замера."
+    ),
     (
         "Прогон одномоментный: показывает состояние источников на момент "
         "замера, а не их устойчивость во времени."
@@ -386,10 +415,65 @@ def _machine_entry_point(record: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def load_machine_sources(path: Path, limit: int | None) -> tuple[list[SourceEntry], int]:
-    """Читает реестр и отбирает машинные источники. Возвращает отобранные
-    записи и общее число записей реестра (второе идёт в `meta`: доля
-    машинных источников — часть фиксируемого факта).
+@dataclass(frozen=True, slots=True)
+class SkippedByStoplist:
+    """Машинная запись реестра, к которой замер не идёт: домен в стоп-листе.
+
+    Отсев не молчаливый: причина и дата решения заказчика едут в отчёт вместе
+    с числами (`meta.stoplisted`). Отчёт, где машинных записей на одну меньше
+    правила отбора и нигде не сказано почему, читается как потерянный
+    источник — то есть как наша ошибка, а не как названное решение."""
+
+    index: int
+    name: str
+    domain: str
+    """Нормализованный хост домашнего адреса — тот самый ключ, по которому
+    запись совпала со стоп-листом."""
+
+    decided_on: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class MachineSelection:
+    """Кого разведка опрашивает, и из чего этот отбор получился."""
+
+    entries: list[SourceEntry]
+    """Отобранные к опросу: машинные записи минус стоп-лист, затем срез по
+    `--limit`."""
+
+    registry_total: int
+    """Записей в файле реестра — всех, включая листинги."""
+
+    machine_total: int
+    """Машинных записей В ФАЙЛЕ: до стоп-листа и до `--limit`. То самое число,
+    которое сторожит `import_registry.py --expect-machine`, — оно про файл, а
+    не про то, сколько мы решили опросить."""
+
+    stoplisted: tuple[SkippedByStoplist, ...]
+    """Отсеянные стоп-листом — по всему файлу, а не по срезу `--limit`: это
+    факт о реестре, как и `machine_total`."""
+
+
+def load_machine_sources(path: Path, limit: int | None) -> MachineSelection:
+    """Читает реестр и отбирает машинные источники к опросу.
+
+    Отбор — два шага, и второй тут не для порядка. Правило («есть `rss` или
+    `api`, либо `type == "sitemap"`») говорит, кого МОЖНО обходить машинно;
+    стоп-лист (`import_registry.SOURCE_STOPLIST`) говорит, кого мы РЕШИЛИ не
+    обходить вовсе. Разведка обязана знать оба: снимок достижимого
+    подмножества ложится в базу только если отчёт разведки описывает ровно те
+    строки реестра, которые импорт завёл (проверка 1 в
+    `import_reachable_subset.py`), а импорт записи стоп-листа не заводит.
+
+    Совпадение со стоп-листом ищется по нормализованному хосту ДОМАШНЕГО
+    адреса записи (`url`), а не по хосту точки входа — тем же ключом, каким
+    его ищет `plan_import`. Это не придирка: у большинства записей реестра эти
+    два хоста разные (лента живёт на `feeds.`, на feedburner, на чужом
+    домене), и отбор по точке входа отсеял бы не тех.
+
+    Отсев идёт ДО среза по `--limit`: иначе пробный заход `--limit 1` по
+    реестру, где запись стоп-листа стоит первой, опросил бы ровно её.
 
     Записи с точкой входа, у которой не разбирается хост (не http/https,
     мусор вместо адреса), в подмножество не попадают и молча не теряются:
@@ -399,11 +483,41 @@ def load_machine_sources(path: Path, limit: int | None) -> tuple[list[SourceEntr
         payload = json.load(fp)
     records = payload["sources"] if isinstance(payload, dict) else payload
     entries: list[SourceEntry] = []
+    stoplisted: list[SkippedByStoplist] = []
+    machine_total = 0
     for index, record in enumerate(records):
         chosen = _machine_entry_point(record)
         if chosen is None:
             continue
+        machine_total += 1
         entry_point, field_name = chosen
+        # Стоп-лист проверяется ДО разбора точки входа: к этому источнику мы не
+        # идём вовсе, и придираться к адресу, по которому не пойдём, незачем.
+        # `plan_import` в этом месте устроен наоборот (сначала `_plan_one`,
+        # потом стоп-лист), и разойтись эти порядки могут ровно на одной записи —
+        # снятой стоп-листом И с непригодным адресом. Расхождение безобидно по
+        # порядку шагов приёмки: импорт реестра идёт ПЕРВЫМ и на дефекте
+        # отказывает целиком, то есть до разведки такой файл не доживает.
+        #
+        # Домашний адрес, который не нормализуется, замер не останавливает:
+        # разведка читает точку входа, а `url` для неё — чужое поле, и отличить
+        # «дефект реестра» от «поля, которого она не смотрит», ей нечем. Тихого
+        # расхождения отсюда не выйдет по той же причине: для импорта такая
+        # запись — дефект, а дефект отказывает импорт целиком.
+        home_url = str(record.get("url") or "")
+        home = normalize_url(home_url) if home_url else None
+        stoplist_entry = stoplist_entry_for(home.host) if home is not None else None
+        if stoplist_entry is not None:
+            stoplisted.append(
+                SkippedByStoplist(
+                    index=index,
+                    name=str(record.get("name", "")),
+                    domain=stoplist_entry.domain,
+                    decided_on=stoplist_entry.decided_on,
+                    reason=stoplist_entry.reason,
+                )
+            )
+            continue
         parts = urlsplit(entry_point)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise SystemExit(
@@ -429,7 +543,12 @@ def load_machine_sources(path: Path, limit: int | None) -> tuple[list[SourceEntr
         )
     if limit is not None:
         entries = entries[:limit]
-    return entries, len(records)
+    return MachineSelection(
+        entries=entries,
+        registry_total=len(records),
+        machine_total=machine_total,
+        stoplisted=tuple(stoplisted),
+    )
 
 
 # --- Записи отчёта ---
@@ -1241,8 +1360,7 @@ def _fill_unprobed(entries: list[SourceEntry], ctx: ProbeContext, deadline_hit: 
 def build_report(
     args: ProbeArgs,
     settings: Settings,
-    entries: list[SourceEntry],
-    registry_total: int,
+    selection: MachineSelection,
     results: dict[int, SourceProbe],
     started_at: datetime,
     finished_at: datetime,
@@ -1254,6 +1372,7 @@ def build_report(
     полгода спор о составе подмножества будет вестись по этому файлу, и
     ответы на «каким User-Agent», «с каким таймаутом», «откуда» обязаны
     находиться в нём же."""
+    entries = selection.entries
     ordered = [results[entry.index] for entry in entries]
     by_status: dict[str, int] = {}
     for probe in ordered:
@@ -1271,11 +1390,25 @@ def build_report(
         "user_agent": settings.user_agent,
         "sources_path": str(args.sources),
         "out_path": str(args.out),
-        "registry_records_total": registry_total,
+        "registry_records_total": selection.registry_total,
+        # ТРИ ЧИСЛА, А НЕ ОДНО, и различаются они намеренно.
+        # `machine_sources_in_file` — сколько записей файла подпадает под
+        # правило отбора; это то, что сторожит `import_registry --expect-machine`,
+        # и оно не меняется от наших решений. `machine_sources_selected` — сколько
+        # взято К ОПРОСУ (после стоп-листа и после `--limit`); именно его сверяет
+        # проверка 1 в `import_reachable_subset.py` со строками реестра в базе.
+        # `stoplisted_skipped` — разница между ними по названной причине.
+        # Одним числом это не выражается: отчёт, где 328 превратились в 327 без
+        # объяснения, читается как потерянный источник.
+        "machine_sources_in_file": selection.machine_total,
         "machine_sources_selected": len(entries),
+        "stoplisted_skipped": len(selection.stoplisted),
+        "stoplisted": [asdict(item) for item in selection.stoplisted],
         "machine_source_rule": (
             "запись реестра, у которой есть ключ 'rss' или ключ 'api', либо type == 'sitemap'; "
-            "точка входа — rss, иначе api, иначе url"
+            "точка входа — rss, иначе api, иначе url. К опросу из подпавших под правило "
+            "берутся все, кроме снятых стоп-листом (см. stoplisted): стоп-лист — решение "
+            "заказчика по конкретному источнику, а не свойство файла реестра"
         ),
         "hosts_total": len({entry.host for entry in entries}),
         "limit": args.limit,
@@ -1303,7 +1436,14 @@ def _print_summary(report: dict[str, Any]) -> None:
     meta = report["meta"]
     print(file=sys.stderr)
     print("=== Итог разведочного прогона ===", file=sys.stderr)
-    for key in ("machine_sources_selected", "hosts_total", "elapsed_s", "deadline_hit"):
+    for key in (
+        "machine_sources_in_file",
+        "stoplisted_skipped",
+        "machine_sources_selected",
+        "hosts_total",
+        "elapsed_s",
+        "deadline_hit",
+    ):
         print(f"{key:<28} {meta[key]}", file=sys.stderr)
     for status, count in meta["status_counts"].items():
         print(f"{status:<28} {count}", file=sys.stderr)
@@ -1312,13 +1452,25 @@ def _print_summary(report: dict[str, Any]) -> None:
 
 async def _async_main(args: ProbeArgs) -> None:
     settings = get_settings()
-    entries, registry_total = load_machine_sources(args.sources, args.limit)
+    selection = load_machine_sources(args.sources, args.limit)
+    entries = selection.entries
     print(
-        f"отобрано машинных источников: {len(entries)} из {registry_total} записей реестра; "
+        f"отобрано машинных источников: {len(entries)} из {selection.registry_total} записей "
+        f"реестра (под правило отбора подпадают {selection.machine_total}); "
         f"хостов: {len({entry.host for entry in entries})}",
         file=sys.stderr,
         flush=True,
     )
+    # Отсев печатается ПЕРЕД прогоном, а не только в отчёте: человек, ждущий 327
+    # источников и увидевший 328 в конце, узнает о расхождении через час
+    # хождения по чужой сети, а не на первой секунде.
+    for skipped in selection.stoplisted:
+        print(
+            f"снят стоп-листом: {skipped.name} ({skipped.domain}, "
+            f"решение {skipped.decided_on}) — {skipped.reason}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     started_at = datetime.now(UTC)
     ctx = ProbeContext(
@@ -1367,8 +1519,7 @@ async def _async_main(args: ProbeArgs) -> None:
         report = build_report(
             args=args,
             settings=settings,
-            entries=entries,
-            registry_total=registry_total,
+            selection=selection,
             results=ctx.results,
             started_at=started_at,
             finished_at=datetime.now(UTC),
