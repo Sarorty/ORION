@@ -919,7 +919,7 @@ requires-dist = [
     { name = "feedparser", specifier = ">=6.0.14" },
     { name = "htmldate", specifier = ">=1.10.0" },
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "lxml", specifier = "==6.1.1" },
+    { name = "lxml", specifier = ">=6.1.1" },
     { name = "py3langid", specifier = ">=0.3.0" },
     { name = "pydantic-settings", specifier = ">=2.15.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
