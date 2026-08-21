@@ -1,0 +1,222 @@
+{
+  "корпус": "прогон-4 — канонический (приёмочный) корпус этапа 2 с 19.08.2026",
+  "том": "orion4_blobs",
+  "база": "orion_acceptance_4, порт 55436",
+  "дамп": "Backend/корпуса/прогон-4-после-починки-заслонов.dump",
+  "sha256_дампа": "21d2a6832b91d677724c7f9178df9b94e0073d591a0bf46fc7d82a7addcd3348",
+  "публикаций_в_корпусе": 13325,
+  "как_найти_тело_в_томе": "<sha[0:2]>/<sha[2:4]>/<sha>.gz — файлы фикстур скопированы из тома побайтово, без перепаковки",
+  "как_снят_адрес": "select p.content_sha256, p.url_normalized, f.fetched_at from publication p join \"fetch\" f on f.id=p.fetch_id where p.outcome='accepted'",
+  "тела": {
+    "4hou": {
+      "файл": "4hou-b795da8fa5c3.html.gz",
+      "sha256": "b795da8fa5c3305f9a1a1dcaa0adf1f246c186496a0cb44c4e61882376d29da2",
+      "url": "https://4hou.com/posts/2XzM",
+      "источник": "4hou.com",
+      "загружено": "2026-08-19T11:47:45.651846+00:00",
+      "байт_до_сжатия": 71498
+    },
+    "annex": {
+      "файл": "annex-faa3d1bfb169.html.gz",
+      "sha256": "faa3d1bfb1694e4db99623f0221633c68f8f8bd079d36ef2a447a17a7f15f6e6",
+      "url": "https://annex.security/blog/sleepyduck-malware",
+      "источник": "secureannex.com",
+      "загружено": "2026-08-19T13:02:45.288176+00:00",
+      "байт_до_сжатия": 3932
+    },
+    "antimalware": {
+      "файл": "antimalware-97ef1cebfcf7.html.gz",
+      "sha256": "97ef1cebfcf7c3dac59c7ee3d443dd9467d672ba002ad43322c55edf8d24d1e9",
+      "url": "https://anti-malware.ru/news/2026-08-19-111332/51097",
+      "источник": "Anti-Malware.ru",
+      "загружено": "2026-08-19T11:48:20.727186+00:00",
+      "байт_до_сжатия": 107782
+    },
+    "aryaka": {
+      "файл": "aryaka-837ff62aabd3.html.gz",
+      "sha256": "837ff62aabd38c13f632cc888f274d31b778d87abc60aa14f218b369943a045b",
+      "url": "https://aryaka.com/blog/enterprise-ai-agent-governance-layered-approach",
+      "источник": "aryaka.com",
+      "загружено": "2026-08-19T11:49:33.731927+00:00",
+      "байт_до_сжатия": 119047
+    },
+    "brennan": {
+      "файл": "brennan-9feadd4bb104.html.gz",
+      "sha256": "9feadd4bb10425a4b68d2484290490a5ac19f82540f40dd20743fa1934b4c5c5",
+      "url": "https://brennan.day/what-remains-my-augustory",
+      "источник": "brennan.day",
+      "загружено": "2026-08-19T11:56:53.498571+00:00",
+      "байт_до_сжатия": 131840
+    },
+    "buaq-han": {
+      "файл": "buaq-han-6c1d176b40ff.html.gz",
+      "sha256": "6c1d176b40ffd3b35c951a59e9fac4ecb6052f68e7ae64b7a4f9d9c75598e200",
+      "url": "https://buaq.net/go-436024.html",
+      "источник": "buaq.net",
+      "загружено": "2026-08-19T11:59:07.448126+00:00",
+      "байт_до_сжатия": 21007
+    },
+    "buaq-mixed": {
+      "файл": "buaq-mixed-107e3abe4304.html.gz",
+      "sha256": "107e3abe43049d17d8861e17464e1fae9528c42866c111a64edf514bbaa28622",
+      "url": "https://buaq.net/go-436027.html",
+      "источник": "buaq.net",
+      "загружено": "2026-08-19T11:58:36.801524+00:00",
+      "байт_до_сжатия": 29108
+    },
+    "catalyst": {
+      "файл": "catalyst-a8af5a3b0f3a.html.gz",
+      "sha256": "a8af5a3b0f3a33e1328028832f103d5196a813befee993cb9009147c6e493143",
+      "url": "https://catalyst.prodaft.com/public/report/tracing-a-browser-based-rat-to-meaningful-mantis",
+      "источник": "catalyst.prodaft.com",
+      "загружено": "2026-08-19T11:56:46.060414+00:00",
+      "байт_до_сжатия": 1666,
+      "лента": {
+        "id": "https://catalyst.prodaft.com/public/report/tracing-a-browser-based-rat-to-meaningful-mantis",
+        "link": "https://catalyst.prodaft.com/public/report/tracing-a-browser-based-rat-to-meaningful-mantis",
+        "title": "Tracing a Browser-Based RAT to Meaningful Mantis",
+        "summary": "msaRAT is a purpose built remote access trojan (RAT) developed for and exclusively deployed by Meaningful Mantis. PTI identified msaRAT within a confirmed Meaningful Mantis intrusion chain in July 2026, co-located with group attributed ransom artefacts, establishing direct attribution to the group. The tool operates in the pre-encryption phase of Meaningful Mantis intrusions, providing operators with remote command execution, screen capture, and file transfer while concealing all C2 traffic inside the victim's own browser process via Chrome DevTools Protocol and a WebRTC DataChannel relayed through legitimate cloud infrastructure.",
+        "published": "Thu, 06 Aug 2026 13:29:36 +0000"
+      },
+      "заголовки_ответа": {
+        "last-modified": "Mon, 17 Aug 2026 14:26:48 GMT"
+      }
+    },
+    "certfr": {
+      "файл": "certfr-05fdf54e3602.html.gz",
+      "sha256": "05fdf54e360216fc04a120c4ac197d5e3a588d01aaf71b5ad516c5281b2315ef",
+      "url": "https://cert.ssi.gouv.fr/actualite/CERTFR-2026-ACT-034",
+      "источник": "cert.ssi.gouv.fr",
+      "загружено": "2026-08-19T11:58:00.696819+00:00",
+      "байт_до_сжатия": 39786
+    },
+    "cloudsek": {
+      "файл": "cloudsek-f29b9f39634c.html.gz",
+      "sha256": "f29b9f39634cd9e9ea74ae6fc08852ec340b09cd487dc9c2bfc7879638fa33e5",
+      "url": "https://cloudsek.com/blog/the-5060-siege---industrialized-attacks-against-the-sip-telephony-ecosystem",
+      "источник": "CloudSEK",
+      "загружено": "2026-08-19T11:59:55.670914+00:00",
+      "байт_до_сжатия": 160812
+    },
+    "cnews": {
+      "файл": "cnews-9d05198d26d0.html.gz",
+      "sha256": "9d05198d26d0ce1c5189626eeaf38758f77c92dfc2f4b80505ff272e8f7cc063",
+      "url": "https://biz.cnews.ru/news/line/2026-08-19_hrmost_kazhdyj_tretijkto_obshchalsya",
+      "источник": "cnews.ru",
+      "загружено": "2026-08-19T11:59:08.887452+00:00",
+      "байт_до_сжатия": 113264
+    },
+    "dexpose": {
+      "файл": "dexpose-48f050f99479.html.gz",
+      "sha256": "48f050f994799ca7f98039df30c37e5a0bb76ec506405707968d103298e7b783",
+      "url": "https://dexpose.io/data-leak",
+      "источник": "dexpose.io",
+      "загружено": "2026-08-19T12:07:48.746057+00:00",
+      "байт_до_сжатия": 206987
+    },
+    "disconinja": {
+      "файл": "disconinja-14493398f928.html.gz",
+      "sha256": "14493398f928d9d0ce5e444a5e83ba54ff002e0e518c0cb2ee40a349b83358f5",
+      "url": "https://disconinja.hatenablog.com/entry/2025/12/14/152236",
+      "источник": "disconinja.hatenablog.com",
+      "загружено": "2026-08-19T12:11:45.897821+00:00",
+      "байт_до_сжатия": 55652
+    },
+    "endorlabs": {
+      "файл": "endorlabs-0bf947e4034e.html.gz",
+      "sha256": "0bf947e4034e4de499cbb58cb0871e7472347df170754a60c608cd09299e7cac",
+      "url": "https://endorlabs.com/learn/cisos-guide-build-vs-buy-ai-code-security",
+      "источник": "Endor Labs",
+      "загружено": "2026-08-19T12:12:54.613599+00:00",
+      "байт_до_сжатия": 172554
+    },
+    "jamf": {
+      "файл": "jamf-e6eec676eb92.html.gz",
+      "sha256": "e6eec676eb92c72478c93a243001427b4e7e3f618aa5c354d59f9fed09fdb4d9",
+      "url": "https://jamf.com/blog/klue-incident",
+      "источник": "jamf.com",
+      "загружено": "2026-08-19T12:33:04.732506+00:00",
+      "байт_до_сжатия": 100634
+    },
+    "lookout-broken": {
+      "файл": "lookout-broken-69ffc2ec7c40.html.gz",
+      "sha256": "69ffc2ec7c4097ed52f116731e6f19335c727a71d40023f0cdc61937bb47fb22",
+      "url": "https://security.lookout.com/threat-intelligence/article/abstractemu-mobile-rooting-malware",
+      "источник": "security.lookout.com",
+      "загружено": "2026-08-19T13:09:40.419779+00:00",
+      "байт_до_сжатия": 55570
+    },
+    "lookout-verbal": {
+      "файл": "lookout-verbal-3fd286db92e3.html.gz",
+      "sha256": "3fd286db92e3b382232e7d106a09b76d8c6d9bb0f9fe4a0860c926146a449d17",
+      "url": "https://security.lookout.com/threat-intelligence/article/ios-16-4",
+      "источник": "security.lookout.com",
+      "загружено": "2026-08-19T13:07:47.310942+00:00",
+      "байт_до_сжатия": 53552
+    },
+    "meltedinhex": {
+      "файл": "meltedinhex-345e5b873d3b.html.gz",
+      "sha256": "345e5b873d3bf7154c9ee8795df6ff2e83b1e1096172f2a138d6e51f17874b0d",
+      "url": "https://meltedinhex.com/tracker",
+      "источник": "meltedinhex.com",
+      "загружено": "2026-08-19T12:42:48.539481+00:00",
+      "байт_до_сжатия": 14096
+    },
+    "netlify": {
+      "файл": "netlify-e503c47aa218.html.gz",
+      "sha256": "e503c47aa21807973d9468c0f9096a076d18c14968ec593edb14ae2dcef7590a",
+      "url": "https://netlify.com/blog/you-own-your-content",
+      "источник": "netlify.app",
+      "загружено": "2026-08-19T12:45:38.808038+00:00",
+      "байт_до_сжатия": 104604
+    },
+    "nicter": {
+      "файл": "nicter-acfa67869456.html.gz",
+      "sha256": "acfa67869456ba5c1e041a88811cb97c837baf82000cc7b39a153323ae85fc15",
+      "url": "https://blog.nicter.jp/2018/06/mirai-80",
+      "источник": "blog.nicter.jp",
+      "загружено": "2026-08-19T11:58:46.462414+00:00",
+      "байт_до_сжатия": 24255
+    },
+    "r136a1": {
+      "файл": "r136a1-931023c1f25b.html.gz",
+      "sha256": "931023c1f25bca50057b0c1288f2b23e0bd3dcb36d169084b934577d96af2d4f",
+      "url": "https://r136a1.dev/2022/05/09/hello-world",
+      "источник": "r136a1.dev",
+      "загружено": "2026-08-19T12:53:00.337779+00:00",
+      "байт_до_сжатия": 9805
+    },
+    "rustdesk": {
+      "файл": "rustdesk-a6aa53fde317.html.gz",
+      "sha256": "a6aa53fde3174f8702d47f429ac52fcd98a7b8632d388105f96f442db3921091",
+      "url": "https://rustdesk.com/blog/enhanced-acl-in-rustdesk-server-pro-1-5-0",
+      "источник": "rustdesk.com",
+      "загружено": "2026-08-19T13:01:01.87385+00:00",
+      "байт_до_сжатия": 53180
+    },
+    "threatfabric": {
+      "файл": "threatfabric-58a867d77efc.html.gz",
+      "sha256": "58a867d77efc29f62d8cf8779a601a846cea9bc6394d670341bf8180b008d844",
+      "url": "https://threatfabric.com/blogs/threatfabrics-behavioural-fraud-detection-patent-what-it-means",
+      "источник": "ThreatFabric",
+      "загружено": "2026-08-19T13:10:51.88301+00:00",
+      "байт_до_сжатия": 40921
+    },
+    "xakep": {
+      "файл": "xakep-c25a1acdf66a.html.gz",
+      "sha256": "c25a1acdf66aeed274223e1bee6ffd7678ceecda4595f02033b301e236b6cf92",
+      "url": "https://xakep.ru/2026/08/19/commerzbank-hack",
+      "источник": "Xakep.ru",
+      "загружено": "2026-08-19T13:16:20.526541+00:00",
+      "байт_до_сжатия": 121719
+    },
+    "nviso": {
+      "файл": "nviso-8bca7cd5ed3a.html.gz",
+      "sha256": "8bca7cd5ed3ad79d56e9ea77832a96fcaa413171175ebc1cd49deeeee5ca9dc1",
+      "url": "https://blog.nviso.eu/2026/07/22/intercepting-android-webview-traffic-under-new-certificate-validity-requirement-by-chromium",
+      "источник": "NVISO Labs",
+      "загружено": "2026-08-19T12:50:16.647178+00:00",
+      "байт_до_сжатия": 294858
+    }
+  }
+}
