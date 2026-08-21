@@ -209,6 +209,14 @@
       "источник": "Xakep.ru",
       "загружено": "2026-08-19T13:16:20.526541+00:00",
       "байт_до_сжатия": 121719
+    },
+    "nviso": {
+      "файл": "nviso-8bca7cd5ed3a.html.gz",
+      "sha256": "8bca7cd5ed3ad79d56e9ea77832a96fcaa413171175ebc1cd49deeeee5ca9dc1",
+      "url": "https://blog.nviso.eu/2026/07/22/intercepting-android-webview-traffic-under-new-certificate-validity-requirement-by-chromium",
+      "источник": "NVISO Labs",
+      "загружено": "2026-08-19T12:50:16.647178+00:00",
+      "байт_до_сжатия": 294858
     }
   }
 }

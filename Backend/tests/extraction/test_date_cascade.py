@@ -607,3 +607,44 @@ def test_the_cascade_never_produces_url_path_or_heuristic_origins(slug: str) -> 
     assert (result.origin is None) is (result.step is None)
     if result.step is CascadeStep.ITEMPROP:
         assert result.origin is PublishedAtOrigin.SCHEMA_ORG
+
+
+def test_a_date_published_in_a_dict_valued_property_is_not_taken() -> None:
+    """ВТОРАЯ ФОРМА РАСШИРЕНИЯ РАЗВЁРТКИ, которую первый сторож не ловит.
+
+    `test_a_date_published_deeper_than_the_calibrated_unrolling_is_not_taken`
+    стережёт расширение ВНУТРЬ `@graph`: у `aryaka.com` дата лежит в списке
+    внутри `@graph`, и её достаёт только полная рекурсия. Но развернуть можно и
+    в другую сторону — взять СЛОВАРНЫЕ ЗНАЧЕНИЯ объекта верхнего уровня, — и
+    та сцена этого не замечает: мутация «`objects.extend(v for v in
+    node.values() if isinstance(v, dict))`» оставляла сюиту зелёной целиком
+    (140 сцен, замер 21.08.2026).
+
+    Тело — `blog.nviso.eu/2026/07/22/intercepting-android-webview-traffic-…`,
+    sha256 `8bca7cd5ed3ad79d56e9ea77832a96fcaa413171175ebc1cd49deeeee5ca9dc1`.
+    Его JSON-LD — `{"@context", "@type", "mainEntity"}`, и `datePublished`
+    лежит в `mainEntity`, то есть в СЛОВАРНОМ ЗНАЧЕНИИ объекта верхнего уровня,
+    на глубине 1. Калиброванная развёртка §4.1 туда не идёт, и шаг JSON-LD у
+    этой страницы пуст; дату берёт второй шаг каскада — `meta
+    property="article:published_time"`, и берёт ТО ЖЕ САМОЕ значение.
+
+    ЧТО ИМЕННО СТЕРЕЖЁТСЯ — ШАГ, А НЕ ЗНАЧЕНИЕ, и это не придирка. Замер по
+    всем 13 316 телам принятых публикаций прогона-4 (21.08.2026): расширение
+    развёртки на уровень меняет ИТОГОВОЕ ЗНАЧЕНИЕ даты на **нуле** страниц, а
+    ШАГ каскада — на **десяти**, все `meta_article_published_time → json_ld`, и
+    все десять — это `NVISO Labs` целиком (у источника ровно 10 принятых
+    публикаций). То есть порча невидима в полноте и видна только в
+    происхождении даты — а происхождение и есть предмет вопроса 1 пилота
+    («что вернее: разметка страницы, дата листинга или видимая дата»).
+
+    ДВЕ ПОРОДЫ ЧИСЕЛ, КОТОРЫЕ ЗДЕСЬ ЛЕГКО ПОДМЕНИТЬ. «Рекурсия добавляет +10
+    страниц» на прогоне-4 воспроизводится как ПОКРЫТИЕ JSON-LD (страниц, где
+    JSON-LD начал давать значение): 10 при расширении на уровень, 12 при полной
+    рекурсии. Как ПОЛНОТА КАСКАДА (страниц, где каскад начал давать дату) обе
+    величины — **ноль**: `meta` эти страницы уже закрывает. Единица счёта у
+    довода обязана называться, иначе «+0,08 п.п. полноты» покупается тем, чего
+    в полноте нет вовсе."""
+    result = extract_published_at(corpus.body("nviso"), fetched_at=corpus.fetched_at("nviso"))
+
+    assert result.step is CascadeStep.META_ARTICLE_PUBLISHED_TIME
+    assert result.raw_value == "2026-07-22T14:08:17+00:00"
