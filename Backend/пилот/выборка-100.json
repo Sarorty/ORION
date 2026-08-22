@@ -1,0 +1,1953 @@
+{
+  "не_эталон": "Пилотная выборка НЕ входит в эталон из 300 страниц (§14.1) и эталоном не является. Пилотные страницы видит разработчик, эталонные он видеть не должен; по эталону считаются доли корпуса и выносится вердикт приёмки этапа, по пилоту — ни то, ни другое. Потолок 10 страниц на источник здесь — правило пилота, а не снятое 18.08.2026 правило нарезки эталона «не более 10% эталона на источник»: совпадение чисел двух правил в одно не превращает.",
+  "зерно": "pilot-2026-08-16",
+  "запрошено_страниц": 100,
+  "отобрано_страниц": 100,
+  "потолок_на_источник": 10,
+  "источников_в_корпусе": 288,
+  "источников_без_единой_страницы": 223,
+  "страницы": [
+    {
+      "источник": "9to5mac.com",
+      "url": "https://9to5mac.com/2026/08/17/apple-dojs-latest-challenge-in-antitrust-case-fails-at-every-level",
+      "sha256": "dcbd1ffe737a6b048b4add823637a28eebbac0c3ebaaf6402c6862af8dff6f1a"
+    },
+    {
+      "источник": "Alyac Blog",
+      "url": "https://blog.alyac.co.kr/5771",
+      "sha256": "c6a8fa95140d11a00a730ecea9cb4763223c79053659edc36dffb29bfac299ef"
+    },
+    {
+      "источник": "Cato Networks",
+      "url": "https://catonetworks.com/blog/future-proof-your-business-with-sase-and-zero-trust",
+      "sha256": "43e0b0c3567e5fcd76271af19ca1f1ad5bb363c5b8d0bd84b369dd31f4ec0ea7"
+    },
+    {
+      "источник": "Cato Networks",
+      "url": "https://catonetworks.com/blog/highlights-from-q2-2024-cato-ctrl-sase-threat-report",
+      "sha256": "65fb89c8d35d1da776d21f5666d136c5d8087c0d1a4c6093889e4fd8b8756a2e"
+    },
+    {
+      "источник": "Cato Networks",
+      "url": "https://catonetworks.com/blog/how-to-steal-intellectual-property-from-gpts",
+      "sha256": "9a44ceac8940b888868010302be797c00d7c63939da732c754fa06b35e699a57"
+    },
+    {
+      "источник": "Cato Networks",
+      "url": "https://catonetworks.com/blog/paysafe-fixes-active-directory-improves-throughput-and-reduces-costs-by-converging-mpls-and-internet-based-vpn-onto-cato-cloud",
+      "sha256": "a5728ceb908edaad75095beff6a5be52651d5def8393e7076ca9c12bb5ff496b"
+    },
+    {
+      "источник": "Cato Networks",
+      "url": "https://catonetworks.com/blog/the-disadvantages-of-vpns-for-enterprises",
+      "sha256": "1033993a3b8d56060bf0fcf1551dd82a3a734f2ddc58e49618113890ae4bbb63"
+    },
+    {
+      "источник": "CloudSEK",
+      "url": "https://cloudsek.com/blog/ai-infrastructure-as-a-strategic-target-in-modern-cyber-conflict",
+      "sha256": "4d631f5118d86c019de69a85e72ef25d194eb61ca88baa6aab505a13e6b4d6ce"
+    },
+    {
+      "источник": "ESET WeLiveSecurity",
+      "url": "https://welivesecurity.com/en/eset-research/plushdaemon-compromises-network-devices-for-adversary-in-the-middle-attacks",
+      "sha256": "626a10c3fff15d520ebcf7bf065d2f4a3d66b52da722706f54a7a9d01a86d09b"
+    },
+    {
+      "источник": "Endor Labs",
+      "url": "https://endorlabs.com/learn/mastra-npm-org-compromised-multiple-packages-trojanized-to-drop-a-remote-payload-via-easy-day-js",
+      "sha256": "f3394f102c646da194ab8b6aae9f135a29185c3f75a236fd72df9ec07a7d0f9b"
+    },
+    {
+      "источник": "Opensource malware",
+      "url": "https://opensourcemalware.com/blog/opensourcemalware-show-episode01",
+      "sha256": "7b38b018518788ce09624326a7e76797eb92208995596a7b30a3aaee77b43a51"
+    },
+    {
+      "источник": "Recorded Future",
+      "url": "https://recordedfuture.com/blog/may-2026-cve-landscape",
+      "sha256": "c5c6728f4799763d6d947ce087ba191ba82af97b50bbcd7c6af1cf67d118727c"
+    },
+    {
+      "источник": "ReversingLabs",
+      "url": "https://reversinglabs.com/blog/5-takeaways-from-clickfix-threat-report",
+      "sha256": "ca1ad6a4fd902db1ae110f4055cd0b53e7bd2a275df0012343e962ed32a7a415"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/how-to-install-ruby-in-mac-os",
+      "sha256": "6a050af58f5bf9600f40c77652ae1d25ed41c95168b29cd282dbbbf37242850a"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/laravel-lang-supply-chain-advisory",
+      "sha256": "868737b1199ad1348df0e93f8d92fa3a6495994f255aefe49f103a4db0b3d5b1"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/litellm-ai-blast-radius",
+      "sha256": "d8125f3b583b5885d8d09b5d3355d99cb882ac3b20b8b5161cb8d9e2600a06ae"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/openclaw-skills-credential-leaks-research",
+      "sha256": "e2b53355e70ae36c81097ff5748b556899966322debefc0e49086442f3fcae04"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/scaling-snyk-fast-with-copy-paste-orgs",
+      "sha256": "32378284e6f325f5a4ce000c77084b7618270e90034598c946d17ac02f1d8c6a"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/severe-security-vulnerability-in-bowers-zip-archive-extraction",
+      "sha256": "1bb53e66995a68af8186a063f6f4b4c5ca85124b3351d4d2462318c28f6857b9"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/sneak-peek-into-fetch-the-flag-ctf-2025",
+      "sha256": "a9d43f8e83f5b442d38d869e77888c625bd86adc2d9c4041b62efe7a1343c9f0"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/snyk-joins-cisas-secure-by-design-pledge",
+      "sha256": "c007e563366491e02194fc8aee45661bdad504ce0ced4c70e5932d196e96e72a"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/tanstack-npm-packages-compromised",
+      "sha256": "dc3ad6e897d1990d726a167ff75584173bed290fe6785744e363064ce5f188e6"
+    },
+    {
+      "источник": "Snyk",
+      "url": "https://snyk.io/blog/what-do-open-source-maintainers-know-about-security",
+      "sha256": "732e02f3a19b1b1ccd15a672457021ff1ef02634fa6760b2002164ff01b62993"
+    },
+    {
+      "источник": "Wiz",
+      "url": "https://wiz.io/blog/how-we-broke-the-cloud-with-two-lines-of-code-the-full-story-of-chaosdb",
+      "sha256": "a0a9b21b346318b9ed432c796f4acce331d0ec0dd8a1534fe75d789ef332299a"
+    },
+    {
+      "источник": "Wiz",
+      "url": "https://wiz.io/blog/the-many-ways-to-obtain-credentials-in-aws",
+      "sha256": "066a76f0af7ee1de21dddaf79c76d5be6dacd6f317c7c092b15804f8bc1087cb"
+    },
+    {
+      "источник": "aikido.dev",
+      "url": "https://aikido.dev/blog/metamorphosis-mythos-era",
+      "sha256": "b5366334d4da55e1c841e26e68486be3a053ef74c4ea64b7fc21dc764999c55f"
+    },
+    {
+      "источник": "alyacofficialblog.tistory.com",
+      "url": "https://alyacofficialblog.tistory.com/5765",
+      "sha256": "df78d591606367bb4a47dd8a6f8a875ce7056b10cdffd24239a55dfe8e618b4c"
+    },
+    {
+      "источник": "bishopfox.com",
+      "url": "https://bishopfox.com/blog/cve-2026-42208-pre-authentication-sql-injection-in-litellm-proxy",
+      "sha256": "eb4a7990a0e9708e8e968d21b454db1d917ebcbb32f2d9ff5fe1c531b8188949"
+    },
+    {
+      "источник": "blog.nicter.jp",
+      "url": "https://blog.nicter.jp/2025/11/moobot_2025_3g",
+      "sha256": "3b7ad7b6e94ce5ce25eacf8051f7e74b7aebc6f91ca48a417df1b63771c0efb7"
+    },
+    {
+      "источник": "brennan.day",
+      "url": "https://brennan.day/be-a-lover-make-sure-the-quiet-wheel-gets-the-grease",
+      "sha256": "638cdeb0f118d07ce40951fd15e22a35de60f35aa0a94106b0b894e606a9b967"
+    },
+    {
+      "источник": "brennan.day",
+      "url": "https://brennan.day/we-as-men-must-do-more-and-we-must-do-better",
+      "sha256": "b20a1ba268d213aec82c1dcd63f9572302544d4dcd0ed7658048bc4846325216"
+    },
+    {
+      "источник": "buaq.net",
+      "url": "https://buaq.net/go-436123.html",
+      "sha256": "1199786a288a8fe72e16cd5d635f83e6adcba8cac7af68072d304d71e529aff1"
+    },
+    {
+      "источник": "cert.pl",
+      "url": "https://cert.pl/posts/2026/05/CVE-2026-4377",
+      "sha256": "93d6fc2aad654aeec0db3b23781927047773616b8a506f33f87b8d152fa5fa0b"
+    },
+    {
+      "источник": "cisecurity.org",
+      "url": "https://cisecurity.org/insights/blog/how-to-defend-against-irans-cyber-retaliation-playbook",
+      "sha256": "8ddaf092efeb0f37bbf1e69a14e2caa3a3d59621234fd01f3bd3b8e146b7e769"
+    },
+    {
+      "источник": "cnews.ru",
+      "url": "https://biz.cnews.ru/news/line/2026-08-18_mvideo_prisoedinilas",
+      "sha256": "c582a97e596e03fed5d6699199f96eb0a5f2fcd3e5e73de06137c056d44fad8a"
+    },
+    {
+      "источник": "cside.dev",
+      "url": "https://cside.com/blog/can-you-use-paypal-braintree-for-pci-dss",
+      "sha256": "8cd4d6e57c28b38d7f8769191fec14d8eef9bd5d778367f7a451e859c5e338ab"
+    },
+    {
+      "источник": "cside.dev",
+      "url": "https://cside.com/blog/cpa-colorado-privacy-act-guide-to-requirements-website-compliance",
+      "sha256": "7a7d79aa4c74d7f7f8b69835327ffb8eb10c0f9d99a3c6a38993093544f64c2b"
+    },
+    {
+      "источник": "cside.dev",
+      "url": "https://cside.com/blog/pci-dss-compliance-cost",
+      "sha256": "8585543b7832643ea0f256737aad2c9db236ca217630a64491afbdb0c71b10ec"
+    },
+    {
+      "источник": "darktrace.com",
+      "url": "https://darktrace.com/blog/the-year-ahead-ai-cybersecurity-trends-to-watch-in-2026",
+      "sha256": "4c264029068ac277cb138455b56eac692320e64ab4f6a3054415e73c54faaaf1"
+    },
+    {
+      "источник": "dataminr.com",
+      "url": "https://dataminr.com/resources/intel-brief/cyber-warfare-in-modern-conflicts",
+      "sha256": "7e1b7e4dd420fcd8159fd88251963e7616a445c2e8eda4daa00b249068068108"
+    },
+    {
+      "источник": "extrahop.com",
+      "url": "https://extrahop.com/blog/mastering-enterprise-ai-security-how-to-solve-the-3-biggest-gaps-in-ai-governance-and-oversight",
+      "sha256": "898ec8ce84ba9576df4dde2d6d1e91aae21887519bca7cc7da9428a68a453ec8"
+    },
+    {
+      "источник": "fluxsec.red",
+      "url": "https://fluxsec.red/implementing-syscall-hooking-rust",
+      "sha256": "20b7adc4bec9a300b7d43a6222070d30211edf116cd2199a7e588481dde482b2"
+    },
+    {
+      "источник": "greynoise.io",
+      "url": "https://greynoise.io/blog/new-ddos-botnet-discovered",
+      "sha256": "a76d7d3e7dca549f55e46dad31df5cef9f2a8161849ec20faeb6410294246649"
+    },
+    {
+      "источник": "halcyon.ai",
+      "url": "https://halcyon.ai/blog/why-we-built-the-worlds-first-ransomware-operations-center",
+      "sha256": "fbe431f2f710e47afad0178a2f4445ee257cadaaf4ddc27b991468f5f5062e75"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/collaborative-training",
+      "sha256": "eb3bb6a7af8b5bdd02eb2c9cc6f1a6cabbf730c40acb32b574b709b12b7e2b3c"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/fireworks-ai",
+      "sha256": "58e6d9bf373e6150862511e8efd4bab9fa6caceaeceffa0fde786fedc489d47b"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/friendliai-partnership",
+      "sha256": "4bfef324d9deae6c0397eeb8f2fb8abe5725b84d271adf938f47afed31085ac8"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/lcm_lora",
+      "sha256": "b89f7c51480987bc2336b03b05b6eb8e32f08f88c0c4205b01b16f07da9233e2"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/leaderboard-emissions-analysis",
+      "sha256": "7fa6970de2752dc68be1cf360d78e0b3b9f8549ae92b942398f1a4f2ff7b04b2"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/object-detection-leaderboard",
+      "sha256": "1d4b78ea3534e6740e5d3999e485a361f7721e448561c0a7ada94069652bc0f3"
+    },
+    {
+      "источник": "huggingface.co",
+      "url": "https://huggingface.co/blog/vdr-2b-multilingual",
+      "sha256": "553c172a49cd3aa14946e461b5bc72cb7bc1267db0dc3323b3775bb3d0a8adf9"
+    },
+    {
+      "источник": "huntress.com",
+      "url": "https://huntress.com/blog/distrusting-symantec-issued-certificates-b8bcb332fd22",
+      "sha256": "406ccdd4c996b838f69cd67f7b58d882d7b72180edf40fa6e62bab2712fcc33e"
+    },
+    {
+      "источник": "huntress.com",
+      "url": "https://huntress.com/blog/fake-claude-malware-download",
+      "sha256": "7de7aa483cf3f34b4debc5ccad0c80331d242cb786d22dd2904676d9ab7d9652"
+    },
+    {
+      "источник": "huntress.com",
+      "url": "https://huntress.com/blog/hacker-tactics-2026-dark-web-playbook",
+      "sha256": "4e1c1c05f754c8933650434d12ae6f0b127ca094a7d0a509028a5c04b91462c0"
+    },
+    {
+      "источник": "huntress.com",
+      "url": "https://huntress.com/blog/it-costs-how-much-the-financial-pitfalls-of-cyberattacks-on-smbs",
+      "sha256": "3161d2cd4899cdf0657fdc05dccd6f192f28660d290fb09a7efdbd9693ce94e5"
+    },
+    {
+      "источник": "huntress.com",
+      "url": "https://huntress.com/blog/shadyhacks-with-kyle-hanslovan",
+      "sha256": "22372b1d6830109a4115a698219aa7bb18a41280e70b37e17bffdbd04a03e9e3"
+    },
+    {
+      "источник": "innostage-group.ru",
+      "url": "https://innostage-group.ru/press/news/innostage-vybrala-secret-cloud-drm-dlya-zashchity-korporativnykh-dannykh",
+      "sha256": "a0a53e1869e4bdbc7e0b041dd3cc9f4f4388fd0743bc27be2a2cb0490c5141cd"
+    },
+    {
+      "источник": "intel.breakglass.tech",
+      "url": "https://intel.breakglass.tech/post/refundonex-shadow-panel-phaas",
+      "sha256": "054bd92da5afe000d7a0a8aefbbbe119d10843e3012b93d627a62b883acd0b22"
+    },
+    {
+      "источник": "invictus-ir.com",
+      "url": "https://invictus-ir.com/news/a-candid-perspective-on-the-cloud-threat-landscape-a-recap-from-fwd-cloudsec-eu",
+      "sha256": "bfef093ab8ec9ad196de03e403d90c99df44cb8fa8bb9a455162657fb65e9a51"
+    },
+    {
+      "источник": "island.io",
+      "url": "https://island.io/blog/an-identity-for-every-agent-a-live-picture-of-every-identity",
+      "sha256": "5019f692960712bd450973c970e87b91d8e40e9d7a4530ca164c9bbe3cc4bd42"
+    },
+    {
+      "источник": "iverify.io",
+      "url": "https://iverify.io/blog/smishing-security-awareness-training-is-not-enough",
+      "sha256": "87bb42fb3216bbbe5da280f2cb8fd1279014f13d1e92cc82ec830ad36327b410"
+    },
+    {
+      "источник": "jamf.com",
+      "url": "https://jamf.com/blog/wwdc26-key-takeaways-for-education-institutions",
+      "sha256": "babbc178db61b1f52f7e7d92dfbae92a067b1276f3e4aac7e87f5a37fabd5b78"
+    },
+    {
+      "источник": "knifecoat.com",
+      "url": "https://knifecoat.com/Resources/Twitter/2022+-+Oct/5+bugs+in+WatchGuard+FW's",
+      "sha256": "fbeba98c800868fdb51552ec9433069fd01e0920a473c28a9a7ac248a69307b6"
+    },
+    {
+      "источник": "kudelskisecurity.com",
+      "url": "https://kudelskisecurity.com/research/inside-a-muddywater-intrusion-exploitation-of-sharepoint-and-living-off-the-land-tactics",
+      "sha256": "41a68f27b3ae5f10746230b74df1738213b2a9e7bbf2be396e24c401fd085b07"
+    },
+    {
+      "источник": "letsdiskuss.com",
+      "url": "https://letsdiskuss.com/mcc-mbbs-counseling-2026-registration-choice-filling-and-seat-allotment",
+      "sha256": "84c833b8ffddff1fb684cba720d5ec3f02d37e11030061d8d37f0b4e79b3a42d"
+    },
+    {
+      "источник": "netscout.com",
+      "url": "https://netscout.com/blog/horseback-real-time-observability",
+      "sha256": "d1be7c326eff0c6409b87116f4e7081d364a7bfd4cfcf58f588e0bee3a51ada0"
+    },
+    {
+      "источник": "potato.id",
+      "url": "https://potato.id/posts/menulis-laporan-bug",
+      "sha256": "d27fd6a095e52d30dcf90aad100768f8bdd1ec61bfe6b8723c8f6b268d6d008c"
+    },
+    {
+      "источник": "profero.io",
+      "url": "https://profero.io/breach-monitoring",
+      "sha256": "5687c97b8568200284e26794c5596a290776e9f467b6134132d87079f990e234"
+    },
+    {
+      "источник": "pushsecurity.com",
+      "url": "https://pushsecurity.com/blog/push-plus-endpoint-security",
+      "sha256": "186f42cdf49ad0aff073e3f2c5dfc3b5a339a8d9f6321dcc4d1d9ec5ed286795"
+    },
+    {
+      "источник": "radar.offseq.com",
+      "url": "https://radar.offseq.com/threat/cve-2026-60861-easily-exploitable-vulnerability-allows-low-privileged-attacker-with-network-access-via-f563310f2466631b",
+      "sha256": "6f853d985425901bd2a61e3735ba2fa7e5d01074230a40c03a53c48df0bf2b4b"
+    },
+    {
+      "источник": "ransomware.live",
+      "url": "https://ransomware.live/id/My1wb2ludCBBdXN0cmFsaWFAU3Rvcm0=",
+      "sha256": "d0dbda46bdc2176298c04a358b35f516259916ce82ffdee991f81d024f925f8e"
+    },
+    {
+      "источник": "ransomware.live",
+      "url": "https://ransomware.live/id/T3R0ZXIgVGFpbCBDb3VudHksIE1pbm5lc290YUBpbmNyYW5zb20=",
+      "sha256": "a188e07ebdb1120f5db08388cef966f865b59f78181bb4b3952ed7fdc269ec39"
+    },
+    {
+      "источник": "riskinsight-wavestone.com",
+      "url": "https://riskinsight-wavestone.com/2025/12/purple-teaming-pour-lot-comment-passer-de-la-conformite-a-la-performance",
+      "sha256": "0fe0fddb4e06f4619ea680c1948df57b49772c948e111d7009f4b46d1978de37"
+    },
+    {
+      "источник": "safedep.io",
+      "url": "https://safedep.io/megalodon-mass-github-repo-backdooring-ci-workflows",
+      "sha256": "f2f14f607490f2d394651cf44734cad5a7816a37e6bcbe8cf2e23baedf6a1ac7"
+    },
+    {
+      "источник": "sansec.io",
+      "url": "https://sansec.io/research/hackers-breach-magento-through-helpdesk",
+      "sha256": "498e3581f93c2a7289eb780e20cd144c2e0110e7e27d5e7503f95082861adada"
+    },
+    {
+      "источник": "sec.okta.com",
+      "url": "https://sec.okta.com/articles/2024/okta-social-engineering-report-response-and-recommendation",
+      "sha256": "af39c63f0658284b8c755d223f8d5d8e4c5c2c2986572bb6069160a45d9ff50f"
+    },
+    {
+      "источник": "security.lookout.com",
+      "url": "https://security.lookout.com/threat-intelligence/article/ios-16-1-1-and-16-1-2",
+      "sha256": "5da4fd9512e8e5e2674c468fa28235134e88090bbd680e47d542547f2b168947"
+    },
+    {
+      "источник": "sekoia.com",
+      "url": "https://sekoia.com/blog/detection-engineering-at-scale-one-step-closer-part-three",
+      "sha256": "a702d3e16efa7f0ae163e713c4d143077feb4182b1893be1220bcb1c597c51a8"
+    },
+    {
+      "источник": "sensepost.com",
+      "url": "https://sensepost.com/blog/2007/is-that-a-robots.txt-in-your-pocket-or-are-you-just-ahppy-to-see-me",
+      "sha256": "937ac7650bc315ecaa3d2e38a39a5c33308efa957c1842a1e84a4b554f14bd98"
+    },
+    {
+      "источник": "sensepost.com",
+      "url": "https://sensepost.com/blog/2010/internal-spotlight",
+      "sha256": "c68af7f66a54a2de323a79f9cba424840ca4aacab957221a3f749086ad4258a1"
+    },
+    {
+      "источник": "sensepost.com",
+      "url": "https://sensepost.com/blog/2010/playing-with-python-pickle-%233",
+      "sha256": "f1a20bf5e70dd6893519d7ad75559aa5661939b5621a340e4c64008093caea3c"
+    },
+    {
+      "источник": "sensepost.com",
+      "url": "https://sensepost.com/blog/2011/mobile-security-summit-2011",
+      "sha256": "2328c90461ee16d663e05793ca5119a3c933967fb09fd3449403ccfefd7b7885"
+    },
+    {
+      "источник": "sensepost.com",
+      "url": "https://sensepost.com/blog/2019/mettle-your-ios-with-frida",
+      "sha256": "47a718b53385f081a92456e701b86802700df7d1ee1800e422a1ed51d75587a3"
+    },
+    {
+      "источник": "stepsecurity.io",
+      "url": "https://stepsecurity.io/blog/lightning-obfuscated-javascript-credential-stealer-bundled-in-pypi-wheel",
+      "sha256": "474cd1ded3f5faa5800f422bd2a6b05bb59a0d652aabe2ba8775aecb4a0a47aa"
+    },
+    {
+      "источник": "straiker.ai",
+      "url": "https://straiker.ai/blog/assessing-agentic-ai-risks-sdlc-integration-and-more-april-2025",
+      "sha256": "dc64cb60f0f040446f4b56fa3b00c0feb9ea43bdfd44d19f7b74de8f15d37be1"
+    },
+    {
+      "источник": "sysdig.com",
+      "url": "https://webflow.sysdig.com/blog/from-air-gapped-to-private-cloud-security-that-adapts-to-your-environment",
+      "sha256": "1bde1ba9ed33f0836dcfceae50bc3123a960ed50c6ae9414aea8a28680d96ff1"
+    },
+    {
+      "источник": "tanstack.com",
+      "url": "https://tanstack.com/blog/tanstack-ai-audio-generation",
+      "sha256": "3174deb2ece1601e6dbc0fa9ca5f8a9fa88c1fe05c291d83a0a3a7bc2d7b14a0"
+    },
+    {
+      "источник": "team-cymru.com",
+      "url": "https://team-cymru.com/post/inside-the-icedid-backconnect-protocol-part-2",
+      "sha256": "0128f60106ec64ba5a28092b1efffef65f83a731de2b672f351f6637cb531ee4"
+    },
+    {
+      "источник": "threatlocker.com",
+      "url": "https://threatlocker.com/blog/threatlocker-mdr-intercepts-acr-stealer-delivered-by-clickfix",
+      "sha256": "0b330d7c38d5584a76f672e60e85c9522f98c0052ca8c93edb293269d76cd278"
+    },
+    {
+      "источник": "todyl.com",
+      "url": "https://todyl.com/blog/vpn-is-dead-why-msps-are-moving-to-sase",
+      "sha256": "4f50555bfcbf5fa0d4a8af1ca2a834c9c56fadb61011687dc8975bfb7612165c"
+    },
+    {
+      "источник": "validin.com",
+      "url": "https://validin.com/data",
+      "sha256": "a94c0d5a3aa597a77abe56a8815dd4605db08b7492b270df3d11cf76a8cd3b3b"
+    },
+    {
+      "источник": "vectra.ai",
+      "url": "https://vectra.ai/blog/beyond-endpoints-how-brickstorm-exposed-security-blind-spots",
+      "sha256": "8c95a99ca20ba73d536c3c81fe9dd256590d3ebcbef6fa0d5305a14411ac9d5e"
+    },
+    {
+      "источник": "watchguard.com",
+      "url": "https://watchguard.com/wgrd-security-hub/secplicity-blog/watchguards-q1-2018-internet-security-report",
+      "sha256": "964a93ab44db78c9b0be23ea79245ac73f4f3c0d8e66a1f8b47427acc4bf8cff"
+    },
+    {
+      "источник": "wezard4u.tistory.com",
+      "url": "https://wezard4u.tistory.com/429847",
+      "sha256": "efa760b8e6a9491b2d8611ee7935ceb2b8e4ebf4f179de56a1f2ca2548d0ed80"
+    },
+    {
+      "источник": "wired.com",
+      "url": "https://wired.com/story/garmin-deals-august-2026",
+      "sha256": "9926f1465dffa0a1f63726b99e80ca3a7901ff3eeb18968e23d002ea53b246ae"
+    },
+    {
+      "источник": "www.intel471.com",
+      "url": "https://intel471.com/blog/jokers-stash-fbi-interpol-dns-takedown-temporary",
+      "sha256": "b288750960206c15dc5835c81919d69415b9cf8ee96b1fa1f08a0c872879147f"
+    },
+    {
+      "источник": "www.intel471.com",
+      "url": "https://intel471.com/blog/moving-the-needle-forward-on-threat-hunting",
+      "sha256": "5986741e2c4b98ee2a659a7fd219208e11fcd515e504be5a81c393d113c37042"
+    },
+    {
+      "источник": "www.intel471.com",
+      "url": "https://intel471.com/blog/no-the-criminal-underground-isnt-dropping-its-use-of-bitcoin-anytime-soon",
+      "sha256": "cf428d7dc3f0c59275ab5d0e6b4f635c61634c7d27b82d86dd9676305626f378"
+    },
+    {
+      "источник": "www.intel471.com",
+      "url": "https://intel471.com/blog/targeted-phishing-linked-to-the-com-surges",
+      "sha256": "619d9d5a95e4324cee54b3e9372bb942b443900d003c8d5eddde9c25b20065b9"
+    },
+    {
+      "источник": "zscaler.com",
+      "url": "https://zscaler.com/blogs/security-research/payouts-king-takes-aim-ransomware-throne",
+      "sha256": "c38c670092a26a8ab47b5707799a8faf82f6ea863c30b1a8fd44e3400dbb222a"
+    }
+  ],
+  "доли_источников": [
+    {
+      "источник": "Snyk",
+      "страниц_в_корпусе": 1658,
+      "страниц_в_пилоте": 10
+    },
+    {
+      "источник": "huggingface.co",
+      "страниц_в_корпусе": 844,
+      "страниц_в_пилоте": 7
+    },
+    {
+      "источник": "huntress.com",
+      "страниц_в_корпусе": 667,
+      "страниц_в_пилоте": 5
+    },
+    {
+      "источник": "Cato Networks",
+      "страниц_в_корпусе": 652,
+      "страниц_в_пилоте": 5
+    },
+    {
+      "источник": "sensepost.com",
+      "страниц_в_корпусе": 578,
+      "страниц_в_пилоте": 5
+    },
+    {
+      "источник": "www.intel471.com",
+      "страниц_в_корпусе": 569,
+      "страниц_в_пилоте": 4
+    },
+    {
+      "источник": "cside.dev",
+      "страниц_в_корпусе": 340,
+      "страниц_в_пилоте": 3
+    },
+    {
+      "источник": "brennan.day",
+      "страниц_в_корпусе": 260,
+      "страниц_в_пилоте": 2
+    },
+    {
+      "источник": "Wiz",
+      "страниц_в_корпусе": 226,
+      "страниц_в_пилоте": 2
+    },
+    {
+      "источник": "ransomware.live",
+      "страниц_в_корпусе": 200,
+      "страниц_в_пилоте": 2
+    },
+    {
+      "источник": "watchguard.com",
+      "страниц_в_корпусе": 130,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "safedep.io",
+      "страниц_в_корпусе": 127,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "sansec.io",
+      "страниц_в_корпусе": 106,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "9to5mac.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "CloudSEK",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "ESET WeLiveSecurity",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "Endor Labs",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "aikido.dev",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "cert.pl",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "cnews.ru",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "darktrace.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "greynoise.io",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "halcyon.ai",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "island.io",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "kudelskisecurity.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "security.lookout.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "sekoia.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "stepsecurity.io",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "sysdig.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "team-cymru.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "threatlocker.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "todyl.com",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "vectra.ai",
+      "страниц_в_корпусе": 100,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "letsdiskuss.com",
+      "страниц_в_корпусе": 98,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "straiker.ai",
+      "страниц_в_корпусе": 96,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "validin.com",
+      "страниц_в_корпусе": 94,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "buaq.net",
+      "страниц_в_корпусе": 88,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "sec.okta.com",
+      "страниц_в_корпусе": 85,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "profero.io",
+      "страниц_в_корпусе": 81,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "knifecoat.com",
+      "страниц_в_корпусе": 79,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "potato.id",
+      "страниц_в_корпусе": 69,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "invictus-ir.com",
+      "страниц_в_корпусе": 68,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "blog.nicter.jp",
+      "страниц_в_корпусе": 67,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "Opensource malware",
+      "страниц_в_корпусе": 65,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "innostage-group.ru",
+      "страниц_в_корпусе": 55,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "fluxsec.red",
+      "страниц_в_корпусе": 52,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "Alyac Blog",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "Recorded Future",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "ReversingLabs",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "alyacofficialblog.tistory.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "bishopfox.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "cisecurity.org",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "extrahop.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "intel.breakglass.tech",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "iverify.io",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "jamf.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "netscout.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "pushsecurity.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "radar.offseq.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "riskinsight-wavestone.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "tanstack.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "wezard4u.tistory.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "wired.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "zscaler.com",
+      "страниц_в_корпусе": 50,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "dataminr.com",
+      "страниц_в_корпусе": 47,
+      "страниц_в_пилоте": 1
+    },
+    {
+      "источник": "blog.amberwolf.com",
+      "страниц_в_корпусе": 43,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Habr - Information Security",
+      "страниц_в_корпусе": 40,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cert.ssi.gouv.fr",
+      "страниц_в_корпусе": 40,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Elastic Security Labs",
+      "страниц_в_корпусе": 39,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "rustdesk.com",
+      "страниц_в_корпусе": 35,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "xint.io",
+      "страниц_в_корпусе": 35,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Derp Research",
+      "страниц_в_корпусе": 34,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Claroty Team82",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "asec.ahnlab.com",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.apnic.net",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "disconinja.hatenablog.com",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "netlify.app",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "securitylabs.datadoghq.com",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "synacktiv.com",
+      "страниц_в_корпусе": 30,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ransom-isac.org",
+      "страниц_в_корпусе": 28,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.himanshuanand.com",
+      "страниц_в_корпусе": 27,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "redasgard.com",
+      "страниц_в_корпусе": 27,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.lukeacha.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "dti.domaintools.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "fieldeffect.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "hybrid-analysis.blogspot.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "malwareanalysisspace.blogspot.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "stealthmole-intelligence-hub.blogspot.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "zerosalarium.com",
+      "страниц_в_корпусе": 25,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "newtonpaul.com",
+      "страниц_в_корпусе": 24,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "rexorvc0.com",
+      "страниц_в_корпусе": 24,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "zerobec.com",
+      "страниц_в_корпусе": 23,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.bushidotoken.net",
+      "страниц_в_корпусе": 21,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "secureannex.com",
+      "страниц_в_корпусе": 21,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "4hou.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "AWS Security",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "NCSC UK",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ZDI Blog",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "acronis.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.calif.io",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.confiant.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.sshh.io",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.technopathy.club",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "bluecyber.hashnode.dev",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cloud.google.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "codeaintel.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "github.security.telekom.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "intelinsights.substack.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "lac.co.jp",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "notepad-plus-plus.org",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "patchstack.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "rapid7.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "resecurity.com",
+      "страниц_в_корпусе": 20,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Abuse.ch",
+      "страниц_в_корпусе": 19,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "invokere.com",
+      "страниц_в_корпусе": 18,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "labs.infoguard.ch",
+      "страниц_в_корпусе": 18,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "meltedinhex.com",
+      "страниц_в_корпусе": 17,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.axelarator.net",
+      "страниц_в_корпусе": 16,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.deception.pro",
+      "страниц_в_корпусе": 16,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "news.drweb.ru",
+      "страниц_в_корпусе": 16,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Bitdefender Business Insights",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Bitdefender Labs",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Bleeping Computer",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Check Point Research",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Talos Intelligence",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Unit 42",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "antiy.net",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.pulsedive.com",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.xlab.qianxin.com",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.zsec.uk",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "courier.co.il",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "fbi.gov",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "kb.cert.org",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "kmsec.uk",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "labs.watchtowr.com",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "radar.securityalliance.org",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "xbz0n.sh",
+      "страниц_в_корпусе": 15,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Cofense",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Eclypsium",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "aryaka.com",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.exatrack.com",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blogs.infoblox.com",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "dev.to",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "dexpose.io",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "guidepointsecurity.com",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "news.drweb.com",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "securitylab.amnesty.org",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "vc.ru",
+      "страниц_в_корпусе": 12,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.sucuri.net",
+      "страниц_в_корпусе": 11,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Anti-Malware.ru",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Aqua Security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Ctrl Alt Intel",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Cyble",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Flare IO",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Fox-IT Blog",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Genians Blog",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Krebs on Security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Malwarebytes Labs",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Microsoft Security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "NVISO Labs",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Orca Security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Permiso",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Point Wild",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Red Canary",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "SOCRadar",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "SentinelOne",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Synaptic Systems",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "The DFIR Report",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ThreatFabric",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Volexity",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "WithSecure Labs",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Xakep.ru",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "aibaranov.github.io",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "analyst1.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "api2.cloudns.net",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "attackd.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "attackiq.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "avertium.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "bfore.ai",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "bitsight.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.eclecticiq.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.fndsec.net",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.knowbe4.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.polyswarm.io",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.reconinfosec.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "catalyst.prodaft.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "censys.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cert-agid.gov.it",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "checkmarx.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cisa.gov",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "citizenlab.ca",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cognyte.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "conscia.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "core-jmp.org",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cryptika.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cyberaccord.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cyberandramen.net",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cyberhub.am",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cyberproof.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cybersecuritynews.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cyderes.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "cydome.io",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "d3lab.net",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "dshield.org",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "expel.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "forescout.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "gbhackers.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "gmo-cybersecurity.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "guardsix.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "hexastrike.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "infostealers.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "intrinsec.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "iproov.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ipurple.team",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ish.com.br",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "itch.io",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "joesecurity.org",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "jscrambler.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "jumpsec.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "krypt3ia.wordpress.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "lab.wallarm.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "labs.itresit.es",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "labs.yarix.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "layerxsecurity.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "levelblue.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "malwr-analysis.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "mobile-hacker.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "netskope.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "new-blog.artlist.io",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "nextron-systems.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "noma.security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "op-c.net",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ox.security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "pawns.app",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "picussecurity.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "praetorian.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "quointelligence.eu",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "redhotcyber.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "reliaquest.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "research.eye.security",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "research.hisolutions.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "rstcloud.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "s-rminform.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "sadsec.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "secpost.ru",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "sect.iij.ad.jp",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "security.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "securityaffairs.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "semperis.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "sosintel.co.uk",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "stairwell.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "stormshield.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "swisspost-cybersecurity.ch",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "synthient.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "theravenfile.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "threatdown.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "upwind.io",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "varonis.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "wazuh.com",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "zenox.ai",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "zensec.co.uk",
+      "страниц_в_корпусе": 10,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Sophos News",
+      "страниц_в_корпусе": 9,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "helpnetsecurity.com",
+      "страниц_в_корпусе": 9,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "moonlock.com",
+      "страниц_в_корпусе": 9,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "onapsis.com",
+      "страниц_в_корпусе": 9,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "r136a1.dev",
+      "страниц_в_корпусе": 9,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "truesec.com",
+      "страниц_в_корпусе": 9,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "blog.atsika.ninja",
+      "страниц_в_корпусе": 8,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "evalian.co.uk",
+      "страниц_в_корпусе": 8,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "odiesec.io",
+      "страниц_в_корпусе": 8,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "silentpush.com",
+      "страниц_в_корпусе": 8,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "sygnia.co",
+      "страниц_в_корпусе": 8,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "Arctic Wolf",
+      "страниц_в_корпусе": 7,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "brutecat.com",
+      "страниц_в_корпусе": 6,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "lab52.io",
+      "страниц_в_корпусе": 6,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "t0asts.com",
+      "страниц_в_корпусе": 6,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "dmpdump.github.io",
+      "страниц_в_корпусе": 5,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "kienmanowar.wordpress.com",
+      "страниц_в_корпусе": 5,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "research.openanalysis.net",
+      "страниц_в_корпусе": 5,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "taogoldi.github.io",
+      "страниц_в_корпусе": 5,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "xiazailianjieoss.com",
+      "страниц_в_корпусе": 5,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "zimperium.com",
+      "страниц_в_корпусе": 5,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "gitb.org",
+      "страниц_в_корпусе": 3,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "proofpoint.com",
+      "страниц_в_корпусе": 3,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "maorsabag.github.io",
+      "страниц_в_корпусе": 2,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "ZDI Upcoming Advisories",
+      "страниц_в_корпусе": 1,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "allsydevs.com",
+      "страниц_в_корпусе": 1,
+      "страниц_в_пилоте": 0
+    },
+    {
+      "источник": "labs.k7computing.com",
+      "страниц_в_корпусе": 1,
+      "страниц_в_пилоте": 0
+    }
+  ]
+}
