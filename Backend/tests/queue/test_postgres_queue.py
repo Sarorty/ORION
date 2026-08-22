@@ -751,11 +751,21 @@ async def test_fail_does_not_resurrect_a_finished_task(session, source):
 # короткий UPDATE конкурента гарантированно уложился внутрь. Подобрано
 # прогоном на PostgreSQL 17 в docker compose: 8000 задач с широким `host`
 # (сортировка `DISTINCT ON (host)` при `work_mem = 64kB` уходит на диск) дают
-# ~280 мс на claim(). Порог `_EPQ_MIN_CLAIM_S` — не украшение: если на чьей-то
-# машине посев окажется мал и claim() отработает быстро, тест обязан сказать
-# об этом вслух, а не зазеленеть, ничего не проверив.
+# ~280 мс на claim(). Порог `_EPQ_MIN_CLAIM_S` — не украшение: если посев
+# окажется мал и claim() отработает быстро, тест обязан сказать об этом вслух,
+# а не зазеленеть, ничего не проверив.
+#
+# ПОСЕВ РАСТЁТ САМ, И ЭТО ПОЧИНКА 22.08.2026, А НЕ УДОБСТВО. Зашитые 8000 —
+# число одной машины, и на более быстрой окно закрывалось: прогон CI
+# `32541080524` на коммите `986a4ab` дал claim() за **139 мс** при пороге 150 и
+# упал, тогда как ВТОРОЙ прогон на ТОМ ЖЕ коммите (`32541083365`) прошёл. То
+# есть сторож ловил не дефект кода, а скорость раннера. Поднять константу
+# значило бы отложить ту же поломку до следующего ускорения машин, поэтому
+# посев теперь удваивается, пока окно не станет настоящим, и только упершись в
+# потолок тест падает — с прежним смыслом «ничего не проверил».
 _EPQ_HOST_PREFIX = "epq-"
-_EPQ_TASKS = 8000
+_EPQ_TASKS_START = 8000
+_EPQ_TASKS_MAX = 128000
 _EPQ_HOST_WIDTH = 400
 _EPQ_MIN_CLAIM_S = 0.15
 
@@ -813,7 +823,12 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
     rival = session_factory()
     monitor = session_factory()
 
-    async def seed() -> uuid.UUID:
+    async def insert_filler(first: int, last: int) -> None:
+        """Добавить в очередь задачи с номерами от `first` до `last`.
+
+        Диапазоном, а не количеством, потому что посев ДОРАЩИВАЕТСЯ: номера
+        обязаны не пересечься с уже посеянными, иначе `host` и
+        `url_normalized` повторятся."""
         await setup.execute(
             sa.text(
                 """
@@ -825,16 +840,25 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
                        :prefix || lpad(i::text, :width, '0') || '.example',
                        '{}'::jsonb, 0, clock_timestamp() - interval '1 minute', 0,
                        clock_timestamp(), clock_timestamp()
-                FROM generate_series(1, :n) AS i
+                -- Приведение обязательно: у `generate_series` есть перегрузки для
+                -- int, bigint, numeric и timestamp, и по нетипизированному
+                -- параметру Postgres не выбирает ни одной. Форма `CAST(... AS ...)`,
+                -- а не `::`: `:first::int` SQLAlchemy разбирает как имя параметра
+                -- вместе с двоеточиями приведения и отдаёт в базу синтаксический мусор.
+                FROM generate_series(CAST(:first AS int), CAST(:last AS int)) AS i
                 """
             ),
             {
                 "sid": source_id,
                 "prefix": _EPQ_HOST_PREFIX,
                 "width": _EPQ_HOST_WIDTH,
-                "n": _EPQ_TASKS,
+                "first": first,
+                "last": last,
             },
         )
+
+    async def seed() -> uuid.UUID:
+        await insert_filler(1, _EPQ_TASKS_START)
         # Приоритет 100 — чтобы шаг `locked` (ORDER BY priority DESC LIMIT 1)
         # взял в блокировку именно цель гонки, а не случайную строку посева.
         target = (
@@ -867,6 +891,15 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
             "w-epq", [TaskKind.FETCH_PAGE], limit=1, lease=timedelta(seconds=60)
         )
         return result.tasks
+
+    async def calibrate() -> float:
+        """Длительность claim() без конкурента. Откат возвращает захваченное
+        обратно в очередь, поэтому калибровать можно сколько угодно раз."""
+        started = asyncio.get_running_loop().time()
+        await claim_once()
+        duration = asyncio.get_running_loop().time() - started
+        await worker.rollback()
+        return duration
 
     async def claim_is_active(pid: int) -> bool:
         state = (
@@ -939,10 +972,21 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
         # Оба отката возвращают захваченное обратно в очередь.
         await claim_once()
         await worker.rollback()
-        calibration_started = asyncio.get_running_loop().time()
-        await claim_once()
-        claim_duration = asyncio.get_running_loop().time() - calibration_started
-        await worker.rollback()
+        claim_duration = await calibrate()
+        # ПОСЕВ ДОРАЩИВАЕТСЯ, ПОКА ОКНО НЕ СТАНЕТ НАСТОЯЩИМ. На быстрой машине
+        # стартового посева не хватает, и зашитая константа делала тест
+        # зависящим от раннера, а не от кода (см. обоснование у констант).
+        seeded = _EPQ_TASKS_START
+        while claim_duration < _EPQ_MIN_CLAIM_S and seeded < _EPQ_TASKS_MAX:
+            await insert_filler(seeded + 1, seeded * 2)
+            seeded *= 2
+            # Свежая статистика обязательна после каждого доращивания: план
+            # шага `locked` считается по ней, и без ANALYZE гонка не
+            # воспроизводится ни на сломанном коде, ни на исправленном.
+            await setup.commit()
+            await setup.execute(sa.text("ANALYZE task"))
+            await setup.commit()
+            claim_duration = await calibrate()
         # Тот же прогрев наблюдателю: его первый запрос стоил столько же, и
         # конкурент выходил на сцену уже сильно после старта claim().
         await claim_is_active(worker_pid)
@@ -950,10 +994,11 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
         await rival.commit()
 
         assert claim_duration >= _EPQ_MIN_CLAIM_S, (
-            f"claim() на посеве из {_EPQ_TASKS} задач отработал за "
+            f"claim() на посеве из {seeded} задач отработал за "
             f"{claim_duration * 1000:.0f} мс — окна, в которое должен попасть "
-            "конкурент, фактически нет, и тест ничего не проверит. Поднимите "
-            "_EPQ_TASKS."
+            "конкурент, фактически нет, и тест ничего не проверит. Посев рос до "
+            f"потолка _EPQ_TASKS_MAX = {_EPQ_TASKS_MAX} и не помог: поднимите "
+            "потолок либо ищите другой способ раскрыть окно."
         )
 
         window_opened = False
@@ -981,7 +1026,13 @@ async def test_claim_does_not_hand_out_a_task_whose_run_after_moved_into_the_fut
         assert row.status == TaskStatus.READY
         assert row.attempts == 0, "задача не выдана, но попытка списана"
     finally:
-        for s in (worker, rival, monitor):
+        # `setup` откатывается ВМЕСТЕ с остальными, и это не симметрия ради
+        # красоты: если тело упало на его же операторе, транзакция осталась
+        # оборванной, DELETE ниже падает на ней — и ошибка уборки ЗАТИРАЕТ
+        # настоящую причину падения (проверено 22.08.2026: настоящей ошибкой
+        # была неразрешимая перегрузка `generate_series`, а видно было только
+        # «current transaction is aborted»).
+        for s in (worker, rival, monitor, setup):
             await s.rollback()
         await setup.execute(sa.text("DELETE FROM task WHERE source_id = :sid"), {"sid": source_id})
         await setup.execute(
