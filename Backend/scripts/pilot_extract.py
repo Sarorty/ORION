@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import gzip
 import hashlib
 import json
@@ -534,14 +535,22 @@ class TextExtractionResult:
     main_block: MainBlock
 
     first_paragraph: str | None
-    """Первый `<p>` основного блока — начало отрезка метрики `ГРАНИЦЫ`."""
+    """Первый `<p>` основного блока — начало отрезка СЕМЕЙСТВА А, то есть прокси,
+    которым снят БАЗОВЫЙ УРОВЕНЬ метрики `ГРАНИЦЫ`, а не отрезок самой метрики.
+
+    Разница названа, потому что подмена молчалива: §2.2 определяет `ГРАНИЦЫ` как
+    «текст начался первым и кончился последним РАЗМЕЧЕННЫМ предложением», то есть
+    по эталону разметчика. Разметки пока нет, и базовый уровень снят по `<p>`;
+    когда она появится, метрика пойдёт по разметчику, а это поле останется тем,
+    чем было, — входом прокси-замера."""
 
     last_paragraph: str | None
-    """Последний `<p>` основного блока — конец того же отрезка."""
+    """Последний `<p>` основного блока — конец того же прокси-отрезка."""
 
     @property
     def boundary_segment_missing(self) -> bool:
-        """Нет ли на странице отрезка `ГРАНИЦ` — ни первого, ни последнего `<p>`.
+        """Нет ли на странице прокси-отрезка семейства А — ни первого, ни
+        последнего `<p>`.
 
         Истина означает НЕУДАЧУ метрики, а не отсутствие данных: страница без
         отрезка из знаменателя не выводится (§2.2). Признак возвращается
@@ -743,11 +752,19 @@ def _extracted(body: bytes, mode: TrafilaturaMode) -> str:
 def _boundary_paragraphs(block: lxml.html.HtmlElement) -> tuple[str | None, str | None]:
     """Первый и последний `<p>` основного блока — отрезок семейства А (§10.5).
 
+    СЕМЕЙСТВО А ВЫБРАНО РЕШЕНИЕМ ЗАКАЗЧИКА 22.08.2026 базовым уровнем `ГРАНИЦЫ`
+    (§2.2, §14.3): 0,0867 [0,0819; 0,0915] против 0,0451 у семейства С. То есть
+    эта функция считает не «одно из перебранных прочтений», а выбранное правило
+    этапа; менять его исполнитель не вправе. Семейство С (отрезок — предложения
+    блока не короче десяти слов) осталось контролем и в коде не реализовано.
+
     Правило записано дословно и без добавок: берутся ПЕРВЫЙ и ПОСЛЕДНИЙ теги
-    `<p>`, а не «первый содержательный» — порог содержательности это уже другое
-    прочтение, и §10.5 перебирал их отдельно (3 порога × 2 источника отрезка ×
-    5 способов сравнения). Текст отдаётся со схлопнутыми пробелами: сравнение
-    по 10 словам делает замер.
+    `<p>`, а не «первый содержательный» — порог содержательности принадлежит
+    семейству С, и §10.5 перебирал прочтения отдельно (3 порога × 2 источника
+    отрезка × 5 способов сравнения). Текст отдаётся со схлопнутыми пробелами:
+    сравнение по 10 словам делает замер — четвёртая развилка правила А, и в
+    коде её пока нет вовсе, потому что метрику `ГРАНИЦЫ` ещё никто не считает
+    (задача 9 плана).
 
     `(None, None)` означает «отрезка нет» — страница без него считается
     НЕУДАЧЕЙ и из знаменателя не выводится (прямое требование §2.2)."""
@@ -772,6 +789,249 @@ def extract_text(body: bytes, *, mode: TrafilaturaMode) -> TextExtractionResult:
         first_paragraph=first_paragraph,
         last_paragraph=last_paragraph,
     )
+
+
+INVISIBLE_TAGS: Final[tuple[str, ...]] = (
+    "script",
+    "style",
+    "noscript",
+    "nav",
+    "aside",
+    "footer",
+    "header",
+    "form",
+)
+"""Узлы, снимаемые перед счётом видимого текста — набор §2.2 ДОСЛОВНО.
+
+ЭТО НЕ `NON_TEXT_TAGS`, И ПОДМЕНА ЗДЕСЬ МОЛЧАЛИВА. `NON_TEXT_TAGS` — правило
+ЭТАПА 1 (`script`, `style`), повторённое в этом файле для каскада-Р. §2.2
+определяет видимый текст иначе и шире, и знаменатель объёма считается именно им.
+Сцены каскада-Р и сцены потери структурных узлов опираются на РАЗНЫЕ наборы, и
+это намеренно."""
+
+
+STRUCTURAL_TAGS: Final[tuple[str, ...]] = (
+    "pre",
+    "code",
+    "figcaption",
+    "td",
+    "th",
+    "li",
+    "blockquote",
+    "dt",
+    "dd",
+)
+"""Узлы, чья потеря разобрана 22.08.2026 (отчёт пилота §10.5).
+
+Набор не «все теги подряд»: сюда входит то, что `trafilatura` теряет ЗАМЕТНО
+чаще прочего, и то, что для агрегатора киберугроз является содержанием —
+блоки кода, подписи, ячейки таблиц, пункты списков. `p` сюда НЕ входит: его
+потери на 42,15% объёма объясняются не выпадением, а тем, что в основной блок
+попала навигация (см. развилку «знаменатель врёт / потеряно содержание»)."""
+
+LOST_COVERAGE_THRESHOLD: Final[float] = 0.5
+"""Узел считается потерянным, если в выводе нашлось МЕНЬШЕ этой доли его троек.
+
+Тройки, а не отдельные слова: по словам совпадение случайно (слово «the» есть
+везде), по целому тексту — слишком строго, потому что `trafilatura` схлопывает
+пробелы и переносы внутри узла. Порог 0,5 проверен на ложные потери: из 159
+недоехавших кусков выборки лишь 16 (10,06%) имеют покрытие по отдельным словам
+≥0,80 — то есть правило выдумывает потери не более чем на десятую часть."""
+
+MIN_NODE_WORDS: Final[int] = 3
+"""Узлы короче трёх слов не рассматриваются: тройку слов из них не составить."""
+
+INDICATOR_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:\d{1,3}\.){3}\d{1,3}\b"  # IPv4
+    r"|\b[a-fA-F0-9]{32,64}\b"  # MD5 / SHA-1 / SHA-256
+    r"|\bCVE-\d{4}-\d{4,7}\b"
+    r"|https?://\S+",
+)
+"""Признак индикатора компрометации в тексте узла.
+
+Прочтение НАЗВАНО и заведомо грубое: адрес IPv4, хеш длиной 32–64 знака,
+идентификатор CVE или адрес http(s). Оно ловит и безобидную ссылку в тексте —
+это ПЕРЕОЦЕНКА, а не недооценка, и для решения «что нельзя терять» ошибаться в
+эту сторону дешевле. Точный разбор индикаторов — предмет отдельного этапа, не
+этого замера."""
+
+
+@dataclass(frozen=True)
+class LostNode:
+    """Структурный узел основного блока, не доехавший до извлечённого текста."""
+
+    kind: str
+    """Тег узла — один из `STRUCTURAL_TAGS`."""
+
+    text: str
+    """Текст узла со схлопнутыми пробелами."""
+
+    words: int
+    """Слов в узле."""
+
+    link_density: float
+    """Слова внутри `<a>` к словам узла — то, чем содержание отличается от меню.
+
+    Число нужно не для красоты: у потерянных `li` корпуса 33,8% слов сидят в
+    узлах с плотностью ≥0,8, и удержание без этого признака вернуло бы в текст
+    навигацию, сменив недобор на перебор (замер 22.08.2026)."""
+
+    carries_indicator: bool
+    """Несёт ли узел признак индикатора компрометации (`INDICATOR_PATTERN`)."""
+
+
+def _word_trigrams(text: str) -> set[tuple[str, ...]]:
+    """Тройки подряд идущих слов в нижнем регистре."""
+    words = [match.group(0).lower() for match in re.finditer(r"\w+", text, re.UNICODE)]
+    if len(words) < 3:
+        return set()
+    return {tuple(words[index : index + 3]) for index in range(len(words) - 2)}
+
+
+def _visible_clone(block: lxml.html.HtmlElement) -> lxml.html.HtmlElement:
+    """Копия блока без узлов, невидимых по §2.2.
+
+    Копия, а не сам блок: удаление шло бы по дереву, которым пользуются
+    соседние замеры, и портило бы их молча."""
+    clone = copy.deepcopy(block)
+    for tag in INVISIBLE_TAGS:
+        for node in clone.xpath(f".//{tag}"):
+            parent = node.getparent()
+            if parent is not None:
+                parent.remove(node)
+    for node in clone.xpath(".//*[@hidden] | .//*[@aria-hidden='true']"):
+        parent = node.getparent()
+        if parent is not None:
+            parent.remove(node)
+    return clone
+
+
+def _outermost(nodes: list[lxml.html.HtmlElement]) -> list[lxml.html.HtmlElement]:
+    """Из набора узлов оставить только внешние, сняв вложенные.
+
+    `<pre><code>…</code></pre>` — ОДИН узел, а не два. Без этого слова
+    считались бы дважды, и отдача правила удержания вышла бы завышенной вдвое;
+    дефект найден осмотром живого тела 22.08.2026, до прогона по корпусу."""
+    known = {id(node) for node in nodes}
+    outer: list[lxml.html.HtmlElement] = []
+    for node in nodes:
+        parent = node.getparent()
+        nested = False
+        while parent is not None:
+            if id(parent) in known:
+                nested = True
+                break
+            parent = parent.getparent()
+        if not nested:
+            outer.append(node)
+    return outer
+
+
+RETAINED_KINDS: Final[tuple[str, ...]] = ("pre", "code", "figcaption", "td", "th")
+"""Роды узлов, возвращаемых в текст БЕЗУСЛОВНО — правило H, выбранное замером.
+
+Отбор не по вкусу: перебраны девять правил на всех 13 280 страницах корпуса с
+отношением (замер 22.08.2026). У этих родов «знаменатель врёт» недоступно как
+объяснение — среди потерянных слов `pre`/`code` на узлы с плотностью ссылок ≥0,8
+приходится 24 из 197 536 (0,0%), у `figcaption` 459 из 107 891 (0,4%)."""
+
+MAX_LINK_DENSITY: Final[float] = 0.3
+"""Порог плотности ссылок, ниже которого пункт списка считается содержанием.
+
+`li` в набор безусловных не входит: треть его потерянных слов корпуса сидит в
+узлах с плотностью ≥0,8, то есть в навигации, и ковровый возврат сменил бы
+недобор на перебор. Порог 0,3 — часть выбранного правила, а не круглое число из
+головы: при нём правило H даёт 331 страницу в коридор против 19 испорченных."""
+
+
+def _retained(node: LostNode) -> bool:
+    """ПРАВИЛО H целиком: узел содержательного рода ИЛИ узел с индикатором.
+
+    Ветка «или индикатор» стоит первой не для скорости, а потому что она —
+    предмет проекта: она добирает 8 страниц, которых не берёт остальное правило,
+    и доводит спасение страниц с индикаторами с 304 до **312 из 312**."""
+    if node.carries_indicator:
+        return True
+    if node.kind in RETAINED_KINDS:
+        return True
+    return node.kind == "li" and node.link_density < MAX_LINK_DENSITY
+
+
+def _lost_from(block: lxml.html.HtmlElement, text: str) -> tuple[LostNode, ...]:
+    """Потерянные узлы блока при уже извлечённом тексте.
+
+    Отдельно от `lost_structural_nodes`, чтобы удержание не извлекало текст
+    ВТОРОЙ раз: круг по корпусу стоит ≈44 минуты (§10.1), и второе извлечение
+    удвоило бы его молча."""
+    extracted = _word_trigrams(text)
+    clone = _visible_clone(block)
+    candidates: list[lxml.html.HtmlElement] = []
+    for tag in STRUCTURAL_TAGS:
+        candidates.extend(clone.xpath(f".//{tag}"))
+
+    lost: list[LostNode] = []
+    for node in _outermost(candidates):
+        node_text = " ".join(node.text_content().split())
+        words = node_text.split()
+        if len(words) < MIN_NODE_WORDS:
+            continue
+        trigrams = _word_trigrams(node_text)
+        if not trigrams:
+            continue
+        if len(trigrams & extracted) / len(trigrams) >= LOST_COVERAGE_THRESHOLD:
+            continue
+        link_words = sum(len(anchor.text_content().split()) for anchor in node.xpath(".//a"))
+        tag_name = node.tag if isinstance(node.tag, str) else "?"
+        lost.append(
+            LostNode(
+                kind=tag_name,
+                text=node_text,
+                words=len(words),
+                link_density=link_words / len(words),
+                carries_indicator=bool(INDICATOR_PATTERN.search(node_text)),
+            )
+        )
+    return tuple(lost)
+
+
+def retained_structural_nodes(body: bytes, *, mode: TrafilaturaMode) -> tuple[LostNode, ...]:
+    """Потерянные узлы, которые правило H велит вернуть. Порядок — документный."""
+    return tuple(node for node in lost_structural_nodes(body, mode=mode) if _retained(node))
+
+
+def retained_text(body: bytes, *, mode: TrafilaturaMode) -> str:
+    """Извлечённый текст, дополненный удержанными узлами.
+
+    МЕСТО ВСТАВКИ — НАЗВАННЫЙ ВЫБОР, А НЕ УМОЛЧАНИЕ. Узлы дописываются В КОНЕЦ,
+    в документном порядке между собой; исходный текст не трогается вовсе. Выбор
+    дешёвый и обратимый, но не бесплатный: последний абзац вывода меняется, а по
+    нему считается «конец» метрики `ГРАНИЦЫ` (§10.5). **Цена этого не замерена**
+    — вопрос записан задаче 9, а не умолчан.
+
+    Вставка в документном ПОРЯДКЕ вместо дописывания в конец потребовала бы
+    знать, куда в плоском тексте попадает узел, а этого знания у нас нет: связь
+    между узлом дерева и местом в выводе `trafilatura` не отдаёт."""
+    tree = _document_tree(body)
+    _, block = _main_block(tree)
+    text = extract_text(body, mode=mode).text
+    nodes = [node for node in _lost_from(block, text) if _retained(node)]
+    if not nodes:
+        return text
+    return "\n".join([text, *(node.text for node in nodes)])
+
+
+def lost_structural_nodes(body: bytes, *, mode: TrafilaturaMode) -> tuple[LostNode, ...]:
+    """Структурные узлы основного блока, не доехавшие до извлечённого текста.
+
+    ОБНАРУЖЕНИЕ, А НЕ УДЕРЖАНИЕ. Функция отвечает на вопрос «что потерялось и
+    какое оно», и ничего не возвращает в текст. Решение «что из потерянного
+    удерживать» — выбор с ценой, он опирается на признаки этих узлов и живёт
+    отдельно; смешать их значило бы спрятать выбор внутри замера.
+
+    Порядок узлов — документный."""
+    tree = _document_tree(body)
+    _, block = _main_block(tree)
+    return _lost_from(block, extract_text(body, mode=mode).text)
 
 
 def extract_text_in_both_modes(body: bytes) -> dict[TrafilaturaMode, TextExtractionResult]:
